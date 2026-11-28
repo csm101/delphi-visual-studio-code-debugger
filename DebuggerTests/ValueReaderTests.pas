@@ -1226,6 +1226,7 @@ begin
     Entry('IRoutineRangeProvider',     TypeInfo(IRoutineRangeProvider)),
     Entry('ICodeMapWindowProvider',    TypeInfo(ICodeMapWindowProvider)),
     Entry('IBackgroundIndexProvider',  TypeInfo(IBackgroundIndexProvider)),
+    Entry('IBackgroundIndexFailureProvider', TypeInfo(IBackgroundIndexFailureProvider)),
     Entry('ILocalSymbolProvider',      TypeInfo(ILocalSymbolProvider)),
     Entry('IUnitScopedLocalProvider',  TypeInfo(IUnitScopedLocalProvider)),
     Entry('IGlobalSymbolProvider',     TypeInfo(IGlobalSymbolProvider)),

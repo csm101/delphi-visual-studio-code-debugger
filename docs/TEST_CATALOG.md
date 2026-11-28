@@ -3866,15 +3866,127 @@ Not covered: the two front ends' own calls of `PumpGuarded`, and the MCP
 server's `AnswerPendingWait` (the deferred answer of a wait, now a tool error
 when building the snapshot raises), are not run with a failure by any test --
 nothing outside those processes can make their pump or their snapshot raise.
-A debug event whose handler raises before continuing it leaves the debuggee
-suspended (`KNOWN_UNKNOWNS.md`). The trace of check exceptions sees the runner
-only, not the adapter or the server a test starts. An exception on a reader's
-index thread still ends that thread without a line in the log. The four scans
+(A debug event whose handler raises, and an exception on a reader's index
+thread: section AN.) The trace of check exceptions sees the runner
+only, not the adapter or the server a test starts. The four scans
 of token privileges in the test units indexed a `[0..0]` array past its bound
 (compiled unchecked there now), the fake image of `SampleWalkTests` computed
 the rel32 of a backward call as an unsigned difference, and the shard hash of
 `RunTests.dpr` multiplies modulo 2^32: faults of the tests' own code, found by
 the checked runner, not of the engine.
+
+## AN. Traps of removed breakpoints, handlers that raise, index threads that raise
+
+Three defects of the released engine (`DAP_DEBUGGER_ARCHITECTURE.md`,
+"Breakpoints", "A trap that outlives its breakpoint"; "Main loop", "A handler
+that raises" and the table of "Build switches, and where an exception goes").
+Protocol-free tests in `CodePatchTests.pas` (sections 11 to 13) and
+`MapReaderTests.pas`, one through the MCP server in `McpE2ETests.pas`; both
+bitnesses throughout. The fixture is `ProfilerSample` (`-hot`, `-raisecaught`,
+`-steprace`, `-pkgloadeval`, `-spin`), unchanged. The failing handlers come from
+a test hook (`TWinDebugger.DebugEventHookForTests`), called with every event
+the main loop and the pump of a synthetic call read; it raises
+`EIntOverflow`, as a handler of a checked build does.
+
+- [x] **A source breakpoint removed at its stop, with other threads' traps on
+      it queued, then continued: the program runs on and ends normally at the
+      detach** (`SourceBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound`):
+      attached to `-hot` (four threads spinning through `PS_HOT_LINE`), the
+      breakpoint set while they spin, removed at its stop (`SetBreakpoints`
+      with no line: `ClearBreakpointsByFile`), continued for a second, then
+      detached. Three attempts per bitness; at least one late trap must be
+      recognised per bitness (`IEventLoopStats.LateBreakpointTraps`), the
+      program must not end while continued and must end with exit code 0.
+      Control (the late-trap test of `HandleException` switched off): x64 died
+      with exit code 1 in 3 attempts of 3; x86 survived each time and failed on
+      "no trap that arrived after the breakpoint had gone was recognised".
+- [x] **The same for an address breakpoint**
+      (`AddressBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound`,
+      `SetAddressBreakpoint` / `RemoveAddressBreakpoint`:
+      `ClearAddressBreakpointsByModule`). Control (the same): x64 3 of 3 exit
+      code 1, x86 nothing recognised.
+- [x] **The same removed at its stop and detached from there**
+      (`BreakpointRemovedAtItsStop_ThenDetached_TrapsQueuedOnIt_AreRewound`):
+      the drain of the detach finds the queued traps by the tombstone.
+      Control (the tombstone taken out of `ThreadsBehindARestoredByte` and of
+      the drain): 3 attempts of 3 died on BOTH bitnesses (x64 exit code 1; x86
+      255, 1 and 217) -- a trap the detach completes as "not handled" is not
+      survived on WOW64 either.
+- [x] **The report's scenario over MCP**
+      (`Attach_BreakpointRemovedWhileOtherThreadsTrapOnIt_TheProgramRunsOn`,
+      `TMcpAttachTests`): `attach_to_process`, `continue_and_wait` (2.5 s),
+      `set_breakpoint` on `PS_HOT_LINE`, `wait_until_stopped`,
+      `remove_all_breakpoints`, `continue_and_wait` (must answer `running`),
+      `detach_debugger`, exit code 0; three attempts per bitness. Control (as
+      above, server rebuilt): x64 3 attempts of 3 (`{"state":"exited"}` twice,
+      an access violation stop in `_UStrArrayClr` once; exit code 1 each time).
+      On x86 this test cannot fail (the program survives a stale trap); the
+      protocol-free tests cover x86 through the counter.
+- [x] **Handlers that raise before continuing: every event is continued with
+      the status safe for its kind, and the program runs to its end**
+      (`EventHandlersThatRaise_TheEventsAreContinued_AndTheProgramRunsToItsEnd`):
+      `-raisecaught`, launched with no exception filter; the first module
+      load, thread start, thread exit, debug string, module unload, Delphi
+      exception and process exit each get a handler that fails (at least the
+      load, the exception and the exit must occur). The program must end with
+      exit code 0 (its exception caught by its own handler), the exit be
+      reported, `PumpGuarded` report each failure, the engine count one
+      continuation per failure, and the notice "the debug event was continued"
+      come once. Controls: no continuation (`ContinueEventAfterAFailedHandler`
+      not called): both bitnesses still running after 30 s, stuck at the first
+      failure (the load of `ntdll`); every event continued with `DBG_CONTINUE`
+      and nothing put right: x64 exit code 3 (the raise returned like a call),
+      x86 still running after 30 s.
+- [x] **A breakpoint hit and the single step that re-arms it, each with a
+      handler that raises: the instruction runs once and the breakpoint still
+      stops**
+      (`BreakpointAndReArmHandlersThatRaise_TheInstructionRunsOnce_AndTheBreakpointStillStops`):
+      `-steprace`, a breakpoint on `PS_SR_TICK` (twenty passes, the program
+      checks its sum: exit code 3 when wrong). The first hit's handler fails
+      before it has touched anything (thread one byte in, `$CC` in place): the
+      second pass must stop; at its continue the re-arm step's handler fails:
+      the third pass must stop; then the program must end with exit code 0.
+      Controls: no continuation: both bitnesses still running, no stop; status
+      only (`DBG_CONTINUE`, no thread put right): x64 exit code 3 (resumed one
+      byte into the instruction), x86 never stopped again.
+- [x] **Inside the pump of a synthetic call, a handler that raises: the call
+      completes and the program runs to its end**
+      (`CallPumpHandlerThatRaises_TheCallCompletes_AndTheProgramRunsToItsEnd`):
+      at `PS_PKGLOAD_BEFORE` of `-pkgloadeval`, `LoadPackageForEval()`
+      evaluated, the first load event inside the call gets a failing handler.
+      The evaluation must answer 11, the engine count one continuation, the
+      notice "while a function of the program ran for the debugger" come once,
+      and the program end normally. Control (the pump's guard re-raising): the
+      exception leaves the evaluation and the test errors with it, the event
+      left outstanding with the calling thread inside the call.
+- [x] **A MAP whose index thread raises says so, and nobody waits for it**
+      (`IndexThreadThatRaises_SaysSo_AndNobodyWaitsForTheIndex`,
+      `MapReaderTests.pas`): a synthetic MAP with one detailed-map row at
+      offset `$FFFFFFFFFFFFFFF0` (it carries when added to the segment's
+      address: `EIntOverflow` on the index thread). `BackgroundIndexFailure`
+      must name the file and the exception, the index must not be pending,
+      twenty name lookups must take under 250 ms (each waited 50 ms for
+      publics that would never come) and the line-record enumeration must
+      answer at once, incomplete. The same MAP without the row: no failure.
+      Control (the catch at the top of the thread re-raising): "the reader
+      does not say so".
+- [x] **The session tells the user once, and debugs on**
+      (`MapWhoseIndexThreadRaises_IsToldOnce_AndTheSessionDebugsOn`): the
+      fixture's own MAP with that row inserted, launched `-spin 10`, stopped at
+      entry and pumped 800 ms, then run to its end: exactly one notice "The
+      index of ProfilerSample.map could not be built (EIntOverflow: ...)", and
+      the program ends normally; with the sound MAP, none. Control (as above):
+      "told 0 time(s)" on both bitnesses.
+
+Not covered: the late-trap test inside the pump of a synthetic call (an
+evaluation at a stop while traps of a breakpoint removed at that stop are
+queued) and a one-shot of a step spent while another thread's trap on it was
+queued are guarded by the same rule, not provoked by a test. A resume command
+that raises half-way is guarded, not provoked (nothing can make it raise from
+outside). The failure path of the RSM reader's index thread and of the
+prefetcher's worker loop are written like the MAP's and are not provoked: no
+input making them raise is known. The purge of tombstones at a module's unload
+cannot be observed: a trap on an unloaded mapping cannot arrive.
 
 ## What the suite does NOT prove (2026-08-08)
 

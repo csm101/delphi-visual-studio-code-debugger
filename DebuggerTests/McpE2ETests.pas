@@ -368,6 +368,7 @@ type
     procedure AttachStopsContinuesAndDetaches(Is64: Boolean);
     procedure AttachWithAProfile(Is64: Boolean);
     procedure SessionAttach(Is64, AskForTheStop: Boolean);
+    procedure RemoveAHotBreakpointAndRunOn(Is64: Boolean);
   public
     // Both bitnesses, a program that is running (parked in a wait): the answer
     // comes at once, with state stopped, the reason, the main thread and its
@@ -381,6 +382,14 @@ type
     // (TAttachOptions.StopAfterAttach). Without it an attached program runs
     // on and no stop is reported, which is what DAP relies on.
     [Test] procedure SessionAttach_ReportsTheStopOnlyWhenAskedTo;
+    // The scenario of the report (docs/TEST_CATALOG.md, "AN"): attached, the
+    // program's four workers spin through one line; a breakpoint set there
+    // stops one of them while the others' traps on it are queued, and
+    // remove_all_breakpoints at that stop. Continued, the program runs on;
+    // detached, it ends normally. The queued traps used to reach it as
+    // breakpoints nobody planted: on x64 it died (exit code 1 or $C0000005),
+    // 3 runs of 3.
+    [Test] procedure Attach_BreakpointRemovedWhileOtherThreadsTrapOnIt_TheProgramRunsOn;
   end;
 
   // The collection lifecycle, complete (docs/PROFILER_COVERAGE_PLAN.md,
@@ -7254,6 +7263,67 @@ begin
   for var Is64 in [True, False] do
     for var AskForTheStop in [False, True] do
       SessionAttach(Is64, AskForTheStop);
+  AssertNoProblems;
+end;
+
+procedure TMcpAttachTests.RemoveAHotBreakpointAndRunOn(Is64: Boolean);
+// A race: traps are queued behind the stop or they are not. Three attempts.
+// On x86 a stale trap handed to the program leaves it running
+// (docs/TRAPS.md): there this test cannot fail, and the protocol-free test of
+// the same case reads the engine's late-trap counter instead
+// (CodePatchTests, section 11).
+const
+  ATTEMPTS = 3;
+begin
+  for var Attempt := 1 to ATTEMPTS do begin
+    var Caption := Format('ProfilerSample %s, attempt %d', [CovBits(Is64), Attempt]);
+    var Exe := CovFixture('ProfilerSample.exe', Is64);
+    var Child: TCovChild;
+    Assert.IsTrue(Child.Start(Exe, '-wait-debugger -hot'), Caption + ': the fixture did not start');
+    try
+      var C := TMcpTestClient.Start(CovMcpExe);
+      try
+        C.Call('initialize', nil).Free;
+        CovToolJson(C, 'attach_to_process', LifeAttachArgs(Child.Info.dwProcessId, False)).Free;
+        // The workers start a second after the attach; the breakpoint goes in
+        // while they spin.
+        CovToolJson(C, 'continue_and_wait', CovJson('{"timeoutMs":2500}')).Free;
+        LifeBreakpointAt(C, COV_SAMPLE_SOURCE, 'PS_HOT_LINE');
+        var Stop := CovToolJson(C, 'wait_until_stopped', CovJson('{"timeoutMs":10000}'));
+        try
+          Check((Stop.GetValue<string>('state', '') = 'stopped') and
+            (Stop.GetValue<string>('stopReason', '') = 'breakpoint'), Caption + ': the breakpoint on the hot line ' +
+            'did not stop the program: ' + Stop.ToJSON);
+        finally
+          Stop.Free;
+        end;
+        CovTool(C, 'remove_all_breakpoints', nil);
+        var After := CovToolJson(C, 'continue_and_wait', CovJson('{"timeoutMs":1500}'));
+        try
+          Check(After.GetValue<string>('state', '') = 'running', Caption + ': continued after its breakpoint was ' +
+            'removed at the stop, the program did not run on: ' + After.ToJSON);
+        finally
+          After.Free;
+        end;
+        var IsError: Boolean;
+        var Detached := C.CallToolText('detach_debugger', nil, IsError);
+        Check(not IsError, Caption + ': the detach failed: ' + Detached);
+      finally
+        C.Free;
+      end;
+      var ExitCode: DWORD;
+      Check(Child.WaitForTheEnd(30000, ExitCode) and (ExitCode = 0), Format('%s: after the detach the program ' +
+        'did not end normally (exit code %d, $%x)', [Caption, Integer(ExitCode), ExitCode]));
+    finally
+      Child.Close;
+    end;
+  end;
+end;
+
+procedure TMcpAttachTests.Attach_BreakpointRemovedWhileOtherThreadsTrapOnIt_TheProgramRunsOn;
+begin
+  for var Is64 in [True, False] do
+    RemoveAHotBreakpointAndRunOn(Is64);
   AssertNoProblems;
 end;
 

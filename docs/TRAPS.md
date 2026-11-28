@@ -164,6 +164,10 @@ absurdly.
   without its backslashes, the expression becomes `s/r?n/rn/`, and the first
   `n` of every line turns into `rn` (`urnit McpProfilerToolSchemas;`,
   `implemerntation`). The file had to be written again.
+- **In a CRLF file `.` matches the `\r` of a blank line.** Re-indenting a range
+  with `perl -pi -e 's/^(?=.)/  / if $. >= A && $. <= B'` indented the blank
+  lines too (two spaces before the `\r`). Match `(?=[^\r\n])`, or strip
+  `^[ \t]+(\r?\n)$` afterwards.
 - **After any unit move, re-verify all four builds**: DAP (`.cfg` + `.dpr`
   in-clauses + `.dproj`), `scripts/build_mcp.bat`, `RunTests`/`build_runner`, and DevTools
   `build_all.bat` flags.

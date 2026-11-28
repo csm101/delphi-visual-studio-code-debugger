@@ -183,6 +183,10 @@ type
     // The failure PumpGuarded reported last: one that recurs on every turn of
     // the front end's loop is said once, not a hundred times a second.
     FLastPumpFailure: string;
+    // The index failures of symbol readers already told to the user (a reader's
+    // background index thread that raised): each is said once.
+    FReportedIndexFailures: TList<string>;
+    FLastIndexFailureCheck: UInt64;
     FOnDllLoadedHook:           TSessionDllLoadedEvent;
     FOnModuleSymbolsLoadedHook: TSessionModuleSymbolsEvent;
     FOnBreakpointChanged:       TSessionBpChangedEvent;
@@ -414,6 +418,9 @@ type
     procedure ArmLineProbesAtModuleLoad(const ModuleName: string);
     procedure ArmLineProbesAtEntryPoint(Base: UInt64);
     procedure RetryWaitingLineProbes;
+    // Paced, from Pump: tells the user, once per reader, that the background
+    // index of one of its symbol files could not be built.
+    procedure ReportBackgroundIndexFailures;
     procedure KeepLineProbeResults;
     // The profiler's view of a loaded module, by name and load address (0: the
     // mapping of that name loaded last); with LoadSymbols its debug information
@@ -984,6 +991,7 @@ begin
   FDataBreakpoints := TList<TSessionDataBreakpoint>.Create;
   FDebuggeeOutput := TList<string>.Create;
   FDebuggerOutput := TList<string>.Create;
+  FReportedIndexFailures := TList<string>.Create;
   FExceptionLog   := TList<TLoggedException>.Create;
   FExpander    := TVariableExpander.Create;
   FBpEval      := TBpEvaluator.Create;
@@ -1038,6 +1046,7 @@ begin
   FSafePolicy.Free;
   FExceptionLog.Free;
   FDebuggerOutput.Free;
+  FReportedIndexFailures.Free;
   FDebuggeeOutput.Free;
   FLoader.Free;          // removes its module providers from FDebugInfo, frees
                          // the registry; main readers released below via ARC
@@ -1182,6 +1191,8 @@ begin
   FDebugger.OnExceptionLogged := HandleExceptionLogged;
   FDebugger.OnDllLoaded   := HandleDllLoaded;
   FDebugger.OnDllUnloaded := HandleDllUnloaded;
+  // The readers of a new process are new: what one of them fails at is said again.
+  FReportedIndexFailures.Clear;
   // Where a source breakpoint may be written, and where its copies go, is
   // decided by the analysis this session owns. An engine without the
   // interface plants as it always did.
@@ -1396,6 +1407,7 @@ begin
   PublishPrefetchedSymbols;
   RejudgeBreakpointsOfModulesThatBecameReady;
   RetryWaitingLineProbes;
+  ReportBackgroundIndexFailures;
   if FProfiler.Active then
     FProfiler.Pump;
   if FRunDeadline <> 0 then
@@ -1449,11 +1461,25 @@ function TDebugSession.PumpGuarded: Boolean;
 // taking a launched debuggee with it. The cause is not swallowed here: it goes
 // to the user as a debugger notice and to the log with its stack.
 //
-// What this cannot do is finish what the pump was doing. A debug event whose
-// handler raised before continuing it leaves the debuggee suspended, and a stop
-// whose handler raised is not announced; the notice says so.
+// What this cannot do is finish what the pump was doing. The engine continues
+// a debug event whose handler raised before continuing it, so the program runs
+// on (TWinDebugger.ContinueEventAfterAFailedHandler), but whatever that handler
+// was about -- a hit to count, a logpoint, a step to land -- is lost; and a stop
+// whose notification raised is held but not announced. The notice says which.
+
+  // How many debug events the engine had to continue itself so far because
+  // their handler raised first (an engine without the count: none).
+  function EventsTheEngineContinued: Integer;
+  begin
+    Result := 0;
+    var Stats: IEventLoopStats;
+    if Supports(FDebugger, IEventLoopStats, Stats) then
+      Result := Stats.EventsContinuedAfterAFailedHandler;
+  end;
+
 begin
   Result := True;
+  var ContinuedBefore := EventsTheEngineContinued;
   try
     Pump;
   except
@@ -1466,11 +1492,31 @@ begin
       DapLog('EXCEPTION in the debug-event pump: ' + Failure);
       if E.StackTrace <> '' then
         DapLog('  raised at:'#13#10 + E.StackTrace);
-      HandleEngineNotice(Format('Delphi debugger: internal error while handling a debug event (%s). ' +
-        'The session is kept, but what the debugger was doing is incomplete: if the program no longer ' +
-        'responds, or a stop is not shown, stop the session and start it again. The debugger log has the details.',
-        [Failure]));
+      var WhatBecameOfIt := 'The session is kept, but what the debugger was doing is incomplete: if a stop is ' +
+        'not shown, stop the session and start it again.';
+      if EventsTheEngineContinued > ContinuedBefore then
+        WhatBecameOfIt := 'The session is kept and the debug event was continued, so the program runs on; what ' +
+          'the debugger was doing with that event is incomplete (a breakpoint hit, a logpoint or a step may ' +
+          'have been lost).';
+      HandleEngineNotice(Format('Delphi debugger: internal error while handling a debug event (%s). %s ' +
+        'The debugger log has the details.', [Failure, WhatBecameOfIt]));
     end;
+  end;
+end;
+
+procedure TDebugSession.ReportBackgroundIndexFailures;
+const
+  CHECK_EVERY_MS = 250;
+begin
+  var Now64 := GetTickCount64;
+  if Now64 - FLastIndexFailureCheck < CHECK_EVERY_MS then
+    Exit;
+  FLastIndexFailureCheck := Now64;
+  for var Failure in FDebugInfo.BackgroundIndexFailures do begin
+    if FReportedIndexFailures.Contains(Failure) then
+      Continue;
+    FReportedIndexFailures.Add(Failure);
+    HandleEngineNotice('Delphi debugger: ' + Failure + ' The debugger log has the details.');
   end;
 end;
 

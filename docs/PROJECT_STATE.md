@@ -821,8 +821,12 @@ fixed. Increment 8 is done: the whole collection lifecycle over MCP
 (`profile_run` / `profile_wait`, `appendTo`, pause, resume, clear, snapshot,
 archives, `coverage_reference`, `coverage_diff`; 70 tools), and the MCP attach
 tools now stop the program and answer at once (owner decision) instead of
-answering `running` after 30 s. Suite on the branch: 1693 found / 1689 pass /
-0 fail / 4 ignored. Next: the release with coverage stage 1 and the 0.9.4
+answering `running` after 30 s. Three more released-engine defects are fixed:
+removing a breakpoint while other threads' traps on it were queued killed the
+debuggee (tombstones for breakpoint addresses, as the probes have); a debug
+event whose handler raised was never continued; a symbol reader's index thread
+that raised left its index pending for ever. Suite on the branch: 1702 found /
+1698 pass / 0 fail / 4 ignored. Next: the release with coverage stage 1 and the 0.9.4
 debugger fixes (owner decision 1), then increment 9 (relocation).
 
 1. **The MCP server gains a profiler and code coverage** — one server, one

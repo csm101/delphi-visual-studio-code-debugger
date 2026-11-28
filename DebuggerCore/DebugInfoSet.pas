@@ -76,6 +76,7 @@ type
     FPointeeKindProviders: TList<ITypePointeeKindProvider>;
     FHierProviders:   TList<IClassHierarchyProvider>;
     FBgIndexProviders: TList<IBackgroundIndexProvider>;
+    FIndexFailureProviders: TList<IBackgroundIndexFailureProvider>;
     function IsSuspectMisTag(const T: string): Boolean;
     // The class-ancestor subset of the above: only a class may refine a class.
     function IsClassAncestorMisTag(const T: string): Boolean;
@@ -212,6 +213,12 @@ type
     // callers can bound a retry by "something is still indexing" instead of a
     // blind fixed sleep.
     function  AnyBackgroundIndexingPending: Boolean;
+    /// <summary>What ended the background index build of every registered
+    /// provider whose build did not complete (a reader's index thread that
+    /// raised). To be called on the thread that registers providers.</summary>
+    /// <returns>One sentence per failed provider, each naming its file; empty
+    /// when none failed.</returns>
+    function  BackgroundIndexFailures: TArray<string>;
     // Diagnostic: enumerates every (already-loaded) local-symbol provider's
     // proc name list. Used by the BP-callback failure log to figure out
     // why a function the MAP knows about can't be looked up via RSM.
@@ -272,6 +279,7 @@ begin
   FPointeeKindProviders := TList<ITypePointeeKindProvider>.Create;
   FHierProviders   := TList<IClassHierarchyProvider>.Create;
   FBgIndexProviders := TList<IBackgroundIndexProvider>.Create;
+  FIndexFailureProviders := TList<IBackgroundIndexFailureProvider>.Create;
 end;
 
 destructor TDebugInfoSet.Destroy;
@@ -296,6 +304,7 @@ begin
   FPointeeKindProviders.Free;
   FHierProviders.Free;
   FBgIndexProviders.Free;
+  FIndexFailureProviders.Free;
   inherited;
 end;
 
@@ -368,6 +377,9 @@ begin
   var BgIdxP: IBackgroundIndexProvider;
   if Supports(Provider, IBackgroundIndexProvider, BgIdxP) then
     FBgIndexProviders.Add(BgIdxP);
+  var FailureP: IBackgroundIndexFailureProvider;
+  if Supports(Provider, IBackgroundIndexFailureProvider, FailureP) then
+    FIndexFailureProviders.Add(FailureP);
   Inc(FRevision);
 end;
 
@@ -480,6 +492,9 @@ begin
   var BgIdxP: IBackgroundIndexProvider;
   if Supports(Provider, IBackgroundIndexProvider, BgIdxP) then
     FBgIndexProviders.Remove(BgIdxP);
+  var FailureP: IBackgroundIndexFailureProvider;
+  if Supports(Provider, IBackgroundIndexFailureProvider, FailureP) then
+    FIndexFailureProviders.Remove(FailureP);
   Inc(FRevision);
 end;
 
@@ -489,6 +504,16 @@ begin
     if P.BackgroundIndexingPending then
       Exit(True);
   Result := False;
+end;
+
+function TDebugInfoSet.BackgroundIndexFailures: TArray<string>;
+begin
+  Result := nil;
+  for var P in FIndexFailureProviders do begin
+    var Failure := P.BackgroundIndexFailure;
+    if Failure <> '' then
+      Result := Result + [Failure];
+  end;
 end;
 
 function TDebugInfoSet.Revision: UInt64;

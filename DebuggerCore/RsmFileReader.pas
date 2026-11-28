@@ -18,7 +18,8 @@ uses
 type
   TRsmFile = class(TInterfacedObject, ILocalSymbolProvider, IGlobalSymbolProvider,
                    IEnumInfoProvider, IClassMemberProvider, IUnitScopedLocalProvider,
-                   IUnitUsesProvider, IUnitScopedConstProvider)
+                   IUnitUsesProvider, IUnitScopedConstProvider,
+                   IBackgroundIndexFailureProvider)
   private
     // Memory-mapped file handles
     FFileHandle:     THandle;
@@ -146,6 +147,9 @@ type
     // the mapped view out from under it. Same defect and same fix as TMapFile.
     FIndexThread:    TThread;
     FStopIndexing:   Integer;   // interlocked
+    // What ended the index thread before the index was complete; '' when
+    // nothing did. Written by the worker (NoteIndexFailure), read under FLock.
+    FIndexFailure:   string;
 
     procedure OpenMappedFile(const Path: string);
     procedure CloseMappedFile;
@@ -165,6 +169,12 @@ type
     // The whole cold-path index build, as run on the background index thread:
     // the two phase waves, then serialise -> publish readiness -> write.
     procedure BuildIndexAndPublish(const SidecarPath: string);
+    // The top of the index thread: BuildIndexAndPublish with nothing allowed to
+    // leave it. An exception there used to end the thread without a word.
+    procedure RunIndexThread(const SidecarPath: string);
+    // Logs the exception that ended the index build and keeps what it means
+    // for BackgroundIndexFailure.
+    procedure NoteIndexFailure(E: Exception);
     // Signals the background indexer to stop and JOINS it. Must run before any
     // state it touches is freed.
     procedure StopIndexThread;
@@ -232,6 +242,13 @@ type
     // from the index must not pin it after a False (the answer was computed
     // against a half-built index and would stay wrong for the whole session).
     function WaitForIndex: Boolean;
+    /// <summary>IBackgroundIndexFailureProvider: what ended the background
+    /// index build before it was complete. The index is marked ready all the
+    /// same, so nothing waits for it; it holds what the phases that finished
+    /// had filled in, and no sidecar is written from it.</summary>
+    /// <returns>A sentence naming the file and the exception; '' when the
+    /// build runs, completed, or never started.</returns>
+    function BackgroundIndexFailure: string;
     // Diagnostic: expose LookupTypeName for DevTools probes.
     function  DiagLookupTypeName(TypeId: Integer): string;
     function  DiagTypeIdsForName(const Substring: string): TArray<TPair<Integer, string>>;
@@ -719,9 +736,10 @@ begin
   // The thread reference is KEPT and joined by the destructor.
   StopIndexThread;   // a re-load must not leave a second worker running
   AtomicExchange(FStopIndexing, 0);
+  FIndexFailure := '';
   FIndexThread := TThread.CreateAnonymousThread(procedure
   begin
-    BuildIndexAndPublish(SidecarPath);
+    RunIndexThread(SidecarPath);
   end);
   FIndexThread.FreeOnTerminate := False;
   FIndexThread.Start;
@@ -739,6 +757,63 @@ end;
 function TRsmFile.IndexingCancelled: Boolean;
 begin
   Result := AtomicCmpExchange(FStopIndexing, 0, 0) <> 0;
+end;
+
+procedure TRsmFile.RunIndexThread(const SidecarPath: string);
+begin
+  try
+    BuildIndexAndPublish(SidecarPath);
+  except
+    // Nothing leaves the thread: the RTL would keep the exception as the
+    // thread's FatalException, where nobody reads it. BuildIndexAndPublish has
+    // marked the index ready on its way out, so nobody waits for it either.
+    on E: Exception do
+      NoteIndexFailure(E);
+  end;
+end;
+
+procedure TRsmFile.NoteIndexFailure(E: Exception);
+
+  // The phases run under TParallel.For, which reports what they raised as one
+  // EAggregateException that names none of them.
+  function Described: string;
+  begin
+    Result := E.ClassName + ': ' + E.Message;
+    if not (E is EAggregateException) then
+      Exit;
+    var Inner := '';
+    for var I := 0 to EAggregateException(E).Count - 1 do begin
+      if Inner <> '' then
+        Inner := Inner + '; ';
+      Inner := Inner + EAggregateException(E).InnerExceptions[I].ClassName + ': ' +
+        EAggregateException(E).InnerExceptions[I].Message;
+    end;
+    if Inner <> '' then
+      Result := Inner;
+  end;
+
+begin
+  var Text := Format('The index of %s could not be built (%s): locals, globals and types from this file ' +
+    'are incomplete for this session.', [ExtractFileName(FRsmPath), Described]);
+  FLock.Acquire;
+  try
+    FIndexFailure := Text;
+  finally
+    FLock.Release;
+  end;
+  DapLog(Format('[RSM] INDEX THREAD FAILED for %s -- %s', [FRsmPath, Text]));
+  if E.StackTrace <> '' then
+    DapLog('[RSM]   raised at:'#13#10 + E.StackTrace);
+end;
+
+function TRsmFile.BackgroundIndexFailure: string;
+begin
+  FLock.Acquire;
+  try
+    Result := FIndexFailure;
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TRsmFile.BuildIndexAndPublish(const SidecarPath: string);

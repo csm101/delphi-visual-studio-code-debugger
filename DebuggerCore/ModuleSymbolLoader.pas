@@ -105,7 +105,18 @@ type
     FWake:    TEvent;
     FPending: TList<TPrefetchRequest>;
     FDone:    TList<TPrefetchOutcome>;
+    // Interlocked; 1 once the worker has ended on an exception (Execute). A
+    // request pushed after that is answered at once, with nothing parsed.
+    FWorkerGone: Integer;
+    // The top of the worker thread: ServeRequests with nothing allowed to
+    // leave it.
     procedure Execute;
+    procedure ServeRequests;
+    // The worker is gone: every request still queued is answered with an
+    // empty outcome, which is what clears its module's claim.
+    procedure AbandonQueuedRequests(const Why: string);
+    // An outcome with nothing parsed, saying why.
+    class function EmptyOutcome(const Req: TPrefetchRequest; const Why: string): TPrefetchOutcome; static;
   public
     constructor Create;
     destructor  Destroy; override;
@@ -424,7 +435,7 @@ type
 implementation
 
 uses
-  Winapi.Windows, System.IOUtils, PeSymbolSupport;
+  Winapi.Windows, System.IOUtils, PeSymbolSupport, DapProtocol;
 
 var
   // -1 = not yet resolved from the environment, 0 = off, 1 = on.
@@ -683,6 +694,40 @@ end;
 
 procedure TSymbolPrefetcher.Execute;
 begin
+  try
+    ServeRequests;
+  except
+    // Each request is parsed under a guard of its own (ServeRequests); this is
+    // for the rest of the loop. Ended without a word, the worker would leave
+    // every queued module claimed for the rest of the session.
+    on E: Exception do
+      AbandonQueuedRequests(Format('the worker thread ended on %s: %s', [E.ClassName, E.Message]));
+  end;
+end;
+
+class function TSymbolPrefetcher.EmptyOutcome(const Req: TPrefetchRequest; const Why: string): TPrefetchOutcome;
+begin
+  Result := Default(TPrefetchOutcome);
+  Result.Req  := Req;
+  Result.Logs := [Format('Symbol prefetch failed for %s: %s', [Req.Name, Why])];
+end;
+
+procedure TSymbolPrefetcher.AbandonQueuedRequests(const Why: string);
+begin
+  DapLog('Symbol prefetch: ' + Why + '; the modules still queued are loaded on the dispatch thread');
+  FLock.Acquire;
+  try
+    AtomicExchange(FWorkerGone, 1);
+    for var Req in FPending do
+      FDone.Add(EmptyOutcome(Req, Why));
+    FPending.Clear;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TSymbolPrefetcher.ServeRequests;
+begin
   while AtomicCmpExchange(FStop, 0, 0) = 0 do begin
     var Req: TPrefetchRequest;
     var Got := False;
@@ -708,9 +753,8 @@ begin
         // An outcome MUST be produced for every popped request: publishing is
         // what clears the module's claim, and a stranded claim would make the
         // dispatch thread skip that module for the rest of the session.
-        Outcome := Default(TPrefetchOutcome);
-        Outcome.Req  := Req;
-        Outcome.Logs := [Format('Symbol prefetch failed for %s: %s', [Req.Name, E.Message])];
+        Outcome := EmptyOutcome(Req, E.ClassName + ': ' + E.Message);
+        DapLog(Outcome.Logs[0]);
       end;
     end;
     FLock.Acquire;
@@ -726,6 +770,11 @@ procedure TSymbolPrefetcher.Push(const Req: TPrefetchRequest; HighPriority: Bool
 begin
   FLock.Acquire;
   try
+    // Nobody would ever pop it.
+    if AtomicCmpExchange(FWorkerGone, 0, 0) <> 0 then begin
+      FDone.Add(EmptyOutcome(Req, 'the worker thread has ended'));
+      Exit;
+    end;
     if HighPriority then
       FPending.Insert(0, Req)
     else

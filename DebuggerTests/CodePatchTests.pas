@@ -36,6 +36,12 @@
 //  10. THE REQUESTS. Armed while the MAP that names the bodies of anonymous
 //      methods is still indexing, a request gets those bodies once it is
 //      ready (x86; no process, the engine is a recording fake).
+//  11. BREAKPOINT TOMBSTONES. A breakpoint removed at its stop while other
+//      threads' traps on it are queued: each is put back on its instruction.
+//  12. A HANDLER THAT RAISES before it continues its event (main loop and
+//      the pump of a synthetic call): the event is continued with the status
+//      safe for its kind, and the program runs on.
+//  13. A SYMBOL READER WHOSE INDEX THREAD RAISES is told to the user once.
 //
 // Protocol-free: every test drives TDebugSession directly. The fixture is
 // DebuggerTests\TestTarget\ProfilerSample.dpr, with the existing
@@ -58,6 +64,7 @@ type
     FProblems: TList<string>;
     procedure Check(Condition: Boolean; const Problem: string);
     procedure AssertNoProblems;
+    procedure RemoveAtItsStopWithTrapsQueued(ByAddress, DetachAtTheStop: Boolean);
   public
     [Setup]    procedure Setup;
     [TearDown] procedure TearDown;
@@ -125,6 +132,44 @@ type
 
     // --- 10. the requests (x86 only: the second routine provider) ---
     [Test] procedure Request_ArmedWhileTheMapIndexes_ArmsTheAnonymousBodiesOnceItIsReady;
+
+    // --- 11. a breakpoint removed while other threads' traps on it are queued ---
+    // Four threads spin through one line; a breakpoint set there stops one of
+    // them while the others have trapped on the same $CC and wait in the
+    // queue. The breakpoint is removed at that stop and the program continued:
+    // those traps arrive for an address no record holds any more, and were
+    // handed to the program as breakpoints nobody planted (x64: exit code 1 or
+    // $C0000005). The record's tombstone puts each thread back on its
+    // instruction. A source breakpoint and an address breakpoint: the two
+    // removal paths of the engine (ClearBreakpointsByFile,
+    // ClearAddressBreakpointsByModule; both end in DeleteBreakpointRecord).
+    [Test] procedure SourceBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound;
+    [Test] procedure AddressBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound;
+    // The same breakpoint removed at its stop, and the debugger detaches from
+    // there: the drain of the detach finds the queued traps by the tombstone.
+    [Test] procedure BreakpointRemovedAtItsStop_ThenDetached_TrapsQueuedOnIt_AreRewound;
+
+    // --- 12. a handler that raises before it continues its debug event ---
+    // Every kind of event the program raises gets a handler that fails first
+    // (a test hook): the loop continues each with the status safe for its kind
+    // and the program runs to its end, its Delphi exception caught by its own
+    // handler.
+    [Test] procedure EventHandlersThatRaise_TheEventsAreContinued_AndTheProgramRunsToItsEnd;
+    // The same for a breakpoint hit and for the single step that re-arms the
+    // breakpoint: the thread runs its instruction once, the program computes
+    // what it computes undisturbed, and the breakpoint still stops.
+    [Test] procedure BreakpointAndReArmHandlersThatRaise_TheInstructionRunsOnce_AndTheBreakpointStillStops;
+    // Inside the pump of a synthetic call: the load event the call itself
+    // raises gets a handler that fails. The event is continued, the call
+    // returns its value, and the program runs to its end.
+    [Test] procedure CallPumpHandlerThatRaises_TheCallCompletes_AndTheProgramRunsToItsEnd;
+
+    // --- 13. a symbol reader whose index thread raises ---
+    // The executable's MAP is a copy with one corrupt row, which makes its
+    // index thread raise. That ended the thread without a word; the session
+    // now tells the user once, naming the file and the exception, and debugs on
+    // (the line records come from TD32). The sound MAP: nothing said.
+    [Test] procedure MapWhoseIndexThreadRaises_IsToldOnce_AndTheSessionDebugsOn;
   end;
 
 implementation
@@ -133,7 +178,7 @@ uses
   Winapi.Windows, System.IOUtils,
   DebugTarget, DebugInfoTypes, DebugSessionTypes, DebugSession,
   TD32FileReader, MapFileReader, CodeMap, Disassembler, ZydisDisassembler, PeImageFile, RoutineAnalysis,
-  LiveCodeAnalysis, CodePatchMap, LineProbes, TestTempDirs;
+  LiveCodeAnalysis, CodePatchMap, LineProbes, TestTempDirs, WinDebuggerBase;
 
 const
   SAMPLE_NAME     = 'ProfilerSample';
@@ -3346,6 +3391,446 @@ begin
   finally
     Image.Free;
     Sample.Free;
+  end;
+  AssertNoProblems;
+end;
+
+{ 11. breakpoint tombstones }
+
+function EventLoopStats(Session: TDebugSession): IEventLoopStats;
+begin
+  Assert.IsTrue(Supports(Session.Debugger, IEventLoopStats, Result), 'the engine does not implement IEventLoopStats');
+end;
+
+// Where the session has the module of that name; 0 when it lists none.
+function ModuleBaseIn(Session: TDebugSession; const ModuleName: string): UInt64;
+begin
+  Result := 0;
+  for var Module in Session.GetModules do
+    if SameText(Module.Name, ModuleName) then
+      Exit(Module.Base);
+end;
+
+// A race: a trap is queued behind the stop or it is not. Measured before the
+// fix with the scripts of the report (attach, a breakpoint set while the four
+// workers spin, removed at its stop): 3 runs of 3 died on x64. On x86 a stale
+// trap handed to the program leaves it running (docs/TRAPS.md), so there the
+// late-trap counter is what shows whether the queued traps were recognised.
+procedure TCodePatchTests.RemoveAtItsStopWithTrapsQueued(ByAddress, DetachAtTheStop: Boolean);
+const
+  ATTEMPTS   = 3;
+  // The program sleeps a second after the attach before its threads start.
+  WARM_UP_MS = 1500;
+  RUN_ON_MS  = 1000;
+begin
+  var Line := MarkerLine('PS_HOT_LINE');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Sample := TModuleFile.Create(Binary.Exe, SAMPLE_SOURCE);
+    try
+      var Records := Sample.RvasOfLine(Line);
+      Assert.IsTrue(Length(Records) > 0, Binary.Caption + ': the hot line has no line record');
+      var Recognised := 0;
+      for var Attempt := 1 to ATTEMPTS do begin
+        var Caption := Format('%s, attempt %d', [Binary.Caption, Attempt]);
+        var Process: TWaitingProcess;
+        Assert.IsTrue(Process.Start(Binary, '-hot'), Binary.Caption + ': CreateProcess failed');
+        try
+          var Session := AttachTo(Binary, Process.Info.dwProcessId);
+          try
+            PumpFor(Session, WARM_UP_MS);
+            // Set while the workers spin through the line.
+            var AddressBp := Default(TSessionBreakpoint);
+            if ByAddress then begin
+              var Base := ModuleBaseIn(Session, ModuleKey(Binary));
+              Assert.IsTrue(Base <> 0, Caption + ': the session does not list the executable');
+              AddressBp := Session.SetAddressBreakpoint(Base + Records[0], '', '', '');
+              Assert.IsTrue(AddressBp.Verified, Caption + ': the address breakpoint was refused: ' + AddressBp.Message);
+            end else
+              SetLines(Session, LineSpecs([Line]));
+            PumpUntilStoppedOrExited(Session, 10000);
+            var Stopped := (Session.State = dsStopped) and (GWatch.LastReason = srBreakpoint);
+            Check(Stopped, Format('%s: the breakpoint on the hot line did not stop the program (state %d, %s)',
+              [Caption, Ord(Session.State), HowItEnded]));
+            // Held past a detach, which lets the engine go.
+            var Stats := EventLoopStats(Session);
+            if Stopped then begin
+              var Before := Stats.LateBreakpointTraps;
+              if ByAddress then begin
+                Assert.IsTrue(Session.RemoveAddressBreakpoint(AddressBp.Id), Caption + ': the address breakpoint ' +
+                  'could not be removed');
+                Session.Pump;
+              end else
+                SetLines(Session, []);
+              if DetachAtTheStop then
+                Session.Detach
+              else begin
+                Session.ContinueExecution;
+                PumpFor(Session, RUN_ON_MS);
+                Check(not Session.HasExited, Format('%s: the program ended after its breakpoint was removed at ' +
+                  'the stop and it was continued (%s): a trap queued behind the stop reached it',
+                  [Caption, HowItEnded]));
+              end;
+              Inc(Recognised, Stats.LateBreakpointTraps - Before);
+            end;
+            Stats := nil;
+            if (not Session.HasExited) and (Session.State <> dsDetached) then
+              Session.Detach;
+          finally
+            Session.Free;
+          end;
+          var ExitCode: DWORD;
+          var Ended := Process.WaitForTheEnd(ExitCode);
+          Check(Ended and (ExitCode = 0), Format('%s: after the detach the program did not end normally (ended %s, ' +
+            'exit code %d, $%x)', [Caption, BoolToStr(Ended, True), Integer(ExitCode), ExitCode]));
+        finally
+          Process.Close;
+        end;
+      end;
+      Check(Recognised > 0, Format('%s: in %d attempts no trap that arrived after the breakpoint had gone was ' +
+        'recognised: none was queued and the test exercised nothing, or each one went to the program',
+        [Binary.Caption, ATTEMPTS]));
+    finally
+      Sample.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCodePatchTests.SourceBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound;
+begin
+  RemoveAtItsStopWithTrapsQueued(False, False);
+end;
+
+procedure TCodePatchTests.AddressBreakpointRemovedAtItsStop_TrapsQueuedOnIt_AreRewound;
+begin
+  RemoveAtItsStopWithTrapsQueued(True, False);
+end;
+
+procedure TCodePatchTests.BreakpointRemovedAtItsStop_ThenDetached_TrapsQueuedOnIt_AreRewound;
+begin
+  RemoveAtItsStopWithTrapsQueued(False, True);
+end;
+
+{ 12. a handler that raises before it continues its debug event }
+
+const
+  // What the hook raises: a check exception, as a real handler raises one.
+  HANDLER_FAILURE = 'a handler that fails before it continues its event';
+  // The kind the hook gives a Delphi exception: its exception code, which no
+  // debug event code is.
+  KIND_DELPHI_EXCEPTION = $0EEDFADE;
+
+function IsBreakpointCode(Code: DWORD): Boolean;
+begin
+  Result := (Code = EXCEPTION_BREAKPOINT) or (Code = $4000001F);   // STATUS_WX86_BREAKPOINT
+end;
+
+function IsSingleStepCode(Code: DWORD): Boolean;
+begin
+  Result := (Code = EXCEPTION_SINGLE_STEP) or (Code = $4000001E);  // STATUS_WX86_SINGLE_STEP
+end;
+
+// The kind of event the hook of EventHandlersThatRaise fails a handler for; 0
+// for the others. Not the creation of the process (nothing works without its
+// handles) nor a breakpoint (the loader's break is where breakpoints go in).
+function KindToFail(const Ev: TDebugEvent): DWORD;
+begin
+  Result := 0;
+  case Ev.dwDebugEventCode of
+    CREATE_THREAD_DEBUG_EVENT, EXIT_THREAD_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT,
+    UNLOAD_DLL_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT:
+      Result := Ev.dwDebugEventCode;
+    EXCEPTION_DEBUG_EVENT:
+      if Ev.Exception.ExceptionRecord.ExceptionCode = KIND_DELPHI_EXCEPTION then
+        Result := KIND_DELPHI_EXCEPTION;
+  end;
+end;
+
+function KindsText(const Kinds: TList<DWORD>): string;
+begin
+  Result := '';
+  for var Kind in Kinds do
+    Result := Result + ' $' + IntToHex(Kind, 1);
+  Result := Result.Trim;
+end;
+
+// Pumps through PumpGuarded, as the front ends do: Pump re-raises what a
+// handler raised once the engine has continued its event. The failures seen.
+function PumpGuardedUntilStoppedOrExited(Session: TDebugSession; TimeoutMs: Cardinal): Integer;
+begin
+  Result := 0;
+  var Deadline := GetTickCount64 + TimeoutMs;
+  while (Session.State <> dsStopped) and (not Session.HasExited) and (GetTickCount64 < Deadline) do
+    if not Session.PumpGuarded then
+      Inc(Result);
+end;
+
+function NoticesContaining(Session: TDebugSession; const Fragment: string): Integer;
+begin
+  Result := 0;
+  for var Text in Session.DrainDebuggerOutput do
+    if Text.Contains(Fragment) then
+      Inc(Result);
+end;
+
+procedure TCodePatchTests.EventHandlersThatRaise_TheEventsAreContinued_AndTheProgramRunsToItsEnd;
+// `-raisecaught` raises one Delphi exception and catches it; continued with
+// DBG_CONTINUE the raise returns like a call and the program ends with code 3.
+// Each kind of event fails once: the first module load, thread start, thread
+// exit, debug string, module unload, the Delphi exception, and the exit of the
+// process (whose handler reports the exit only after its continue).
+const
+  END_TIMEOUT_MS = 30000;
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var FailedOn := TList<DWORD>.Create;
+    TWinDebugger.DebugEventHookForTests :=
+      procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean)
+      begin
+        var Kind := KindToFail(Ev);
+        if InSyntheticCall or (Kind = 0) or FailedOn.Contains(Kind) then
+          Exit;
+        FailedOn.Add(Kind);
+        raise EIntOverflow.Create(HANDLER_FAILURE);
+      end;
+    var Session: TDebugSession := nil;
+    try
+      Session := LaunchSample(Binary, False, '-raisecaught');
+      var Failures := PumpGuardedUntilStoppedOrExited(Session, END_TIMEOUT_MS);
+      var Kinds := KindsText(FailedOn);
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0), Format('%s: with handlers that failed on %s ' +
+        'the program did not run to its end normally (%s)', [Binary.Caption, Kinds, HowItEnded]));
+      Check(FailedOn.Contains(LOAD_DLL_DEBUG_EVENT) and FailedOn.Contains(KIND_DELPHI_EXCEPTION) and
+        FailedOn.Contains(EXIT_PROCESS_DEBUG_EVENT), Format('%s: the handlers failed only on %s: the test did not ' +
+        'exercise a module load, the Delphi exception and the exit', [Binary.Caption, Kinds]));
+      Check(Failures = FailedOn.Count, Format('%s: %d handlers failed and PumpGuarded reported %d',
+        [Binary.Caption, FailedOn.Count, Failures]));
+      Check(EventLoopStats(Session).EventsContinuedAfterAFailedHandler = FailedOn.Count, Format('%s: the engine ' +
+        'continued %d events of failed handlers, %d failed', [Binary.Caption,
+        EventLoopStats(Session).EventsContinuedAfterAFailedHandler, FailedOn.Count]));
+      Check(NoticesContaining(Session, 'the debug event was continued') = 1, Binary.Caption +
+        ': the user was not told once that a debug event was continued after its handler failed');
+    finally
+      TWinDebugger.DebugEventHookForTests := nil;
+      EndSession(Session);
+      FailedOn.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCodePatchTests.BreakpointAndReArmHandlersThatRaise_TheInstructionRunsOnce_AndTheBreakpointStillStops;
+// `-steprace`: a worker runs PS_SR_TICK twenty times and the program checks
+// its sum (exit code 3 when it is wrong). The breakpoint there: the handler of
+// its first hit fails before it has touched anything (the thread one byte into
+// the instruction, the $CC in place), so that hit is lost and the second pass
+// stops; at the continue the handler of the single step that re-arms the
+// breakpoint fails, so the third pass stops only if the byte went back all the
+// same.
+const
+  WAIT_MS = 20000;
+begin
+  var Line := MarkerLine('PS_SR_TICK');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Sample := TModuleFile.Create(Binary.Exe, SAMPLE_SOURCE);
+    var LineVAs: TArray<UInt64> := nil;
+    var FailTheHit := False;
+    var FailTheStep := False;
+    var FailedHits := 0;
+    var FailedSteps := 0;
+    TWinDebugger.DebugEventHookForTests :=
+      procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean)
+      begin
+        if InSyntheticCall or (Ev.dwDebugEventCode <> EXCEPTION_DEBUG_EVENT) then
+          Exit;
+        var Code := Ev.Exception.ExceptionRecord.ExceptionCode;
+        var Address := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+        var AtTheLine := False;
+        for var VA in LineVAs do
+          AtTheLine := AtTheLine or (VA = Address);
+        if FailTheHit and IsBreakpointCode(Code) and AtTheLine then begin
+          FailTheHit := False;
+          Inc(FailedHits);
+          raise EIntOverflow.Create(HANDLER_FAILURE);
+        end;
+        if FailTheStep and IsSingleStepCode(Code) then begin
+          FailTheStep := False;
+          Inc(FailedSteps);
+          raise EIntOverflow.Create(HANDLER_FAILURE);
+        end;
+      end;
+    var Session: TDebugSession := nil;
+    try
+      Session := StoppedAtEntry(Binary, '-steprace');
+      var Base := ModuleBaseIn(Session, ModuleKey(Binary));
+      Assert.IsTrue(Base <> 0, Binary.Caption + ': the session does not list the executable');
+      for var Rva in Sample.RvasOfLine(Line) do
+        LineVAs := LineVAs + [Base + Rva];
+      Assert.IsTrue(Length(LineVAs) > 0, Binary.Caption + ': the line has no record');
+      SetLines(Session, LineSpecs([Line]));
+
+      FailTheHit := True;
+      Session.ContinueExecution;
+      PumpGuardedUntilStoppedOrExited(Session, WAIT_MS);
+      var Stopped := (Session.State = dsStopped) and (CurrentLine(Session) = Line);
+      Check(FailedHits = 1, Binary.Caption + ': no breakpoint event at the line got a failing handler: the test ' +
+        'exercised nothing');
+      Check(Stopped, Format('%s: after the handler of the first hit failed, the next pass did not stop at the line ' +
+        '(%s)', [Binary.Caption, HowItEnded]));
+
+      if Stopped then begin
+        FailTheStep := True;
+        Session.ContinueExecution;
+        PumpGuardedUntilStoppedOrExited(Session, WAIT_MS);
+        Stopped := (Session.State = dsStopped) and (CurrentLine(Session) = Line);
+        Check(FailedSteps = 1, Binary.Caption + ': the single step that re-arms the breakpoint got no failing ' +
+          'handler: the test exercised nothing');
+        Check(Stopped, Format('%s: after the handler of the re-arm step failed, the breakpoint did not stop again ' +
+          '(%s): its byte did not go back', [Binary.Caption, HowItEnded]));
+      end;
+
+      if not Session.HasExited then begin
+        SetLines(Session, []);
+        if Session.State = dsStopped then
+          Session.ContinueExecution;
+        PumpGuardedUntilStoppedOrExited(Session, WAIT_MS);
+      end;
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0), Format('%s: the program did not end normally ' +
+        '(%s): an instruction under the breakpoint did not run exactly once', [Binary.Caption, HowItEnded]));
+    finally
+      TWinDebugger.DebugEventHookForTests := nil;
+      EndSession(Session);
+      Sample.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCodePatchTests.CallPumpHandlerThatRaises_TheCallCompletes_AndTheProgramRunsToItsEnd;
+// `-pkgloadeval`: at PS_PKGLOAD_BEFORE the debugger evaluates
+// LoadPackageForEval, which loads TestPackage.bpl and answers 11. The first
+// load event the call raises gets a failing handler in the pump of the call.
+// Left to escape the pump, the exception left that event outstanding with the
+// calling thread inside the call: continued later, the thread returned to the
+// call's trap, which the main loop handed to the program as a breakpoint
+// nobody planted.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Armed := False;
+    var FailedInTheCall := 0;
+    TWinDebugger.DebugEventHookForTests :=
+      procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean)
+      begin
+        if (not Armed) or (not InSyntheticCall) or (Ev.dwDebugEventCode <> LOAD_DLL_DEBUG_EVENT) then
+          Exit;
+        Armed := False;
+        Inc(FailedInTheCall);
+        raise EIntOverflow.Create(HANDLER_FAILURE);
+      end;
+    var Session: TDebugSession := nil;
+    try
+      Session := StoppedAtEntry(Binary, '-pkgloadeval');
+      SetLines(Session, LineSpecs([MarkerLine('PS_PKGLOAD_BEFORE')]));
+      Assert.IsTrue(RunToNextStop(Session) and (CurrentLine(Session) = MarkerLine('PS_PKGLOAD_BEFORE')),
+        Binary.Caption + ': did not stop before the load: ' + HowItEnded);
+      var Before := EventLoopStats(Session).EventsContinuedAfterAFailedHandler;
+      Armed := True;
+      var Value := Session.Evaluate('LoadPackageForEval()');
+      Armed := False;
+      Check(FailedInTheCall = 1, Binary.Caption + ': no load event inside the call got a failing handler: the ' +
+        'test exercised nothing');
+      Check(Value.Success and Value.Value.StartsWith('11 '), Format('%s: LoadPackageForEval() evaluated to "%s" ' +
+        '(%s) after a handler in its pump failed', [Binary.Caption, Value.Value, Value.ErrorText]));
+      Check(EventLoopStats(Session).EventsContinuedAfterAFailedHandler = Before + 1, Format('%s: the pump ' +
+        'continued %d events of failed handlers, 1 failed', [Binary.Caption,
+        EventLoopStats(Session).EventsContinuedAfterAFailedHandler - Before]));
+      Check(NoticesContaining(Session, 'while a function of the program ran for the debugger') = 1,
+        Binary.Caption + ': the user was not told once of the failure inside the call');
+      SetLines(Session, []);
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not end normally after the call: ' + HowItEnded);
+    finally
+      TWinDebugger.DebugEventHookForTests := nil;
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 13. a symbol reader whose index thread raises }
+
+// The MAP of the fixture with one more row in its detailed map: segment 1 at
+// offset $FFFFFFFFFFFFFFF0, which carries when added to the segment's address
+// -- EIntOverflow on the index thread under the checks this runner is built
+// with, before the reader has published anything.
+function MapWithACorruptRow(const MapPath: string): string;
+const
+  HEADER = 'Detailed map of segments';
+  ROW    = ' 0001:FFFFFFFFFFFFFFF0 00000010 C=CODE     S=.text    G=(none)   M=Corrupt  ACBP=A9'#13#10;
+begin
+  Result := TFile.ReadAllText(MapPath, TEncoding.ANSI);
+  var HeaderAt := Result.IndexOf(HEADER);
+  Assert.IsTrue(HeaderAt >= 0, MapPath + ': no detailed map of segments');
+  // Behind the header's line and the blank line that follows it.
+  var BlankAt := Result.IndexOf(#13#10#13#10, HeaderAt);
+  Assert.IsTrue(BlankAt >= 0, MapPath + ': the detailed map has no rows');
+  Result := Result.Insert(BlankAt + 4, ROW);
+end;
+
+procedure TCodePatchTests.MapWhoseIndexThreadRaises_IsToldOnce_AndTheSessionDebugsOn;
+const
+  NOTICE          = 'could not be built';
+  // More than three turns of the session's paced check (250 ms).
+  STOPPED_PUMP_MS = 800;
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var MapName := ExtractFileName(Binary.Map);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    try
+      var CorruptMap := TPath.Combine(Dir, MapName);
+      TFile.WriteAllText(CorruptMap, MapWithACorruptRow(Binary.Map), TEncoding.ANSI);
+      for var Corrupt in [False, True] do begin
+        var Caption := Binary.Caption + ', sound MAP';
+        var UnderTest := Binary;
+        if Corrupt then begin
+          Caption := Binary.Caption + ', corrupt MAP';
+          UnderTest.Map := CorruptMap;
+        end;
+        var Session := StoppedAtEntry(UnderTest, '-spin 10');
+        try
+          PumpFor(Session, STOPPED_PUMP_MS);
+          var Told: TArray<string> := nil;
+          for var Text in Session.DrainDebuggerOutput do
+            if Text.Contains(NOTICE) then
+              Told := Told + [Text];
+          var Ended: Boolean;
+          RunToTheEnd(Session, Ended);
+          for var Text in Session.DrainDebuggerOutput do
+            if Text.Contains(NOTICE) then
+              Told := Told + [Text];
+          Check(Ended, Caption + ': the program did not end normally: ' + HowItEnded);
+          if not Corrupt then begin
+            Check(Length(Told) = 0, Caption + ': an index failure was told: ' + string.Join(' | ', Told));
+            Continue;
+          end;
+          Check(Length(Told) = 1, Format('%s: the failure of the MAP''s index thread was told %d time(s): %s',
+            [Caption, Length(Told), string.Join(' | ', Told)]));
+          if Length(Told) > 0 then
+            Check(Told[0].Contains(MapName) and Told[0].Contains('EIntOverflow'), Caption + ': the notice does not ' +
+              'name the file and the exception: ' + Told[0]);
+        finally
+          EndSession(Session);
+        end;
+      end;
+    finally
+      DeleteTempDirWithRetry(Dir);
+    end;
   end;
   AssertNoProblems;
 end;

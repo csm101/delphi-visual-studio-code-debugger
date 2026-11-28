@@ -145,8 +145,39 @@ type
     Data:   array[0..$FFF] of Byte;
   end;
 
+  /// <summary>The debug event the engine has read and not continued yet: what
+  /// lets the event loop continue it when its handler raises before doing so
+  /// (TWinDebugger.ContinueEventAfterAFailedHandler).</summary>
+  TEventInHand = record
+    /// <summary>An event was read and has not been continued.</summary>
+    Pending:   Boolean;
+    /// <summary>Process and thread the event is continued under.</summary>
+    ProcessId: DWORD;
+    ThreadId:  DWORD;
+    /// <summary>Its debug event code (EXCEPTION_DEBUG_EVENT, ...).</summary>
+    EventCode: DWORD;
+    /// <summary>Of an exception event: the exception code and address.</summary>
+    ExceptionCode:    DWORD;
+    ExceptionAddress: UInt64;
+    /// <summary>Of an exit-process event: the exit code.</summary>
+    ExitCode: DWORD;
+    /// <summary>Of a create-thread event: the new thread's handle.</summary>
+    NewThreadHandle: THandle;
+    /// <summary>The event's thread was put back where the engine had it
+    /// before a synthetic call (the call returned, faulted or was cut
+    /// short): it is continued as it stands, with DBG_CONTINUE, whatever the
+    /// event was.</summary>
+    ContinueAsIs: Boolean;
+  end;
+
+  /// <summary>Test seam of the event loops: called with every debug event the
+  /// main loop (<c>InSyntheticCall</c> False) or the pump of a synthetic call
+  /// (True) reads, before the event's own handling. A test makes it raise to
+  /// stand for a handler that fails before it continues its event.</summary>
+  TDebugEventHookForTests = reference to procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean);
+
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
-    IStackSampleTarget, IAttachStopTarget)
+    IStackSampleTarget, IAttachStopTarget, IEventLoopStats)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -447,6 +478,25 @@ type
     // Addresses already named in the notice about a breakpoint instruction the
     // debugger did not plant (NoticeForeignBreakpointInstruction).
     FForeignInt3Noticed: TList<UInt64>;
+    // Tombstones of breakpoint bytes: every address at which a breakpoint
+    // record held a $CC in the target, for as long as its mapping lives. A
+    // breakpoint trap that is read after its record has gone (a breakpoint
+    // removed while other threads' traps on it were queued behind a stop, a
+    // step's one-shot spent or cleared while another thread's trap on it was
+    // queued) is recognised by it, and the thread is put back on its
+    // instruction instead of being handed a breakpoint exception at an
+    // address that holds none (LateTrapOfARemovedBreakpoint). The patch map
+    // keeps the tombstones of the probes.
+    FInt3Tombstones:     TDictionary<UInt64, Boolean>;
+    // Traps recognised that way (IEventLoopStats).
+    FLateBreakpointTraps: Integer;
+    // The debug event read and not continued yet, and how many the loop had
+    // to continue itself because their handler raised first.
+    FEventInHand:        TEventInHand;
+    FEventsContinuedAfterAFailedHandler: Integer;
+    // The failure the pump of a synthetic call last told the user of: one that
+    // recurs on every event of a call is said once.
+    FLastCallPumpFailure: string;
     // The pages a stack walk has read, direct-mapped by page number. Valid for
     // ONE walk: the target does not run during it, and nothing else is assumed.
     FWalkPages:          TArray<TStackWalkPage>;
@@ -489,6 +539,41 @@ type
     // about: a breakpoint record (planted or not, refused ones excepted) or an
     // entry of the patch map (armed or a tombstone).
     function  HeldAByteOfOurs(VA: UInt64): Boolean;
+    // PlantInt3: a record holds the $CC at VA from now on.
+    procedure RememberBreakpointByte(VA: UInt64);
+    // The mapping at [Base, Base + Size) is going: its tombstones with it.
+    procedure ForgetBreakpointBytesIn(Base, Size: UInt64);
+    // A breakpoint trap at VA on Tid that no record and no probe answers for:
+    // True when it is the trap of a breakpoint byte of ours that has gone back
+    // since the thread executed it. See the implementation for the rule.
+    function  LateTrapOfARemovedBreakpoint(Tid: DWORD; VA: UInt64): Boolean;
+    // Puts the thread of such a trap back on its instruction and counts it.
+    // The event itself is continued by the caller.
+    procedure RewindLateBreakpointTrap(Tid: DWORD; VA: UInt64; const Where: string);
+    // Every continue of a debug event goes through here, so that the event in
+    // hand is known to be continued or not (FEventInHand).
+    function  ContinueEvent(ProcessId, ThreadId, Status: DWORD): Boolean;
+    // A debug event was read: it is in hand until ContinueEvent releases it.
+    procedure NoteEventInHand(const Ev: TDebugEvent);
+    // The handler of the event in hand raised (main loop). Continues the event
+    // when it was neither continued nor deliberately held by a reported stop;
+    // True when it did.
+    function  ContinueEventAfterAFailedHandler(const Failure: string): Boolean;
+    // Continues the event in hand, still outstanding, with the status that is
+    // safe for its kind, after putting its thread where it can run; counts and
+    // logs it. See the implementation for the status of each kind.
+    function  ContinueTheEventInHandSafely(const Failure: string): Boolean;
+    // The part of that for a breakpoint or single-step event.
+    function  SafeStatusForAFailedTrapHandler(const InHand: TEventInHand): DWORD;
+    // Inside the pump of a synthetic call: the handling of event Ev raised.
+    // False when the call has to end here (an exception event of the calling
+    // thread, held as the stop's event with the thread put back as it was);
+    // True when the pump goes on.
+    function  RecoverFromAFailedCallEvent(const Ev: TDebugEvent; TH: THandle; const SavedCtx: TContext;
+      E: Exception): Boolean;
+    // Tells the user, once per failure text, of a failure the pump of a
+    // synthetic call recovered from (FOnNotice).
+    procedure NoticeRecoveredFailure(const Text: string);
     // A memory write that covers addresses where a breakpoint is planted. The
     // bytes written there become the PROGRAM's bytes -- what every record at
     // the address restores -- and the $CC stays in the target, so the
@@ -956,6 +1041,10 @@ type
     procedure NoteModuleEventSeenInCall(const Ev: TDebugEvent);
     // The queued events, in order, at the next turn of the main loop.
     procedure DeliverModuleEventsSeenInCalls;
+    // One turn of the main loop: the queued commands, then at most one debug
+    // event. ProcessOneEvent is this with the guard that continues an event
+    // whose handling raised.
+    procedure ProcessCommandsAndOneEvent;
     procedure ReportStopped(Reason: TStopReason; VA: UInt64);
     // Thread whose pending event must be released to resume (see FStopEventTid).
     function  ResumeTid: DWORD;
@@ -981,6 +1070,17 @@ type
     function  EffectiveStepReleaseMs: Integer;
     procedure SetDelphiClassFilter(const ClassNames: string);
     procedure ProcessOneEvent; // returns immediately if no event in 10ms
+    /// <summary>IEventLoopStats: breakpoint traps that arrived after their
+    /// breakpoint had been removed and were rewound.</summary>
+    function  LateBreakpointTraps: Integer;
+    /// <summary>IEventLoopStats: debug events the loop continued itself
+    /// because their handler raised before continuing them.</summary>
+    function  EventsContinuedAfterAFailedHandler: Integer;
+    /// <summary>Test seam, nil in production: called by <c>ProcessOneEvent</c>
+    /// and by the pump of a synthetic call with every debug event they read,
+    /// inside the guarded dispatch and before the event's handling.
+    /// Process-wide; a test sets it, and clears it in a <c>finally</c>.</summary>
+    class var DebugEventHookForTests: TDebugEventHookForTests;
     property  Running:   Boolean read FRunning;
     // Thread-safe: called from stdin reader thread
     procedure PostCommand(const Cmd: TCommand);
@@ -1673,6 +1773,7 @@ begin
   FFinalizerCache := TDictionary<string, UInt64>.Create;
   FPatchMap := TCodePatchMap.Create(PatchMemoryAccess);
   FForeignInt3Noticed := TList<UInt64>.Create;
+  FInt3Tombstones := TDictionary<UInt64, Boolean>.Create;
   FModuleEventsSeenInCall := TList<TModuleEventSeenInCall>.Create;
   InitializeCriticalSection(FQueueLock);
   FFirstBreak             := False;
@@ -1713,6 +1814,7 @@ begin
   FStringArenas.Free;
   FFinalizerCache.Free;
   FForeignInt3Noticed.Free;
+  FInt3Tombstones.Free;
   FModuleEventsSeenInCall.Free;
   FPatchMap.Free;
   DeleteCriticalSection(FQueueLock);
@@ -3125,14 +3227,107 @@ begin
   BP.Refused := False;
   if (Sibling >= 0) or UnderProbe then begin
     BP.IsPlanted := True;
+    RememberBreakpointByte(BP.VA);
     Exit;
   end;
   if not WriteByte(BP.VA, $CC) then
     DapLog(Format('PlantInt3 FAIL WriteByte VA=$%x LastError=%d', [BP.VA, GetLastError]))
   else begin
     BP.IsPlanted := True;
+    RememberBreakpointByte(BP.VA);
     DapLog(Format('PlantInt3 OK VA=$%x OrigByte=$%x', [BP.VA, BP.OrigByte]));
   end;
+end;
+
+{ ---------------------------------------------------------------------------
+  Tombstones of breakpoint bytes (docs/DAP_DEBUGGER_ARCHITECTURE.md,
+  "Breakpoints", "A trap that outlives its breakpoint").
+
+  Several threads can execute one $CC within the same microseconds. Each gets
+  a breakpoint event, and the debugger reads them one at a time: the first is
+  reported as a stop, the others wait in the queue with their program counter
+  one byte into the instruction. While the record exists the hit path knows
+  such an event (a record whose byte is suspended). Once the record is GONE --
+  the user removed the breakpoint at that stop, a step's one-shot was spent by
+  the first thread or cleared when the step ended -- "no record at this
+  address" used to mean "not ours": the event was handed to the program as a
+  breakpoint exception at an address that holds no breakpoint, and a detach
+  completed it the same way. x64 dies of it ($80000003, or $C0000005 after
+  resuming one byte in).
+
+  So every address a record ever held a $CC at is remembered for as long as
+  its mapping lives, and a breakpoint trap there that nobody answers for is
+  taken as that late trap when ALL of this holds:
+
+    1. no breakpoint record is at the address (a record, planted or suspended,
+       has its own path), and no probe answered for it;
+    2. the byte there now is NOT a breakpoint instruction;
+    3. the thread stands one byte past the address.
+
+  The program's own `int 3` executed later at such an address fails 2: the
+  byte IS $CC when its event is read, so it is the program's and goes to it.
+  RaiseException(EXCEPTION_BREAKPOINT) fails 3: its thread stands at the
+  exception address, not one byte past it. With 2 and 3 true the instruction
+  the program has at that address cannot have raised the event, so the thread
+  executed a byte that has gone since, and that byte was ours.
+
+  What the rule cannot tell apart, and takes for a late trap: a two-byte
+  `int 3` (CD 03) whose SECOND byte is a remembered address -- a breakpoint
+  once planted inside that instruction -- and a program that writes a $CC
+  there itself, runs it and takes it back before the event is read.
+
+  A tombstone is never written, costs one dictionary entry, and goes when its
+  module unloads and when the process ends. It is keyed by address, like
+  everything else that is purged at an unload (docs/TRAPS.md).
+  --------------------------------------------------------------------------- }
+
+procedure TWinDebugger.RememberBreakpointByte(VA: UInt64);
+begin
+  FInt3Tombstones.AddOrSetValue(VA, True);
+end;
+
+procedure TWinDebugger.ForgetBreakpointBytesIn(Base, Size: UInt64);
+begin
+  if (Size = 0) or (FInt3Tombstones.Count = 0) then
+    Exit;
+  for var VA in FInt3Tombstones.Keys.ToArray do
+    if (VA >= Base) and (VA - Base < Size) then
+      FInt3Tombstones.Remove(VA);
+end;
+
+function TWinDebugger.LateTrapOfARemovedBreakpoint(Tid: DWORD; VA: UInt64): Boolean;
+begin
+  if not FInt3Tombstones.ContainsKey(VA) then
+    Exit(False);
+  if FindBreakpointByVA(VA) >= 0 then
+    Exit(False);
+  var Current: Byte := $CC;
+  if (not ReadByte(VA, Current)) or (Current = $CC) then
+    Exit(False);
+  var Regs: TRegisterSnapshot;
+  if not ReadThreadRegisters(Tid, Regs) then
+    Exit(False);
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  Result := Regs.Pc = VA + 1;
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+end;
+
+procedure TWinDebugger.RewindLateBreakpointTrap(Tid: DWORD; VA: UInt64; const Where: string);
+begin
+  SetRIP(Tid, VA);
+  Inc(FLateBreakpointTraps);
+  DapLog(Format('%s: tid %d trapped at $%x on a breakpoint byte that has been removed since: ' +
+    'put back on the instruction', [Where, Tid, VA]));
+end;
+
+function TWinDebugger.LateBreakpointTraps: Integer;
+begin
+  Result := FLateBreakpointTraps;
+end;
+
+function TWinDebugger.EventsContinuedAfterAFailedHandler: Integer;
+begin
+  Result := FEventsContinuedAfterAFailedHandler;
 end;
 
 // Not every line record is code. On a 32-bit image the record of a unit's final
@@ -3982,7 +4177,7 @@ begin
     end;
     FStepPrevSP := CurSP;
     SetTrapFlag(Tid, True);
-    ContinueDebugEvent(FProcessId, Tid, DBG_CONTINUE);
+    ContinueEvent(FProcessId, Tid, DBG_CONTINUE);
     Exit;
   end;
 
@@ -4006,7 +4201,7 @@ begin
       FStepResumeSP := CurSP + UInt64(TargetLayout.PointerSize);
       {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
       PlantStepBp(RetTop);
-      ContinueDebugEvent(FProcessId, Tid, DBG_CONTINUE);
+      ContinueEvent(FProcessId, Tid, DBG_CONTINUE);
       Exit;
     end;
   end;
@@ -5904,8 +6099,343 @@ end;
 
 procedure TWinDebugger.ReleasePendingEvent(Status: DWORD);
 begin
-  ContinueDebugEvent(FProcessId, ResumeTid, Status);
+  ContinueEvent(FProcessId, ResumeTid, Status);
   FStopEventTid := 0;
+end;
+
+{ ---------------------------------------------------------------------------
+  The event in hand (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Main loop", "A
+  handler that raises").
+
+  Between WaitForDebugEvent and ContinueDebugEvent the whole debuggee is
+  suspended. A handler that raised in between used to leave it so for ever:
+  the front end's loop survives (TDebugSession.PumpGuarded) but nothing
+  continued the event. Every continue of the engine goes through ContinueEvent,
+  so the loop knows whether the event it read is still outstanding, and
+  ProcessOneEvent continues it when its handler -- or the command that was
+  resuming a stop -- raised first. The exception still reaches the caller.
+
+  Not continued: an event that was continued already (the exception came
+  later), and the event of a REPORTED stop (FIsStopped), which is held on
+  purpose until a resume command releases it. The stop is still a stop when
+  only its notification raised; an exception stop gets the "not handled" its
+  handler sets after the notification. A resume command that raised after it
+  had cleared FIsStopped and before it released the event leaves the event
+  outstanding with nobody to release it: that one IS continued here.
+
+  The status, by kind of event:
+
+    create process / create thread / exit thread / exit process / load DLL /
+    unload DLL / debug string / RIP
+        DBG_CONTINUE (Windows ignores the status for these). A thread whose
+        creation was not handled is still entered in the thread table: every
+        later event on it needs its handle. The exit of the process is
+        reported, which its handler does only after the continue.
+    an exception that is neither a breakpoint nor a single step
+        DBG_EXCEPTION_NOT_HANDLED: it is the program's, and its own handlers
+        get it as they would have without a debugger. DBG_CONTINUE would
+        dismiss it: a Delphi `raise` returns like a call and an access
+        violation runs its instruction again, for ever. A re-arm the thread
+        owed is completed (its single step will not come).
+    a single step
+        DBG_CONTINUE, with the trap flag cleared and the address the thread
+        owed a re-arm planted again: every single step is the engine's own.
+    a breakpoint
+        SafeStatusForAFailedTrapHandler: the thread is first put where it can
+        run, decided from the target as it is, then DBG_CONTINUE; a
+        breakpoint instruction that is not the debugger's goes to the program
+        (DBG_EXCEPTION_NOT_HANDLED), as it always did.
+    any event whose thread a synthetic call put back (ContinueAsIs)
+        DBG_CONTINUE and nothing else: the thread stands where the engine had
+        it before the call.
+
+  A step in flight whose thread is the event's is abandoned (its one-shots
+  taken away, the threads it froze resumed): the event that would have
+  completed it is the one whose handling failed.
+
+  The pump of a synthetic call (RunMethodCall) has a guard of its own, since
+  the call has to end coherently whatever happened to one of its events:
+  RecoverFromAFailedCallEvent.
+  --------------------------------------------------------------------------- }
+
+procedure TWinDebugger.NoteEventInHand(const Ev: TDebugEvent);
+begin
+  FEventInHand := Default(TEventInHand);
+  FEventInHand.Pending   := True;
+  FEventInHand.ProcessId := Ev.dwProcessId;
+  FEventInHand.ThreadId  := Ev.dwThreadId;
+  FEventInHand.EventCode := Ev.dwDebugEventCode;
+  case Ev.dwDebugEventCode of
+    EXCEPTION_DEBUG_EVENT: begin
+      FEventInHand.ExceptionCode    := Ev.Exception.ExceptionRecord.ExceptionCode;
+      FEventInHand.ExceptionAddress := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+    end;
+    EXIT_PROCESS_DEBUG_EVENT:
+      FEventInHand.ExitCode := Ev.ExitProcess.dwExitCode;
+    CREATE_THREAD_DEBUG_EVENT:
+      FEventInHand.NewThreadHandle := Ev.CreateThread.hThread;
+  end;
+end;
+
+function TWinDebugger.ContinueEvent(ProcessId, ThreadId, Status: DWORD): Boolean;
+begin
+  Result := Winapi.Windows.ContinueDebugEvent(ProcessId, ThreadId, Status);
+  // Only a continue Windows accepted releases the event: one made under
+  // another thread's id fails and leaves it outstanding.
+  if Result and (FEventInHand.ThreadId = ThreadId) and (FEventInHand.ProcessId = ProcessId) then
+    FEventInHand.Pending := False;
+end;
+
+function TWinDebugger.SafeStatusForAFailedTrapHandler(const InHand: TEventInHand): DWORD;
+// The handler may have failed at any point: before it looked at the event,
+// with the byte taken away and the thread not yet rewound, or with everything
+// done but the continue. What is decided here is decided from the target as
+// it IS -- where the thread stands, what byte is at the address -- so it does
+// not matter how far the handler got.
+
+  // The address held, or holds, a breakpoint byte of the debugger's.
+  function OursAt(VA: UInt64): Boolean;
+  begin
+    Result := HeldAByteOfOurs(VA) or FInt3Tombstones.ContainsKey(VA);
+  end;
+
+  // A record at VA is without its byte and nobody is going to put it back.
+  procedure OweTheReArm(Tid: DWORD; VA: UInt64);
+  begin
+    if (FindBreakpointByVA(VA) < 0) or (PlantedRecordAt(VA) >= 0) then
+      Exit;
+    for var Pending in FPendingRearms.Values do
+      if Pending.VA = VA then
+        Exit;
+    ArmPendingRearm(Tid, VA, False);
+  end;
+
+begin
+  Result := DBG_CONTINUE;
+  var Tid := InHand.ThreadId;
+  if IsSingleStepExceptionCode(InHand.ExceptionCode) then begin
+    // The thread has run its one instruction.
+    SetTrapFlag(Tid, False);
+    CompletePendingRearm(Tid, True, 'the handler of its single step failed');
+    Exit;
+  end;
+
+  var VA := InHand.ExceptionAddress;
+  var Regs: TRegisterSnapshot;
+  if not ReadThreadRegisters(Tid, Regs) then
+    Exit;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  var PastTheByte := Regs.Pc = VA + 1;
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+  if not PastTheByte then begin
+    // Put back on the instruction already (ours), or never one byte past it:
+    // RaiseException(EXCEPTION_BREAKPOINT), which is the program's.
+    if (Regs.Pc = VA) and OursAt(VA) then begin
+      OweTheReArm(Tid, VA);
+      Exit;
+    end;
+    Exit(DBG_EXCEPTION_NOT_HANDLED);
+  end;
+
+  var Current: Byte := $CC;
+  if not ReadByte(VA, Current) then
+    Exit(DBG_EXCEPTION_NOT_HANDLED);
+  if Current <> $CC then begin
+    // The byte the thread executed has gone back: ours (a record suspended
+    // by the handler before it failed, a late trap). Anything else there
+    // cannot have raised a breakpoint trap one byte long.
+    if not OursAt(VA) then
+      Exit(DBG_EXCEPTION_NOT_HANDLED);
+    SetRIP(Tid, VA);
+    OweTheReArm(Tid, VA);
+    Exit;
+  end;
+  // A $CC is there. A planted record: what the hit path does first, and no
+  // more -- the byte away, the thread back on the instruction, the byte back
+  // after that one instruction. No hit is counted and nothing is reported.
+  if PlantedRecordAt(VA) >= 0 then begin
+    SuspendInt3At(VA);
+    SetRIP(Tid, VA);
+    ArmPendingRearm(Tid, VA, False);
+    Exit;
+  end;
+  // A probe: its hit, as the hook of the main loop takes it.
+  if FPatchMap.Active and (FPatchMap.TrapAt(VA) = cptArmed) then begin
+    FPatchMap.Fire(VA, True);
+    SetRIP(Tid, VA);
+    Exit;
+  end;
+  // Nobody's here: the program's own breakpoint instruction, or a break the
+  // system raises for the debugger (the loader's, an attach, a pause), whose
+  // code expects either answer.
+  Result := DBG_EXCEPTION_NOT_HANDLED;
+end;
+
+function TWinDebugger.ContinueEventAfterAFailedHandler(const Failure: string): Boolean;
+begin
+  Result := False;
+  if not FEventInHand.Pending then
+    Exit;
+  if FIsStopped then begin
+    // Held on purpose: the stop was reported, or was being reported when its
+    // notification raised. It is released by the next resume command -- with
+    // the status its event needs, which the handler may not have got to set:
+    // an exception stop sets "not handled" after its notification.
+    var InHand := FEventInHand;
+    var IsTrap := (InHand.EventCode = EXCEPTION_DEBUG_EVENT) and
+      (IsBreakpointExceptionCode(InHand.ExceptionCode) or IsSingleStepExceptionCode(InHand.ExceptionCode));
+    if (InHand.EventCode = EXCEPTION_DEBUG_EVENT) and (not IsTrap) and (not InHand.ContinueAsIs) then
+      FPendingContinueStatus := DBG_EXCEPTION_NOT_HANDLED;
+    Exit;
+  end;
+  Result := ContinueTheEventInHandSafely(Failure);
+end;
+
+function TWinDebugger.ContinueTheEventInHandSafely(const Failure: string): Boolean;
+
+  // A step whose thread is the event's cannot complete any more.
+  procedure AbandonTheStepOf(Tid: DWORD);
+  begin
+    if FStepMode = smNone then
+      Exit;
+    var Owner := FStepTid;
+    if Owner = 0 then
+      Owner := FExcStepTid;
+    if Owner = 0 then
+      Owner := FInstrStepTid;
+    if (Owner <> 0) and (Owner <> Tid) then
+      Exit;
+    DapLog(Format('The step in flight on tid %d is abandoned: the handling of one of its events failed', [Tid]));
+    ThawStepFrozenThreads;
+    EndInstructionStep;
+    EndExceptionStep;
+    FStepResumeVA   := 0;
+    FStepResumeSP   := 0;
+    FStepRaiseArmed := False;
+    FStepMinSP      := 0;
+    FLastStepNote   := 'the step was abandoned: the debugger failed while handling one of its events';
+  end;
+
+  // Puts the event's thread where it can run, and answers the status to
+  // continue it with (the table at the top of this section).
+  function SafeStatus(const InHand: TEventInHand): DWORD;
+  begin
+    Result := DBG_CONTINUE;
+    if InHand.ContinueAsIs then
+      Exit;
+    AbandonTheStepOf(InHand.ThreadId);
+    case InHand.EventCode of
+      CREATE_THREAD_DEBUG_EVENT:
+        if (InHand.NewThreadHandle <> 0) and not FThreads.ContainsKey(InHand.ThreadId) then
+          FThreads.Add(InHand.ThreadId, InHand.NewThreadHandle);
+      EXIT_THREAD_DEBUG_EVENT:
+        CompletePendingRearm(InHand.ThreadId, False, 'the handler of its exit failed');
+      EXCEPTION_DEBUG_EVENT: begin
+        if IsBreakpointExceptionCode(InHand.ExceptionCode) or IsSingleStepExceptionCode(InHand.ExceptionCode) then
+          Exit(SafeStatusForAFailedTrapHandler(InHand));
+        CompletePendingRearm(InHand.ThreadId, True, Format('exception $%x, whose handler failed',
+          [InHand.ExceptionCode]));
+        Result := DBG_EXCEPTION_NOT_HANDLED;
+      end;
+    end;
+  end;
+
+begin
+  Result := False;
+  if not FEventInHand.Pending then
+    Exit;
+  var InHand := FEventInHand;
+  var IsTrap := (InHand.EventCode = EXCEPTION_DEBUG_EVENT) and
+    (IsBreakpointExceptionCode(InHand.ExceptionCode) or IsSingleStepExceptionCode(InHand.ExceptionCode));
+  // What the event gets should putting its thread right fail as well.
+  var Status: DWORD := DBG_CONTINUE;
+  if (InHand.EventCode = EXCEPTION_DEBUG_EVENT) and (not IsTrap) and (not InHand.ContinueAsIs) then
+    Status := DBG_EXCEPTION_NOT_HANDLED;
+  try
+    Status := SafeStatus(InHand);
+  except
+    on E: Exception do
+      DapLog(Format('Continuing a debug event after its handler failed: putting the thread right raised ' +
+        '%s: %s', [E.ClassName, E.Message]));
+  end;
+  Result := ContinueEvent(InHand.ProcessId, InHand.ThreadId, Status);
+  Inc(FEventsContinuedAfterAFailedHandler);
+  var StatusName := 'DBG_CONTINUE';
+  if Status = DWORD(DBG_EXCEPTION_NOT_HANDLED) then
+    StatusName := 'DBG_EXCEPTION_NOT_HANDLED';
+  DapLog(Format('The handling of debug event %d (tid %d, exception $%x at $%x) raised %s before the event ' +
+    'was continued: continued with %s (accepted=%s)', [InHand.EventCode, InHand.ThreadId, InHand.ExceptionCode,
+    InHand.ExceptionAddress, Failure, StatusName, BoolToStr(Result, True)]));
+  if InHand.EventCode <> EXIT_PROCESS_DEBUG_EVENT then
+    Exit;
+  // The process is gone whatever the handler managed to do, and nobody has
+  // been told (the handler reports the exit after it continues the event):
+  // the session would wait for an exit that has already happened.
+  FRunning   := False;
+  FHasExited := True;
+  if not Assigned(FOnExited) then
+    Exit;
+  try
+    FOnExited(InHand.ExitCode);
+  except
+    on E: Exception do
+      DapLog(Format('Reporting the exit after a failed exit handler raised %s: %s', [E.ClassName, E.Message]));
+  end;
+end;
+
+// The pump of a synthetic call reads the events of the whole process while the
+// call runs on one thread, whose context it has rewritten. An exception that
+// left the pump there would leave the event it was handling outstanding with
+// the calling thread inside the call: continued later by anyone, the thread
+// runs on to the call's return trap, which the main loop takes for a
+// breakpoint nobody planted. So nothing leaves the pump:
+//
+//   * an event continued already: the pump goes on;
+//   * an EXCEPTION event of the calling thread: the call ends here as it does
+//     for a fault -- the thread is put back as it was before the call and the
+//     event is held in place of the stop's (ContinueAsIs);
+//   * any other event: continued with the status that is safe for its kind
+//     (ContinueTheEventInHandSafely), and the pump goes on. A load or an unload
+//     on the calling thread is one of these: cutting the call there would
+//     leave the loader half-way, holding its lock.
+//
+// The failure is logged with its stack and told once (NoticeRecoveredFailure).
+function TWinDebugger.RecoverFromAFailedCallEvent(const Ev: TDebugEvent; TH: THandle; const SavedCtx: TContext;
+  E: Exception): Boolean;
+begin
+  Result := True;
+  var Failure := E.ClassName + ': ' + E.Message;
+  DapLog(Format('RunMethodCall: the handling of debug event %d (tid %d) raised %s',
+    [Ev.dwDebugEventCode, Ev.dwThreadId, Failure]));
+  if E.StackTrace <> '' then
+    DapLog('  raised at:'#13#10 + E.StackTrace);
+  NoticeRecoveredFailure(Failure);
+  if not FEventInHand.Pending then
+    Exit;
+  if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and (Ev.dwThreadId = FStoppedTid) then begin
+    SetThreadContext(TH, SavedCtx);
+    FEventInHand.ContinueAsIs := True;
+    FLastSyntheticCallError := 'internal error of the debugger while the call ran (' + Failure + ')';
+    Exit(False);
+  end;
+  ContinueTheEventInHandSafely(Failure);
+end;
+
+procedure TWinDebugger.NoticeRecoveredFailure(const Text: string);
+begin
+  if Text = FLastCallPumpFailure then
+    Exit;
+  FLastCallPumpFailure := Text;
+  if not Assigned(FOnNotice) then
+    Exit;
+  try
+    FOnNotice(Format('Delphi debugger: internal error while a function of the program ran for the debugger ' +
+      '(%s). The debug event was continued and the program runs on; that evaluation may have failed. The ' +
+      'debugger log has the details.', [Text]));
+  except
+    on E: Exception do
+      DapLog(Format('NoticeRecoveredFailure: the notice raised %s: %s', [E.ClassName, E.Message]));
+  end;
 end;
 
 function TWinDebugger.PickPauseReportTid(EventThread: DWORD): DWORD;
@@ -6047,7 +6577,7 @@ begin
       FBreakpoints.Add(BP);
     end;
   end;
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
 end;
 
 procedure TWinDebugger.HandleCreateThread(const Ev: TDebugEvent);
@@ -6074,7 +6604,7 @@ begin
             'write from this thread will NOT be caught',
             [Ev.dwThreadId, Slot, FWatchSlots[Slot].Address, Reason]));
       end;
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
 end;
 
 procedure TWinDebugger.HandleExitThread(const Ev: TDebugEvent);
@@ -6102,7 +6632,7 @@ begin
   FThreadNames.Remove(Ev.dwThreadId);
   // So would a pending re-arm, and the address it owes would stay unplanted.
   CompletePendingRearm(Ev.dwThreadId, False, 'the thread exited');
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
 end;
 
 procedure TWinDebugger.HandleExitProcess(const Ev: TDebugEvent);
@@ -6117,8 +6647,9 @@ begin
   DiscardSyntheticCallLeftovers;
   // Every patched mapping is gone; what the probes recorded stays readable.
   FPatchMap.ProcessGone;
+  FInt3Tombstones.Clear;
   FModuleEventsSeenInCall.Clear;
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   // The program's last output goes out before the exit is reported.
   DrainDebuggeeStdio;
   FinishDebuggeeStdio;
@@ -6159,7 +6690,7 @@ end;
 procedure TWinDebugger.HandleOutputDbgString(const Ev: TDebugEvent);
 begin
   ReportProgramOutput(ReadDebugStringText(Ev));
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
 end;
 
 procedure TWinDebugger.TakeLoadedModulePath(const Ev: TDebugEvent; out Name, Path: string);
@@ -6319,6 +6850,13 @@ begin
   for var N := FForeignInt3Noticed.Count - 1 downto 0 do
     if (FForeignInt3Noticed[N] >= Base) and (FForeignInt3Noticed[N] - Base < UnloadedSize) then
       FForeignInt3Noticed.Delete(N);
+  // The tombstones of the breakpoint bytes of this mapping: whatever is
+  // mapped there next never held one. For a module the engine did not track
+  // by name the size is read from the image, while it is still mapped.
+  var TombstoneSpan := UnloadedSize;
+  if (TombstoneSpan = 0) and (FInt3Tombstones.Count > 0) then
+    TombstoneSpan := ReadImageSizeOf(Base);
+  ForgetBreakpointBytesIn(Base, TombstoneSpan);
   for var KV in FDllBases do
     if KV.Value = Base then begin
       Name := KV.Key;
@@ -6553,7 +7091,7 @@ begin
   // single step: over the real instruction, now.
   if FPendingRearms.ContainsKey(Ev.dwThreadId) then
     SetTrapFlag(Ev.dwThreadId, True);
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   Result := True;
 end;
 
@@ -6593,7 +7131,7 @@ begin
     FPatchMap.CountLateTrap;
   end;
   SetRIP(Ev.dwThreadId, VA);
-  ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   Result := True;
 end;
 
@@ -6681,7 +7219,7 @@ begin
           ReportStopped(srAttach, CurrentRIP(FStoppedTid));
           Exit;
         end;
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
@@ -6706,7 +7244,7 @@ begin
           SetTrapFlag(Ev.dwThreadId, True);
           DapLog(Format('BP at $%x re-planted under tid %d before its re-arm step: stepped again',
             [BpVA, Ev.dwThreadId]));
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // No breakpoint planted, and the byte is not $CC any more: the $CC the
@@ -6724,19 +7262,31 @@ begin
           SetTrapFlag(Ev.dwThreadId, True);
           DapLog(Format('BP at $%x: tid %d trapped on a byte of ours that went back before its re-arm step: ' +
             'stepped again', [BpVA, Ev.dwThreadId]));
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // Not ours: the program's own byte there is an `int3`, and it has just
         // executed. That was the one instruction; re-plant and go on.
         FPendingRearms.Remove(Ev.dwThreadId);
         RearmInt3At(BpVA);
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
       BpIdx := FindBreakpointByVA(BpVA);
       DapLog(Format('BP hit at $%x BpIdx=%d', [BpVA, BpIdx]));
+
+      // A trap that outlived its breakpoint: the thread executed a $CC of ours
+      // whose record has gone since (removed at the stop this event was queued
+      // behind, a one-shot another thread spent). Back onto the instruction;
+      // handed on as "not our breakpoint" it killed the program. Ahead of the
+      // pause test: a pause asked for while such a trap is queued must not
+      // take it for the break-in, which is never rewound.
+      if (BpIdx < 0) and LateTrapOfARemovedBreakpoint(Ev.dwThreadId, BpVA) then begin
+        RewindLateBreakpointTrap(Ev.dwThreadId, BpVA, 'BP');
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        Exit;
+      end;
 
       // Pause-button breakpoint injected by DebugBreakProcess: no INT3 to restore.
       // RIP is already at BpVA+1 (past the injected INT3); do NOT rewind.
@@ -6759,7 +7309,7 @@ begin
         // the program copied somewhere no table knows.
         if FPatchMap.ArmedCount > 0 then
           NoticeForeignBreakpointInstruction(BpVA);
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
         Exit;
       end;
 
@@ -6777,7 +7327,7 @@ begin
         // event: it is now, and none of its code has run.
         if FRelocationWatch.ContainsKey(BpVA) then begin
           ModuleReachedItsEntryPoint(BpVA);
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // Instruction granularity: the one-shot planted past a `call` / a
@@ -6787,7 +7337,7 @@ begin
             // A deeper recursive incarnation reached the same address (or
             // another thread did): step off it, re-arm, and keep running.
             RearmStepBpAfterForeignHit(BpVA, Ev.dwThreadId);
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
           EndInstructionStep;
@@ -6805,7 +7355,7 @@ begin
             // takes the memory manager's locks), so this is reachable and must
             // leave the step armed for the thread that owns it.
             RearmStepBpAfterForeignHit(BpVA, Ev.dwThreadId);
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
           EndExceptionStep;
@@ -6822,7 +7372,7 @@ begin
           // off, re-arm, and leave the step to the thread that owns it.
           if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
             RearmStepBpAfterForeignHit(BpVA, Ev.dwThreadId);
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
           if BpVA = FStepResumeVA then begin
@@ -6841,7 +7391,7 @@ begin
               // never progresses -- measured while building instruction
               // stepping, on the identical guard).
               RearmStepBpAfterForeignHit(BpVA, Ev.dwThreadId);
-              ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+              ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
               Exit;
             end;
             FStepResumeSP   := 0;
@@ -6864,7 +7414,7 @@ begin
             if not FStepFreezeActive then
               FreezeThreadsForStep(Ev.dwThreadId);
             SetTrapFlag(Ev.dwThreadId, True);
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
           // A raise-catch BP: a raise unwound into the function's handler.
@@ -6883,7 +7433,7 @@ begin
         if (FStepMode in [smOver, smOut]) and (BpVA = FStepOverVA) then begin
           if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
             RearmStepBpAfterForeignHit(BpVA, Ev.dwThreadId);
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
           FStepOverVA := 0;
@@ -6937,7 +7487,7 @@ begin
           // behind exactly like an evaluation at a real stop, and this hit
           // resumes without passing through the command queue.
           ReleaseSyntheticCallLeftovers;
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         if InstrStepLanded then begin
@@ -6970,7 +7520,7 @@ begin
         Exit;
       end;
 
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
     end;
 
     EXCEPTION_SINGLE_STEP, STATUS_WX86_SINGLE_STEP:
@@ -7008,7 +7558,7 @@ begin
           // The trap flag is deliberately NOT touched on the way out: BS was
           // clear, so it was already off, and writing the thread context here
           // would be a needless round-trip on a thread that is running free.
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // BS as well: one instruction both completed our step and tripped the
@@ -7029,7 +7579,7 @@ begin
         // step is in flight still owns the thread through its own (now
         // re-planted) breakpoint, so resume without touching its state.
         if StepPending.StepOffOnly then begin
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // The step in flight belongs to ANOTHER thread: this trap was only the
@@ -7039,7 +7589,7 @@ begin
         // the stepper's and ended the step on the wrong thread, or planted its
         // resume breakpoint at whatever this thread's stack top held.
         if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         // The rearm consumed our trap-step. For smOver, that step may have been
@@ -7063,12 +7613,12 @@ begin
             ReportStopped(srStep, LandedAt);
             Exit;
           end;
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
         if FStepMode = smInto then
           SetTrapFlag(Ev.dwThreadId, True);
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
@@ -7085,7 +7635,7 @@ begin
           ReportStopped(srStep, ExcAddr);
           Exit;
         end;
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
@@ -7136,7 +7686,7 @@ begin
               PlantInt3(BP);
               FBreakpoints.Add(BP);
             end;
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
         end;
@@ -7169,7 +7719,7 @@ begin
               PlantInt3(BP);
               FBreakpoints.Add(BP);
             end;
-            ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
         end;
@@ -7180,7 +7730,7 @@ begin
         end;
         // Keep stepping
         SetTrapFlag(Ev.dwThreadId, True);
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
@@ -7189,7 +7739,7 @@ begin
         Exit;
       end;
 
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
     end;
 
     MS_VC_EXCEPTION:
@@ -7201,7 +7751,7 @@ begin
       // must never surface as a stop, not even with the `all` first-chance
       // filter on, and no user rule may turn it into one.
       CaptureAnnouncedThreadName(Ev);
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
       Exit;
     end;
 
@@ -7382,7 +7932,7 @@ begin
         end;
         // Pass through so the process's own handler runs. Without this, any such
         // event leaves the process permanently suspended.
-        ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
       end;
     end;
   end;
@@ -7610,6 +8160,28 @@ begin
 end;
 
 procedure TWinDebugger.ProcessOneEvent;
+begin
+  try
+    ProcessCommandsAndOneEvent;
+  except
+    on E: Exception do begin
+      // Whatever raised -- the handler of the event just read, or the command
+      // that was resuming a stop -- must not leave a debug event outstanding:
+      // the debuggee stays suspended until it is continued. The exception
+      // still goes to the caller, which reports it (TDebugSession.PumpGuarded).
+      try
+        ContinueEventAfterAFailedHandler(E.ClassName + ': ' + E.Message);
+      except
+        on Second: Exception do
+          DapLog(Format('Continuing the debug event of a failed handler raised %s: %s',
+            [Second.ClassName, Second.Message]));
+      end;
+      raise;
+    end;
+  end;
+end;
+
+procedure TWinDebugger.ProcessCommandsAndOneEvent;
 var
   Ev: TDebugEvent;
   ContStatus: DWORD;
@@ -7627,8 +8199,11 @@ begin
     CheckStepIsolation;
     Exit;
   end;
+  NoteEventInHand(Ev);
   // What the debuggee wrote before this event is reported ahead of it.
   DrainDebuggeeStdio;
+  if Assigned(DebugEventHookForTests) then
+    DebugEventHookForTests(Ev, False);
 
   ContStatus := DBG_CONTINUE;
   case Ev.dwDebugEventCode of
@@ -7645,14 +8220,14 @@ begin
       // the debuggee is still suspended at this event, so the int3 is in
       // place before the module's init code can run past the BP.
       DrainBreakpointCommands;
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
     end;
     UNLOAD_DLL_DEBUG_EVENT: begin
       HandleUnloadDll(Ev);
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
     end;
   else
-    ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, ContStatus);
+    ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, ContStatus);
   end;
 end;
 
@@ -9246,7 +9821,7 @@ begin
   if not PrepareSyntheticCall(TH, FuncVA, ArgValues, ArgKinds, SavedCtx) then
     Exit;
 
-  ContinueDebugEvent(FProcessId, FStoppedTid, DBG_CONTINUE);
+  ContinueEvent(FProcessId, FStoppedTid, DBG_CONTINUE);
   // Planted breakpoints being skipped inside the injected call:
   // tid -> BP VA whose INT3 is temporarily removed while its real
   // instruction single-steps.
@@ -9313,226 +9888,259 @@ begin
         end;
         Continue;
       end;
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) and
-         (UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress) = FRemoteCallTrap) and
-         (Ev.dwThreadId = FStoppedTid) then begin
-        ReadSyntheticCallResult(TH, IntResult, FloatResultLow);
-        SetThreadContext(TH, SavedCtx);
-        // When the trap is the one WE forced to abort a hung call, the RAX/XMM0
-        // just read are meaningless -- report failure so the caller surfaces
-        // `<evaluation cancelled>` rather than a garbage value.
-        if Aborted then
-          DapLog('RunMethodCall: aborted call reached forced trap -> fail');
-        Result := not Aborted;
-        Exit;
-      end;
-
-      // A code patch, ahead of the breakpoint handling below as in the main
-      // loop. A probe the CALL ran through is not a line the program
-      // executed: it is consumed without a record and armed again when the
-      // call ends (the finally below).
-      if FPatchMap.Active and (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) and
-         ConsumeCodePatchTrapInCall(Ev) then
-        Continue;
-
-      // A planted breakpoint (user BP or transient step BP) fired inside the
-      // injected call. Plain DBG_CONTINUE would resume at VA+1 with the 0xCC
-      // still in place: the patched-out instruction never executes and the
-      // callee corrupts (typically an AV that aborts the watch). Skip the BP
-      // transparently instead: restore the original byte, rewind RIP,
-      // single-step the real instruction, re-plant, keep pumping. No stop is
-      // surfaced (DAP has no nested-stop concept) and HitCount stays
-      // untouched -- this is debugger-induced execution, not a program stop.
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
-        var HitVA := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
-        // "Ours" is not only an address whose $CC is in place now. Two threads
-        // can execute the same $CC almost together: the first one's stop is
-        // reported and the address suspended, and the second one's event is
-        // still queued when a watch or a condition makes this call. Its PC is
-        // one byte into the instruction. Treated as "not ours" it was
-        // continued there; it must be put back on the instruction like any
-        // other. The byte test keeps a program's own `int3` under a suspended
-        // record out of this: that one really did execute.
-        var CurrentByte: Byte := $CC;
-        var StaleHit := (PlantedRecordAt(HitVA) < 0) and (FindBreakpointByVA(HitVA) >= 0) and
-          ReadByte(HitVA, CurrentByte) and (CurrentByte <> $CC);
-        if (PlantedRecordAt(HitVA) >= 0) or StaleHit then begin
-          SuspendInt3At(HitVA);
-          SetRIP(Ev.dwThreadId, HitVA);
-          SetTrapFlag(Ev.dwThreadId, True);
-          PendingSkips.AddOrSetValue(Ev.dwThreadId, HitVA);
-          DapLog(Format('RunMethodCall: skipping planted BP at $%x (tid=%d)',
-            [HitVA, Ev.dwThreadId]));
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Continue;
-        end;
-      end;
-
-      // A hardware watchpoint fired while the synthetic call was running. DR6
-      // must be sampled before anything else touches this thread's context --
-      // docs/TRAPS.md, the ordering that made increment 2's WOW64 measurement
-      // observable in the first place -- or the bits leak into the FIRST
-      // ordinary step after the call returns, and that step is misread as a
-      // watchpoint hit. Increment 4 decision: a watchpoint hit during a
-      // synthetic call aborts the call exactly like a raise (the model this
-      // whole function already follows) -- silently swallowing it would make
-      // code invoked by evaluation behave differently from the same code
-      // running normally, and the user's own watchpoint would go unreported.
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
-        var Trap := TakeDebugTrapCause(Ev.dwThreadId);
-        if Trap.FiredSlots <> 0 then begin
-          RecordWatchpointHit(Ev.dwThreadId, Trap.FiredSlots,
-            UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress));
-          DapLog(Format('RunMethodCall: watchpoint fired mid-call (tid=%d addr=$%x) ' +
-            '-> aborting', [Ev.dwThreadId, FLastWatchHit.Address]));
-          FLastSyntheticCallError := Format(
-            'data breakpoint hit during evaluation (thread %d wrote %s)',
-            [Ev.dwThreadId, FLastWatchHit.Description]);
+      // The event in hand is this one now (the stop's own was continued above).
+      NoteEventInHand(Ev);
+      // Nothing leaves the handling of one event (RecoverFromAFailedCallEvent).
+      try
+        if Assigned(DebugEventHookForTests) then
+          DebugEventHookForTests(Ev, True);
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) and
+           (UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress) = FRemoteCallTrap) and
+           (Ev.dwThreadId = FStoppedTid) then begin
+          ReadSyntheticCallResult(TH, IntResult, FloatResultLow);
           SetThreadContext(TH, SavedCtx);
-          Result := False;
+          // Held in place of the stop's event, its thread as it was before the
+          // call: whoever continues it continues it as it stands.
+          FEventInHand.ContinueAsIs := True;
+          // When the trap is the one WE forced to abort a hung call, the RAX/XMM0
+          // just read are meaningless -- report failure so the caller surfaces
+          // `<evaluation cancelled>` rather than a garbage value.
+          if Aborted then
+            DapLog('RunMethodCall: aborted call reached forced trap -> fail');
+          Result := not Aborted;
           Exit;
         end;
-      end;
 
-      // Completion of a BP skip: the real instruction executed, re-plant the
-      // INT3 so the breakpoint keeps working for normal execution.
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
-        var SkipVA: UInt64;
-        if PendingSkips.TryGetValue(Ev.dwThreadId, SkipVA) then begin
-          PendingSkips.Remove(Ev.dwThreadId);
-          SetTrapFlag(Ev.dwThreadId, False);
-          RearmInt3At(SkipVA);
-          // The same step also settles a re-arm this thread owed that address
-          // from before the call.
-          var Owed: TPendingRearm;
-          if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.TryGetValue(Ev.dwThreadId, Owed) and
-             (Owed.VA = SkipVA) then
+        // A code patch, ahead of the breakpoint handling below as in the main
+        // loop. A probe the CALL ran through is not a line the program
+        // executed: it is consumed without a record and armed again when the
+        // call ends (the finally below).
+        if FPatchMap.Active and (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) and
+           ConsumeCodePatchTrapInCall(Ev) then
+          Continue;
+
+        // A planted breakpoint (user BP or transient step BP) fired inside the
+        // injected call. Plain DBG_CONTINUE would resume at VA+1 with the 0xCC
+        // still in place: the patched-out instruction never executes and the
+        // callee corrupts (typically an AV that aborts the watch). Skip the BP
+        // transparently instead: restore the original byte, rewind RIP,
+        // single-step the real instruction, re-plant, keep pumping. No stop is
+        // surfaced (DAP has no nested-stop concept) and HitCount stays
+        // untouched -- this is debugger-induced execution, not a program stop.
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
+          var HitVA := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+          // "Ours" is not only an address whose $CC is in place now. Two threads
+          // can execute the same $CC almost together: the first one's stop is
+          // reported and the address suspended, and the second one's event is
+          // still queued when a watch or a condition makes this call. Its PC is
+          // one byte into the instruction. Treated as "not ours" it was
+          // continued there; it must be put back on the instruction like any
+          // other. The byte test keeps a program's own `int3` under a suspended
+          // record out of this: that one really did execute.
+          var CurrentByte: Byte := $CC;
+          var StaleHit := (PlantedRecordAt(HitVA) < 0) and (FindBreakpointByVA(HitVA) >= 0) and
+            ReadByte(HitVA, CurrentByte) and (CurrentByte <> $CC);
+          if (PlantedRecordAt(HitVA) >= 0) or StaleHit then begin
+            SuspendInt3At(HitVA);
+            SetRIP(Ev.dwThreadId, HitVA);
+            SetTrapFlag(Ev.dwThreadId, True);
+            PendingSkips.AddOrSetValue(Ev.dwThreadId, HitVA);
+            DapLog(Format('RunMethodCall: skipping planted BP at $%x (tid=%d)',
+              [HitVA, Ev.dwThreadId]));
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            Continue;
+          end;
+          // The same trap for a breakpoint whose record is GONE: removed at the
+          // stop this call is made at, while another thread's trap on it was
+          // queued. Falling through to the plain continue at the bottom resumed
+          // that thread one byte into its instruction.
+          if LateTrapOfARemovedBreakpoint(Ev.dwThreadId, HitVA) then begin
+            RewindLateBreakpointTrap(Ev.dwThreadId, HitVA, 'RunMethodCall');
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            Continue;
+          end;
+        end;
+
+        // A hardware watchpoint fired while the synthetic call was running. DR6
+        // must be sampled before anything else touches this thread's context --
+        // docs/TRAPS.md, the ordering that made increment 2's WOW64 measurement
+        // observable in the first place -- or the bits leak into the FIRST
+        // ordinary step after the call returns, and that step is misread as a
+        // watchpoint hit. Increment 4 decision: a watchpoint hit during a
+        // synthetic call aborts the call exactly like a raise (the model this
+        // whole function already follows) -- silently swallowing it would make
+        // code invoked by evaluation behave differently from the same code
+        // running normally, and the user's own watchpoint would go unreported.
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
+          var Trap := TakeDebugTrapCause(Ev.dwThreadId);
+          if Trap.FiredSlots <> 0 then begin
+            RecordWatchpointHit(Ev.dwThreadId, Trap.FiredSlots,
+              UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress));
+            DapLog(Format('RunMethodCall: watchpoint fired mid-call (tid=%d addr=$%x) ' +
+              '-> aborting', [Ev.dwThreadId, FLastWatchHit.Address]));
+            FLastSyntheticCallError := Format(
+              'data breakpoint hit during evaluation (thread %d wrote %s)',
+              [Ev.dwThreadId, FLastWatchHit.Description]);
+            SetThreadContext(TH, SavedCtx);
+            // A data breakpoint traps after the write: DBG_CONTINUE is its
+            // status, whoever continues it.
+            FEventInHand.ContinueAsIs := True;
+            Result := False;
+            Exit;
+          end;
+        end;
+
+        // Completion of a BP skip: the real instruction executed, re-plant the
+        // INT3 so the breakpoint keeps working for normal execution.
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
+          var SkipVA: UInt64;
+          if PendingSkips.TryGetValue(Ev.dwThreadId, SkipVA) then begin
+            PendingSkips.Remove(Ev.dwThreadId);
+            SetTrapFlag(Ev.dwThreadId, False);
+            RearmInt3At(SkipVA);
+            // The same step also settles a re-arm this thread owed that address
+            // from before the call.
+            var Owed: TPendingRearm;
+            if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.TryGetValue(Ev.dwThreadId, Owed) and
+               (Owed.VA = SkipVA) then
+              FPendingRearms.Remove(Ev.dwThreadId);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            Continue;
+          end;
+          // The single step of ANOTHER thread's pending re-arm (a logpoint it hit
+          // just before the stop this call is made at). The main loop is not
+          // running to see it, and swallowing it here left that address without
+          // its $CC for good. The calling thread's own entry is not touched: its
+          // trap flag is part of the context saved above and comes back with it.
+          if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.ContainsKey(Ev.dwThreadId) then begin
+            var Other := FPendingRearms[Ev.dwThreadId];
             FPendingRearms.Remove(Ev.dwThreadId);
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Continue;
+            SetTrapFlag(Ev.dwThreadId, False);
+            RearmInt3At(Other.VA);
+            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            Continue;
+          end;
         end;
-        // The single step of ANOTHER thread's pending re-arm (a logpoint it hit
-        // just before the stop this call is made at). The main loop is not
-        // running to see it, and swallowing it here left that address without
-        // its $CC for good. The calling thread's own entry is not touched: its
-        // trap flag is part of the context saved above and comes back with it.
-        if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.ContainsKey(Ev.dwThreadId) then begin
-          var Other := FPendingRearms[Ev.dwThreadId];
-          FPendingRearms.Remove(Ev.dwThreadId);
-          SetTrapFlag(Ev.dwThreadId, False);
-          RearmInt3At(Other.VA);
-          ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Continue;
-        end;
-      end;
 
-      // The injected call raised (or faulted) instead of returning to the
-      // trap. Letting it run would unwind PAST our synthetic frame -- the
-      // trap is never reached, this loop spins/blocks forever (the watch
-      // hangs the whole adapter), and the exception can resume the program
-      // from a real up-stack handler, corrupting the stopped state. Abort
-      // here while the thread is cleanly stopped at the exception event:
-      // restore the pre-call context and report failure, exactly like the
-      // success path leaves the debuggee frozen at the original stop.
-      // Only genuine faults trigger the abort -- a Delphi raise, an access
-      // violation, or any second-chance exception on the call's thread.
-      // Benign first-chance noise (e.g. STATUS_GUARD_PAGE_VIOLATION on stack
-      // growth) is passed through with DBG_CONTINUE so legitimate calls that
-      // touch a guard page still complete.
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         (Ev.dwThreadId = FStoppedTid) then begin
-        var FaultCode := Ev.Exception.ExceptionRecord.ExceptionCode;
-        var SecondChance := Ev.Exception.dwFirstChance = 0;
-        if (FaultCode = $0EEDFADE) or (FaultCode = EXCEPTION_ACCESS_VIOLATION) or
-           SecondChance then begin
-          DapLog(Format('RunMethodCall: ABORT fault=0x%.8x secondChance=%s -> fail',
-            [FaultCode, BoolToStr(SecondChance, True)]));
-          // WHY it failed, captured HERE because this is the only moment it is
-          // knowable: the exception record is in hand and the debuggee is still
-          // frozen at the fault. A caller that sees only False can say
-          // "invocation failed", which tells the user nothing they did not
-          // already see.
-          FLastSyntheticCallError := '';
-          if FaultCode = $0EEDFADE then begin
-            var ObjAddr: UInt64 := 0;
-            var ExcClass := '';
-            if Ev.Exception.ExceptionRecord.NumberParameters >= 2 then begin
-              ObjAddr  := Ev.Exception.ExceptionRecord.ExceptionInformation[1];
-              ExcClass := ReadDelphiExceptionClass(ObjAddr);
-            end;
-            if (ExcClass = '') and (Ev.Exception.ExceptionRecord.NumberParameters >= 1) then begin
-              ObjAddr  := Ev.Exception.ExceptionRecord.ExceptionInformation[0];
-              ExcClass := ReadDelphiExceptionClass(ObjAddr);
-            end;
-            if ExcClass <> '' then begin
-              FLastSyntheticCallError := ExcClass;
-              var ExcMsg := ReadDelphiExceptionMessage(ObjAddr);
-              if ExcMsg <> '' then
-                FLastSyntheticCallError := ExcClass + ': ' + ExcMsg;
+        // The injected call raised (or faulted) instead of returning to the
+        // trap. Letting it run would unwind PAST our synthetic frame -- the
+        // trap is never reached, this loop spins/blocks forever (the watch
+        // hangs the whole adapter), and the exception can resume the program
+        // from a real up-stack handler, corrupting the stopped state. Abort
+        // here while the thread is cleanly stopped at the exception event:
+        // restore the pre-call context and report failure, exactly like the
+        // success path leaves the debuggee frozen at the original stop.
+        // Only genuine faults trigger the abort -- a Delphi raise, an access
+        // violation, or any second-chance exception on the call's thread.
+        // Benign first-chance noise (e.g. STATUS_GUARD_PAGE_VIOLATION on stack
+        // growth) is passed through with DBG_CONTINUE so legitimate calls that
+        // touch a guard page still complete.
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           (Ev.dwThreadId = FStoppedTid) then begin
+          var FaultCode := Ev.Exception.ExceptionRecord.ExceptionCode;
+          var SecondChance := Ev.Exception.dwFirstChance = 0;
+          if (FaultCode = $0EEDFADE) or (FaultCode = EXCEPTION_ACCESS_VIOLATION) or
+             SecondChance then begin
+            DapLog(Format('RunMethodCall: ABORT fault=0x%.8x secondChance=%s -> fail',
+              [FaultCode, BoolToStr(SecondChance, True)]));
+            // WHY it failed, captured HERE because this is the only moment it is
+            // knowable: the exception record is in hand and the debuggee is still
+            // frozen at the fault. A caller that sees only False can say
+            // "invocation failed", which tells the user nothing they did not
+            // already see.
+            FLastSyntheticCallError := '';
+            if FaultCode = $0EEDFADE then begin
+              var ObjAddr: UInt64 := 0;
+              var ExcClass := '';
+              if Ev.Exception.ExceptionRecord.NumberParameters >= 2 then begin
+                ObjAddr  := Ev.Exception.ExceptionRecord.ExceptionInformation[1];
+                ExcClass := ReadDelphiExceptionClass(ObjAddr);
+              end;
+              if (ExcClass = '') and (Ev.Exception.ExceptionRecord.NumberParameters >= 1) then begin
+                ObjAddr  := Ev.Exception.ExceptionRecord.ExceptionInformation[0];
+                ExcClass := ReadDelphiExceptionClass(ObjAddr);
+              end;
+              if ExcClass <> '' then begin
+                FLastSyntheticCallError := ExcClass;
+                var ExcMsg := ReadDelphiExceptionMessage(ObjAddr);
+                if ExcMsg <> '' then
+                  FLastSyntheticCallError := ExcClass + ': ' + ExcMsg;
+              end
+              else
+                FLastSyntheticCallError := 'a Delphi exception was raised';
             end
+            else if FaultCode = EXCEPTION_ACCESS_VIOLATION then
+              FLastSyntheticCallError := 'access violation'
             else
-              FLastSyntheticCallError := 'a Delphi exception was raised';
-          end
-          else if FaultCode = EXCEPTION_ACCESS_VIOLATION then
-            FLastSyntheticCallError := 'access violation'
-          else
-            FLastSyntheticCallError :=
-              Format('unhandled exception 0x%.8x', [FaultCode]);
-          SetThreadContext(TH, SavedCtx);
+              FLastSyntheticCallError :=
+                Format('unhandled exception 0x%.8x', [FaultCode]);
+            SetThreadContext(TH, SavedCtx);
+            // The fault is the call's, and the thread no longer stands where it
+            // raised it: continued as it stands, never handed on as unhandled.
+            FEventInHand.ContinueAsIs := True;
+            Result := False;
+            Exit;
+          end;
+        end;
+
+        // A thread naming itself while the injected call runs: the main dispatch
+        // never sees this event, so consume the announcement here too. The event
+        // then falls through to the plain DBG_CONTINUE at the bottom, which is
+        // exactly the right disposition for it.
+        if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           (Ev.Exception.ExceptionRecord.ExceptionCode = MS_VC_EXCEPTION) then
+          CaptureAnnouncedThreadName(Ev);
+
+        // OutputDebugString from inside the call: held like the stdio text, then
+        // the plain DBG_CONTINUE at the bottom.
+        if Ev.dwDebugEventCode = OUTPUT_DEBUG_STRING_EVENT then
+          ReportProgramOutput(ReadDebugStringText(Ev));
+
+        // Track threads born/dying while the call runs so a skip on a brand-new
+        // thread can still resolve its handle through ThreadHandle().
+        if Ev.dwDebugEventCode = CREATE_THREAD_DEBUG_EVENT then
+          FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread)
+        else if Ev.dwDebugEventCode = EXIT_THREAD_DEBUG_EVENT then begin
+          var DeadTH: THandle;
+          if FThreads.TryGetValue(Ev.dwThreadId, DeadTH) then begin
+            CloseHandle(DeadTH);
+            FThreads.Remove(Ev.dwThreadId);
+          end;
+          FThreadNames.Remove(Ev.dwThreadId);
+        end;
+
+        // A module the call loaded or unloaded. The patches of an unloaded
+        // mapping are bytes that are gone: dropped now. Everything else such an
+        // event means -- the engine's tables, the session's module record, its
+        // symbols and breakpoints -- is the main loop's, at its next turn
+        // (DeliverModuleEventsSeenInCalls), in the order the events came. A
+        // module unloaded and loaded again at the same address is a NEW mapping
+        // (no byte of ours is in it): both events are delivered.
+        if (Ev.dwDebugEventCode = UNLOAD_DLL_DEBUG_EVENT) or
+           (Ev.dwDebugEventCode = LOAD_DLL_DEBUG_EVENT) then
+          NoteModuleEventSeenInCall(Ev);
+
+        // The injected call exited the whole process: nothing to restore.
+        if Ev.dwDebugEventCode = EXIT_PROCESS_DEBUG_EVENT then begin
           Result := False;
           Exit;
         end;
-      end;
 
-      // A thread naming itself while the injected call runs: the main dispatch
-      // never sees this event, so consume the announcement here too. The event
-      // then falls through to the plain DBG_CONTINUE at the bottom, which is
-      // exactly the right disposition for it.
-      if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
-         (Ev.Exception.ExceptionRecord.ExceptionCode = MS_VC_EXCEPTION) then
-        CaptureAnnouncedThreadName(Ev);
-
-      // OutputDebugString from inside the call: held like the stdio text, then
-      // the plain DBG_CONTINUE at the bottom.
-      if Ev.dwDebugEventCode = OUTPUT_DEBUG_STRING_EVENT then
-        ReportProgramOutput(ReadDebugStringText(Ev));
-
-      // Track threads born/dying while the call runs so a skip on a brand-new
-      // thread can still resolve its handle through ThreadHandle().
-      if Ev.dwDebugEventCode = CREATE_THREAD_DEBUG_EVENT then
-        FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread)
-      else if Ev.dwDebugEventCode = EXIT_THREAD_DEBUG_EVENT then begin
-        var DeadTH: THandle;
-        if FThreads.TryGetValue(Ev.dwThreadId, DeadTH) then begin
-          CloseHandle(DeadTH);
-          FThreads.Remove(Ev.dwThreadId);
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      except
+        on E: Exception do begin
+          if not RecoverFromAFailedCallEvent(Ev, TH, SavedCtx, E) then begin
+            Result := False;
+            Exit;
+          end;
+          Continue;
         end;
-        FThreadNames.Remove(Ev.dwThreadId);
       end;
-
-      // A module the call loaded or unloaded. The patches of an unloaded
-      // mapping are bytes that are gone: dropped now. Everything else such an
-      // event means -- the engine's tables, the session's module record, its
-      // symbols and breakpoints -- is the main loop's, at its next turn
-      // (DeliverModuleEventsSeenInCalls), in the order the events came. A
-      // module unloaded and loaded again at the same address is a NEW mapping
-      // (no byte of ours is in it): both events are delivered.
-      if (Ev.dwDebugEventCode = UNLOAD_DLL_DEBUG_EVENT) or
-         (Ev.dwDebugEventCode = LOAD_DLL_DEBUG_EVENT) then
-        NoteModuleEventSeenInCall(Ev);
-
-      // The injected call exited the whole process: nothing to restore.
-      if Ev.dwDebugEventCode = EXIT_PROCESS_DEBUG_EVENT then begin
-        Result := False;
-        Exit;
-      end;
-
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
     end;
   finally
     // Leaving with a skip still in flight (trap fired on the main thread
@@ -9781,7 +10389,7 @@ begin
       FHasExited := True;
       FRunning   := False;
     end;
-    ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+    ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   end;
 end;
 
@@ -9960,7 +10568,9 @@ function TWinDebugger.ThreadsBehindARestoredByte: TArray<DWORD>;
   function OwesABreakpointTrap(Pc: UInt64): Boolean;
   begin
     var Behind := Pc - 1;
-    if not HeldAByteOfOurs(Behind) then
+    // A record or a probe that still exists, or a breakpoint whose record has
+    // gone (removed at the stop the detach starts from, a spent one-shot).
+    if not (HeldAByteOfOurs(Behind) or FInt3Tombstones.ContainsKey(Behind)) then
       Exit(False);
     var Current: Byte := CODE_PATCH_INT3;
     Result := ReadByte(Behind, Current) and (Current <> CODE_PATCH_INT3);
@@ -9977,7 +10587,8 @@ function TWinDebugger.ThreadsBehindARestoredByte: TArray<DWORD>;
 
 begin
   Result := nil;
-  if (FBreakpoints.Count = 0) and (not FPatchMap.Active) and (FPendingRearms.Count = 0) then
+  if (FBreakpoints.Count = 0) and (not FPatchMap.Active) and (FPendingRearms.Count = 0) and
+     (FInt3Tombstones.Count = 0) then
     Exit;
   // The thread a stop is held on has its event in our hands already.
   var HeldTid: DWORD := 0;
@@ -10035,10 +10646,11 @@ end;
 // Reads debug events until every thread in Trapped has delivered its
 // breakpoint event and the queue is empty. A breakpoint trap at an address
 // that held a byte of ours (HeldAByteOfOurs) and holds no breakpoint
-// instruction any more is put back on its instruction. Every other exception
-// read here is handed to the program. (Not covered: a trap on the one-shot of
-// a step that finished before the detach, whose record is gone -- the main
-// loop does not recognise that one either.)
+// instruction any more is put back on its instruction, and so is a trap on a
+// breakpoint byte whose record went before the detach (a breakpoint removed at
+// the stop the detach starts from, the one-shot of a step that finished):
+// LateTrapOfARemovedBreakpoint, the rule of the main loop. Every other
+// exception read here is handed to the program.
 //
 // With nobody in Trapped this returns as soon as the queue is empty. A thread
 // in Trapped that delivers nothing within the grace period had run a one-byte
@@ -10082,7 +10694,12 @@ begin
               SetRIP(Ev.dwThreadId, Addr);
               DapLog(Format('Detach: tid %d had trapped at $%x before its byte went back: rewound',
                 [Ev.dwThreadId, Addr]));
-            end else
+            end
+            // The same for a breakpoint whose record went before the detach:
+            // removed at the stop it starts from while this trap was queued.
+            else if LateTrapOfARemovedBreakpoint(Ev.dwThreadId, Addr) then
+              RewindLateBreakpointTrap(Ev.dwThreadId, Addr, 'Detach')
+            else
               Status := DBG_EXCEPTION_NOT_HANDLED;
           end
           else if IsSingleStepExceptionCode(Code) then begin
@@ -10109,7 +10726,7 @@ begin
           FRunning   := False;
         end;
       end;
-      ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, Status);
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, Status);
       if FHasExited then
         Break;
     end;

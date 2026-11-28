@@ -2031,7 +2031,7 @@ A breakpoint and a probe can sit on one address. The rule both sides keep:
 |---|---|---|
 | ahead of the breakpoint list in `HandleException` | `Probes_AgreeWithTheProgramsOwnRecord_LineForLine` | removed: both bitnesses die on the first probe ($80000003 / $4000001F) |
 | ahead of the breakpoint handling in `RunMethodCall`'s pump: a probe the CALLING thread meets is suspended, not recorded, and armed again when the call ends; another thread's hit is recorded | `Evaluation_ThatRunsProbedLines_LeavesThemUnrecordedAndArmed` | hook removed: the call fails with an access violation; recorded instead of suspended: four hits recorded and four probes lost; not re-armed: four probes lost and the program's own call unrecorded |
-| tombstones: an address once patched is remembered for the life of its mapping, and a breakpoint trap there whose byte is no longer `$CC` is rewound and continued (a second thread at a one-shot, a probe taken away while its trap was queued) | `SeveralThreadsThroughLinesNeverExecuted_EveryThreadRunsEveryLineOnce`, `TrapQueuedBeforeTheProbesAreTakenAway_IsRewoundNotHandedToTheProgram` | removed: x64 dies with $C0000005 / exit code 1; x86 survives (see `TRAPS.md`), and only the late-trap counter shows it |
+| tombstones: an address once patched is remembered for the life of its mapping, and a breakpoint trap there whose byte is no longer `$CC` is rewound and continued (a second thread at a one-shot, a probe taken away while its trap was queued). Breakpoint records have tombstones of their own in the engine ("Breakpoints", "A trap that outlives its breakpoint") | `SeveralThreadsThroughLinesNeverExecuted_EveryThreadRunsEveryLineOnce`, `TrapQueuedBeforeTheProbesAreTakenAway_IsRewoundNotHandedToTheProgram` | removed: x64 dies with $C0000005 / exit code 1; x86 survives (see `TRAPS.md`), and only the late-trap counter shows it |
 | compare before restore, in a hit and in taking probes away | `Map_RestoreComparesFirst_AByteTheProgramChangedIsLeftAlone` | each compare removed: the program's byte is overwritten |
 | a record whose own byte is `$CC` (the program's `int 3`) is refused | `ProgramsOwnInt3_IsNeverArmed_AndIsAnnouncedOnlyWhileProbesAreArmed`, `Map_TheProgramsOwnBreakpointInstruction_IsRefused` | removed: armed, and the program's `int 3` recorded as a hit (the byte test of the late-trap path keeps it from looping) |
 | module unload drops the mapping's entries without writing; in the main loop and in the synthetic call's pump | `Package_LoadedUnloadedLoadedAgain_IsArmedAtEachLoadAndKeepsItsHits`, `Map_UnloadDropsWithoutWriting_KeepsTheHits_AndDoesNotArmThemAgain` | removed: the second mapping is not armed and the map still lists the first |
@@ -2074,7 +2074,8 @@ would have. It runs on every clean detach, probes or not; with nothing in
 flight it reads an empty queue.
 
 "Held a byte of ours" is any address that did, not only the bytes the detach
-itself takes away. A byte given back just before the stop the detach starts
+itself takes away -- a breakpoint removed before the detach included, by its
+tombstone ("Breakpoints", "A trap that outlives its breakpoint"). A byte given back just before the stop the detach starts
 from -- the breakpoint a thread was continued over, a probe another thread
 fired -- can have a trap in flight on a thread the stop froze half-way: with the
 narrower set, a detach at a pause stop with four threads round a logpoint
@@ -2824,17 +2825,79 @@ or `ERangeError`, like any other exception, ends up here:
 |---|---|---|
 | a request handler | `ProcessRequest` answers `success:false`, "Internal adapter error: ..." and logs the stack; the session goes on | `DispatchToolsCall` answers a tool error, "EIntOverflow: Integer overflow"; the session goes on |
 | the deferred answer of a wait (`wait_until_stopped`, `continue_and_wait`, a step) | — | `AnswerPendingWait` answers a tool error. Until 0.9.4 it left `Run`: the server ended |
-| the pump: the handling of a debug event, or the front end's own stop handler | `TDebugSession.PumpGuarded`: a notice in the Debug Console, the stack in the log, the loop goes on. Until 0.9.4 it left `Run`: the adapter printed "Fatal: ..." and ended, and a launched debuggee with it | the same `PumpGuarded`; the notice is in `get_debugger_output`. Until 0.9.4 the server ended |
+| the pump: the handling of a debug event, or the front end's own stop handler | the engine continues the event the handler left outstanding ("A handler that raises", below); `TDebugSession.PumpGuarded`: a notice in the Debug Console that says whether the event was continued, the stack in the log, the loop goes on. Until 0.9.4 it left `Run`: the adapter printed "Fatal: ..." and ended, and a launched debuggee with it | the same; the notice is in `get_debugger_output`. Until 0.9.4 the server ended |
+| the handling of one event in the pump of a synthetic call | never leaves the pump (`RecoverFromAFailedCallEvent`, below): the event is continued, or the call ends there as for a fault; a notice once, the stack in the log | the same |
 | the host's callback at a module load, a symbol format being loaded | caught where it is raised and logged ("OnDllLoaded host exception", "TDS load failed ... continuing with MAP"): the module goes without that format | the same |
-| a reader's index thread (`TMapFile.BuildIndexBackground`) | the thread ends; nothing is logged, and the reader keeps only what was published before (`KNOWN_UNKNOWNS.md`) | the same |
+| a reader's index thread (`TMapFile`, `TRsmFile`) | caught at the top of the thread: logged with its stack ("[MAP] INDEX THREAD FAILED", "[RSM] ..."), the index no longer reported pending, and the session says once per file what is missing ("The index of X.map could not be built (EIntOverflow: ...): this MAP is used without its line records and its publics") | the same |
+| the symbol prefetcher's worker (`TSymbolPrefetcher`) | each module is parsed under a guard of its own (logged, an empty outcome publishes and clears the module's claim, the dispatch thread loads it itself); the rest of the loop is guarded at the top of the thread: every queued request is answered empty and later ones at once | the same |
 | a JSON-RPC method that is not a tool call | — | logged; the request is not answered |
 
-`PumpGuarded` does not finish what the pump was doing: a debug event whose
-handler raised before continuing it stays pending, and a stop whose
-notification raised is not announced (`KNOWN_UNKNOWNS.md`). `Pump` itself
-still raises, for a host that runs in the caller's process and must see the
-exception -- a test asserting inside a callback.
+`PumpGuarded` does not finish what the pump was doing: the event is continued
+but whatever its handler was about -- a hit to count, a logpoint, a step to land
+-- is lost, and a stop whose notification raised is held but not announced.
+`Pump` itself still raises, for a host that runs in the caller's process and
+must see the exception -- a test asserting inside a callback.
 `PumpGuarded_AStopHandlerThatRaises_IsReportedOnceAndTheSessionGoesOn`.
+
+TD32 (`TTD32FileReader`) and the JCL reader start no thread of their own: they
+load on the dispatch thread or on the prefetcher's worker, where the guards
+above apply.
+
+### A handler that raises
+
+Between `WaitForDebugEvent` and `ContinueDebugEvent` the whole debuggee is
+suspended. A handler that raised in between left it so for ever: the front
+end's loop survived, nothing continued the event. Every continue of the engine
+now goes through `ContinueEvent`, which keeps the **event in hand**
+(`TEventInHand`, noted by `NoteEventInHand` at every read of the main loop and
+of the synthetic call's pump) and marks it released only when Windows accepted
+the continue under that event's own thread. `ProcessOneEvent` wraps the turn
+(commands, then one event): when anything raised, `ContinueEventAfterAFailedHandler`
+continues the event in hand if it is still outstanding, and re-raises.
+
+Never continued there: an event already continued (the exception came after
+it), and the event of a REPORTED stop (`FIsStopped`), held on purpose until a
+resume command releases it -- the stop is still a stop when only its
+notification raised. An exception stop gets the "not handled" its handler sets
+after the notification, so the program's own handler still runs at the
+continue. A resume command that raised after clearing `FIsStopped` and before
+releasing the event left it with nobody to release it: that one is continued.
+
+The status, by kind (`ContinueTheEventInHandSafely`):
+
+| event | continued with | and first |
+|---|---|---|
+| create process, create thread, exit thread, exit process, load / unload DLL, debug string, RIP | `DBG_CONTINUE` (Windows ignores the status) | a thread whose creation was not handled is entered in the thread table (every later event on it needs its handle); a thread's exit completes a re-arm it owed; the exit of the process is reported (its handler does that after its continue) |
+| an exception that is neither a breakpoint nor a single step | `DBG_EXCEPTION_NOT_HANDLED`: the program's own handlers get it. `DBG_CONTINUE` would dismiss it: a Delphi `raise` returns like a call, an access violation runs again for ever | a re-arm the thread owed is completed (its single step will not come) |
+| a single step | `DBG_CONTINUE`: every single step is the engine's | trap flag cleared, the re-arm the thread owed planted |
+| a breakpoint | decided from the target as it is (`SafeStatusForAFailedTrapHandler`), so it does not matter how far the handler got: one byte past an address whose `$CC` is gone and that was ours (a record, a probe, a tombstone) -> rewound, re-arm owed, `DBG_CONTINUE`; one byte past a planted record -> what the hit path does first (byte away, rewound, re-arm), no hit counted; a probe -> fired; standing on such an address already -> `DBG_CONTINUE`; anything else (the program's `int 3`, a `RaiseException`, the loader's, an attach or a pause break, which expect either answer) -> `DBG_EXCEPTION_NOT_HANDLED`, as always | |
+| any event whose thread a synthetic call put back (`ContinueAsIs`: the call returned, faulted, hit a watchpoint, or ended on a failure) | `DBG_CONTINUE`, nothing else: the thread stands where the engine had it before the call | |
+
+A step in flight whose thread is the event's is abandoned (its one-shots taken
+away, the threads it froze resumed, `FLastStepNote` says why). Each
+continuation is logged with the event, the status and the failure, and counted
+(`IEventLoopStats.EventsContinuedAfterAFailedHandler`); `PumpGuarded` reads the
+count to say in its notice that the program runs on.
+
+**The pump of a synthetic call** (`RunMethodCall`) reads the whole process's
+events while the call runs on a thread whose context it rewrote. An exception
+that left it would leave the event outstanding with the calling thread inside
+the call; continued later by anyone, that thread ran on to the call's return
+trap, which the main loop handed to the program. So the handling of each event
+is guarded (`RecoverFromAFailedCallEvent`): an event continued already -> the
+pump goes on; an EXCEPTION event of the calling thread -> the call ends as for
+a fault (the thread put back, the event held in place of the stop's,
+`ContinueAsIs`, the evaluation fails with "internal error of the debugger");
+any other event -> continued with the status above and the pump goes on (a
+module load on the calling thread is one of these: cutting the call there
+would leave the loader half-way, holding its lock). The failure is logged with
+its stack and told once ("internal error while a function of the program ran
+for the debugger"). What that event's handling was about is lost: a module
+loaded by such an event is not told to the session.
+
+`DebugEventHookForTests` (a class variable, nil in production) is called with
+every event the two loops read, before its handling; the tests make it raise.
+Tests in `TEST_CATALOG.md`, "AN".
 
 ### The attach stop
 
@@ -2923,10 +2986,13 @@ Covered by `Test_EmptyCommandMessage_Ignored_AdapterStaysResponsive`.
 `TWinDebugger.ProcessOneEvent`:
 
 ```
-ProcessCommandQueue                                       // DAP → debugger
-WaitForDebugEvent(10)                                     // OS → debugger
-DrainDebuggeeStdio                                        // console debuggee → output
-dispatch by event code
+try                                                       // "A handler that raises"
+  ProcessCommandQueue                                     // DAP → debugger
+  WaitForDebugEvent(10); NoteEventInHand                  // OS → debugger
+  DrainDebuggeeStdio                                      // console debuggee → output
+  dispatch by event code
+except
+  ContinueEventAfterAFailedHandler; raise
 ```
 
 ## Debuggee standard handles
@@ -3135,6 +3201,68 @@ as `>= 2` is about passes through the line. Counted per record, a breakpoint
 with `>= 2` in a `finally` block that runs once plainly and once for an
 exception saw one hit in each copy and never stopped
 (`HitCondition_OnALineWithACopy_CountsPassesThroughTheLine`).
+
+**A trap that outlives its breakpoint.** Several threads can execute one `$CC`
+within the same microseconds. Each gets a breakpoint event and the debugger
+reads them one at a time: the first is reported as a stop, the others wait in
+the queue with their program counter one byte into the instruction. While the
+record exists the hit path knows such an event (a record whose byte is
+suspended: "Persistent breakpoint re-arming"). Once the record is GONE -- the
+user removed the breakpoint at that stop (DAP `setBreakpoints` with fewer
+lines, `remove_all_breakpoints`, `remove_breakpoint_at_address`), a step's
+one-shot was spent by one thread or cleared when the step ended -- "no record
+here" meant "not ours", and the event went to the program as a breakpoint
+exception at an address that holds none. Measured on the report's scenario
+(attach to `ProfilerSample -wait-debugger -hot`, a breakpoint set while four
+workers spin through its line, removed at its stop): three late traps per run,
+each handed on as "not handled"; on x64 the program died with exit code 1 or
+`$C0000005`, 3 runs of 3. x86 survives a stale trap handed to it
+(`TRAPS.md`).
+
+So the engine keeps a **tombstone** of every address a breakpoint record held
+a `$CC` at (`RememberBreakpointByte`, called by every successful `PlantInt3`:
+source, address, copy and one-shot records alike), for as long as the mapping
+lives: purged at the module's unload (`ForgetUnloadedModule`, also for an
+unload seen inside a synthetic call, at the next turn of the main loop) and at
+the process's exit. A breakpoint trap that no record and no probe answers for
+is a **late trap** (`LateTrapOfARemovedBreakpoint`) when all of this holds:
+
+1. no breakpoint record is at the address (one planted or suspended has its
+   own path), and the patch map did not take the event;
+2. the byte there now is NOT `$CC`;
+3. the thread's program counter is the address plus one.
+
+The thread is put back on the instruction and the event continued with
+`DBG_CONTINUE`; the instruction then runs with the program's own byte. The rule
+that separates such a trap from the program's OWN `int 3` executed later at a
+remembered address is condition 2: that byte IS `$CC` when its event is read,
+so the event goes to the program, as always. `RaiseException
+(EXCEPTION_BREAKPOINT)` fails condition 3 (its thread stands inside the
+system's raise, not one byte past the exception address), and a two-byte
+`CD 03` is reported at its second byte, which is not a remembered address
+unless a breakpoint was once planted inside that instruction. What the rule
+cannot tell apart, and takes for a late trap: that last case, and a program
+that writes a `$CC` at a remembered address itself, runs it and takes it back
+before the event is read.
+
+The same rule is applied wherever such an event can be read:
+
+| where | what it does with a late trap |
+|---|---|
+| the breakpoint case of `HandleException`, after the pending re-arm branch and ahead of the pause test | rewound and continued; a pause asked for meanwhile is not taken for it |
+| the pump of a synthetic call (`RunMethodCall`), after its stale-hit test | rewound and continued, the call goes on (it used to fall through to the plain `DBG_CONTINUE` and resume the thread one byte in) |
+| the drain of a clean detach (`DrainQueuedEventsBeforeDetach`), and `ThreadsBehindARestoredByte`, which finds the threads whose trap is still to come | rewound before `DebugActiveProcessStop`; a thread one byte past a tombstone is waited for |
+| the fallback of a failed handler (`SafeStatusForAFailedTrapHandler`, "Main loop", "A handler that raises") | a tombstone counts as a byte of ours |
+
+The probes' own tombstones stay in the patch map ("Code patches", "The
+hooks"); a breakpoint and a probe that shared an address are recognised by
+whichever answers first, the map, which runs ahead of the breakpoint list.
+Interplay with the rest: a thread that owes a re-arm of a removed breakpoint
+completes it against no record (nothing is planted); a breakpoint planted again
+at the address before the queued trap is read takes it as an ordinary hit
+(a record exists). A tombstone is never written, costs a dictionary entry per
+address ever planted, and is counted when it rewinds
+(`IEventLoopStats.LateBreakpointTraps`). Tests in `TEST_CATALOG.md`, "AN".
 
 **The analysis decides whether a source breakpoint is planted.** Not every line
 record is code. On a 32-bit image the record of a unit's final `end.` points at
@@ -5890,7 +6018,10 @@ What completes or drops an entry, besides the single step:
   a hit on a planted one: rewound, stepped off, re-planted. The byte test keeps
   a program's own `int3` under a suspended record out of it. A single step
   that completes ANOTHER thread's pending re-arm is honoured in the pump too
-  (`Rearm_HitQueuedBehindAStop_SurvivesAFunctionCallAtThatStop`).
+  (`Rearm_HitQueuedBehindAStop_SurvivesAFunctionCallAtThatStop`). When the
+  record is gone altogether (removed at the stop the call is made at), the
+  address's tombstone answers instead ("Breakpoints", "A trap that outlives
+  its breakpoint").
 - **A clean detach** clears the trap flag of EVERY thread that owes a re-arm,
   not of the stopped one only: a thread that hit a breakpoint and was left
   parked while another was stepped still carries it, and raises a single-step

@@ -522,6 +522,22 @@ type
     procedure SetStopAfterAttach(Value: Boolean);
   end;
 
+  /// <summary>What the engine's event loop had to put right, for reports and
+  /// tests. An interface of its own because <c>IDebugTarget</c> has a second
+  /// implementer in the tests; obtained with <c>Supports</c>.</summary>
+  IEventLoopStats = interface
+    ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7317}']
+    /// <summary>Breakpoint traps that arrived after the breakpoint whose byte
+    /// raised them had been removed, and whose thread was put back on its
+    /// instruction instead of being handed a breakpoint exception.</summary>
+    /// <returns>Count since the process started.</returns>
+    function LateBreakpointTraps: Integer;
+    /// <summary>Debug events whose handling raised before the event was
+    /// continued, and which the loop then continued itself.</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function EventsContinuedAfterAFailedHandler: Integer;
+  end;
+
   IDebugTarget = interface
     ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7311}']
     // Process state.

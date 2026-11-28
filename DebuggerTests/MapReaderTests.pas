@@ -98,6 +98,16 @@ type
     // public was published: the MAP named no routine of that module.
     [Test]
     procedure Publics_OfAModuleMappedBelowTheMainImage_AreIndexed;
+    // A MAP whose index thread raises: a detailed-map row whose offset wraps
+    // its segment's address (EIntOverflow under the checks this runner, the
+    // adapter and the MCP server are built with). The exception ended the
+    // thread without a word: nothing logged, nothing said, and the reader went
+    // on without line records or publics. It must say what happened (the file
+    // and the exception), stop reporting its index as pending, and let nobody
+    // wait for it: a name lookup waited 50 ms for publics that would never
+    // come, every time. A sound MAP says nothing.
+    [Test]
+    procedure IndexThreadThatRaises_SaysSo_AndNobodyWaitsForTheIndex;
   end;
 
 implementation
@@ -288,6 +298,18 @@ begin
     'Bound resource files',
     ''];
   Result := string.Join(#13#10, Lines);
+end;
+
+// UnitRangesMapText with one more row in its detailed map: segment 1 at offset
+// $FFFFFFFFFFFFFFF0. Added to the segment's address the offset carries, which
+// a build with overflow checking turns into EIntOverflow on the index thread,
+// before anything is published.
+function CorruptDetailedMapText: string;
+begin
+  Result := UnitRangesMapText.Replace(
+    ' 0001:00001000 00000100 C=CODE     S=.text    G=(none)   M=UnitA    ACBP=A9',
+    ' 0001:FFFFFFFFFFFFFFF0 00000010 C=CODE     S=.text    G=(none)   M=Corrupt  ACBP=A9'#13#10 +
+    ' 0001:00001000 00000100 C=CODE     S=.text    G=(none)   M=UnitA    ACBP=A9');
 end;
 
 // The background indexer publishes the unit sections first and the publics
@@ -596,6 +618,54 @@ begin
     var Ranges := Map.RoutineRanges(Complete);
     Assert.IsTrue(Complete and (Length(Ranges) > 0),
       'not pending any more, and the routine table is not there: "not pending" was said before the index was ready');
+  finally
+    Map.Free;
+  end;
+end;
+
+procedure TMapReaderTests.IndexThreadThatRaises_SaysSo_AndNobodyWaitsForTheIndex;
+const
+  FAILURE_DEADLINE_MS = 10000;
+  LOOKUPS             = 20;
+  // Twenty lookups that each waited out the 50 ms budget took a second.
+  LOOKUPS_BUDGET_MS   = 250;
+begin
+  // The control: the same MAP without the row says nothing.
+  WriteSyntheticMap(UnitRangesMapText);
+  var Sound := LoadSyntheticMap;
+  try
+    Assert.AreEqual('', Sound.BackgroundIndexFailure, 'a sound MAP reports an index failure');
+  finally
+    Sound.Free;
+  end;
+
+  var CorruptPath := TPath.Combine(FTempDir, 'Corrupt.map');
+  TFile.WriteAllText(CorruptPath, CorruptDetailedMapText, TEncoding.ASCII);
+  var Map := TMapFile.Create;
+  try
+    Map.LoadFromFile(CorruptPath, SYNTHETIC_PREFERRED_BASE);
+    var Deadline := GetTickCount64 + FAILURE_DEADLINE_MS;
+    while (Map.BackgroundIndexFailure = '') and (GetTickCount64 < Deadline) do
+      Sleep(5);
+    var Failure := Map.BackgroundIndexFailure;
+    Assert.IsTrue(Failure.Contains('Corrupt.map') and Failure.Contains('EIntOverflow'),
+      'the index thread of a MAP that makes it raise ended, and the reader does not say so: "' + Failure + '"');
+    Assert.IsFalse(Map.BackgroundIndexingPending, 'a reader whose index thread failed reports its index as pending');
+
+    var Started := GetTickCount64;
+    var Rva: UInt64;
+    for var Lookup := 1 to LOOKUPS do
+      Map.NameToRva('UnitU.Run', Rva);
+    var Took := GetTickCount64 - Started;
+    Assert.IsTrue(Took < LOOKUPS_BUDGET_MS, Format('%d name lookups on a MAP whose index failed took %d ms: each ' +
+      'one waited for publics that will never come', [LOOKUPS, Took]));
+    Started := GetTickCount64;
+    var Complete := True;
+    Map.LineRecordTable(Complete);
+    Took := GetTickCount64 - Started;
+    Assert.IsFalse(Complete, 'a MAP whose index failed calls its line records complete');
+    Assert.IsTrue(Took < LOOKUPS_BUDGET_MS, Format('the line records of a MAP whose index failed took %d ms to ' +
+      'answer: the enumeration waited for an index that will never come', [Took]));
   finally
     Map.Free;
   end;

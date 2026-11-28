@@ -51,7 +51,7 @@ type
   TMapFile = class(TInterfacedObject,
     ISourceLineProvider, IFunctionNameProvider, IBackgroundIndexProvider,
     IThreadLocalNameProvider, ISymbolExtentProvider, ISourceFileListProvider,
-    ILineRecordProvider, IRoutineRangeProvider)
+    ILineRecordProvider, IRoutineRangeProvider, IBackgroundIndexFailureProvider)
   private
     // Memory-mapped file
     FFileHandle:     THandle;
@@ -89,6 +89,9 @@ type
     // short-lived session is freed.
     FIndexThread:    TThread;
     FStopIndexing:   Integer;   // interlocked; the worker bails at loop boundaries
+    // What ended the index thread before it had published everything; '' when
+    // nothing did. Written by the worker (NoteIndexFailure), read under FLock.
+    FIndexFailure:   string;
     // Per-unit load cache (main thread only; no lock needed).
     FLoadedUnits:    TDictionary<string, Boolean>;
     // Symbol tables (main thread only; populated lazily as units load).
@@ -157,6 +160,12 @@ type
     procedure CloseMappedFile;
     procedure ParseSegmentTableEager;
     procedure BuildIndexBackground;
+    // The top of the index thread: BuildIndexBackground with nothing allowed to
+    // leave it. An exception there used to end the thread without a word.
+    procedure RunIndexThread;
+    // Logs the exception that ended the index build and keeps what it means
+    // for BackgroundIndexFailure.
+    procedure NoteIndexFailure(E: Exception);
     // Signals the background indexer to stop and JOINS it. Must run before any
     // state it touches is freed.
     procedure StopIndexThread;
@@ -223,6 +232,12 @@ type
     // IBackgroundIndexProvider: True while the background publics parse is still
     // running, so a name miss may yet resolve once it completes.
     function    BackgroundIndexingPending: Boolean;
+    /// <summary>IBackgroundIndexFailureProvider: what ended the background
+    /// index build before it was complete.</summary>
+    /// <returns>A sentence naming the MAP, the exception and what the reader
+    /// is left without; '' when the build runs, completed, was cancelled or
+    /// never started.</returns>
+    function    BackgroundIndexFailure: string;
     // ISourceFileListProvider
     function    SourceFileList(out Complete: Boolean): TArray<TSourceFileEntry>;
     /// <summary>ILineRecordProvider: every line record of the MAP, one per
@@ -594,9 +609,10 @@ begin
   // joined by the destructor -- see FIndexThread.
   StopIndexThread;   // a re-load must not leave a second worker running
   AtomicExchange(FStopIndexing, 0);
+  FIndexFailure := '';
   FIndexThread := TThread.CreateAnonymousThread(procedure
   begin
-    BuildIndexBackground;
+    RunIndexThread;
   end);
   FIndexThread.FreeOnTerminate := False;
   FIndexThread.Start;
@@ -1091,6 +1107,52 @@ begin
   end;
 end;
 
+procedure TMapFile.RunIndexThread;
+begin
+  try
+    BuildIndexBackground;
+  except
+    // Nothing leaves the thread: the RTL would keep the exception as the
+    // thread's FatalException, where nobody reads it.
+    on E: Exception do
+      NoteIndexFailure(E);
+  end;
+end;
+
+procedure TMapFile.NoteIndexFailure(E: Exception);
+// What the worker had published stays valid: each table is published whole,
+// under FLock, and only once it is complete. What it had not published yet is
+// missing for the life of this reader.
+begin
+  var Text: string;
+  FLock.Acquire;
+  try
+    // The publics are published last (FPubsReady), the line sections before
+    // them (FIndexReady).
+    var Missing := 'its line records and its publics';
+    if FIndexReady then
+      Missing := 'its publics (the names and addresses of routines and variables)';
+    FIndexFailure := Format('The index of %s could not be built (%s: %s): this MAP is used without %s.',
+      [ExtractFileName(FMapPath), E.ClassName, E.Message, Missing]);
+    Text := FIndexFailure;
+  finally
+    FLock.Release;
+  end;
+  DapLog(Format('[MAP] INDEX THREAD FAILED for %s -- %s', [FMapPath, Text]));
+  if E.StackTrace <> '' then
+    DapLog('[MAP]   raised at:'#13#10 + E.StackTrace);
+end;
+
+function TMapFile.BackgroundIndexFailure: string;
+begin
+  FLock.Acquire;
+  try
+    Result := FIndexFailure;
+  finally
+    FLock.Release;
+  end;
+end;
+
 procedure TMapFile.BuildIndexBackground;
 // Sequential scan of the entire mmap. Builds FUnitSections and records
 // FPublicsDataOff. Collects MinRva/MaxRva for each unit section. Then parses
@@ -1451,6 +1513,8 @@ begin
     FLock.Acquire;
     try
       if FIndexReady then Exit;
+      // Failed: what is not there now never will be.
+      if FIndexFailure <> '' then Exit;
     finally
       FLock.Release;
     end;
@@ -1473,6 +1537,9 @@ begin
     FLock.Acquire;
     try
       if FPubsReady then Exit;
+      // Failed: the publics will never come, and every lookup would pay the
+      // whole budget.
+      if FIndexFailure <> '' then Exit;
     finally
       FLock.Release;
     end;
@@ -1769,7 +1836,7 @@ begin
   var WorkerRuns := (FIndexThread <> nil) and not FIndexThread.Finished;
   FLock.Acquire;
   try
-    Result := (not FPubsReady) and WorkerRuns;
+    Result := (not FPubsReady) and WorkerRuns and (FIndexFailure = '');
   finally
     FLock.Release;
   end;

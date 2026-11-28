@@ -303,6 +303,23 @@ type
     function BackgroundIndexingPending: Boolean;
   end;
 
+  /// <summary>Optional: a provider whose index is built on a thread of its own
+  /// and can therefore FAIL where nobody is looking. An exception on such a
+  /// thread used to end it without a word: the provider kept whatever had been
+  /// published before and answered as if that were all there is. A provider
+  /// that implements this catches the exception at the top of its thread,
+  /// writes it to the log, stops reporting its index as pending, and says here
+  /// what happened, so that the session can tell the user once.</summary>
+  IBackgroundIndexFailureProvider = interface
+    ['{2F5A6C01-1111-4A42-8C3D-53ABAABB0017}']
+    /// <summary>What ended the background index build before it was complete.
+    /// Safe to call from any thread.</summary>
+    /// <returns>One sentence naming the file, what is missing and the
+    /// exception; '' while the build runs, when it completed, when it was
+    /// cancelled, and when none was ever started.</returns>
+    function BackgroundIndexFailure: string;
+  end;
+
   ILocalSymbolProvider = interface
     ['{2F5A6C01-1111-4A42-8C3D-53ABAABB0003}']
     function GetLocalsForFunction(const FunctionName: string;

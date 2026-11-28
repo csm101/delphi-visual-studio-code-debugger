@@ -1934,31 +1934,11 @@ locals where the frame is not at `rbp`, a MAP reader with nothing to index,
 the overflow-checking switches of `WinDebuggerBase.pas`). None of these is
 fixed.
 
-- **A debug event whose handler raises is not continued.** Found while the
-  three builds were given the same checking switches (`TRAPS.md`): an
-  exception that leaves `ProcessOneEvent` between `WaitForDebugEvent` and
-  `ContinueDebugEvent` no longer ends the adapter or the MCP server
-  (`TDebugSession.PumpGuarded` reports it and the loop goes on), but the event
-  stays pending, so the debuggee stays suspended until the session is stopped.
-  For the events that are always continued (module load and unload, thread
-  start and exit, a debug string) a `finally` round the handler would let the
-  program go on; for an exception event (a breakpoint half handled) no
-  continue status is known to be safe. Not provoked by any test: the only
-  failure the suite injects is in the stop notification, after the engine has
-  finished with the event.
 - **The DevTools still compile the engine without range and overflow
   checking**, and nothing traces a check exception inside the adapter or the
   MCP server process: `RUNTESTS_TRACE_CHECKS` sees the runner only, so in
   those two a check exception that a `try..except` swallows (a symbol format
   skipped, a module's callback) shows in the log and nowhere else.
-- **An exception on a reader's index thread ends the thread and is written
-  nowhere.** `TMapFile.BuildIndexBackground` runs in an anonymous thread with
-  nothing round it; the RTL keeps the exception as the thread's
-  `FatalException` and the reader is left without what the thread had not
-  published yet (the publics, for the MAP). The overflow in
-  `SegmentRvaFromToken` went that way and was found by the runner's trace, not
-  by a test or a log line. To decide: log it where it ends, and whether a
-  reader that failed half way should say so to whoever asks it.
 - **A leaf routine shows no locals on x64.** A compiled routine that makes no
   call and has no locals has no prologue and no unwind data
   (`mov [rsp+8], ecx` is its first instruction); the frame-size probe does not
@@ -1996,20 +1976,39 @@ fixed.
   place where the two can differ. None on the fixtures or on the 530 MB x86
   image with its MAP (`BreakpointPlanProbe -compare`).
 
-## Removing a breakpoint whose traps are still queued kills the debuggee — OPEN
+## Found while fixing the queued-trap, failed-handler and index-thread defects — OPEN
 
-Found 2026-11-28 (profiler plan, increment 8); a defect of the released
-engine, not caused by that work (the old attach behaviour shows it too).
-Repro, 3 of 3 on x64: attach to `ProfilerSample -wait-debugger -hot`,
-continue, set a breakpoint on `PS_HOT_LINE` while four worker threads spin
-through it, wait for the stop, `remove_all_breakpoints`, then continue or
-detach: the program dies (exit code 1 or `$C0000005`). With the breakpoint
-kept, a detach ends with exit 0. Suspected, not traced: the other threads'
-breakpoint events are queued behind the stop, the record is gone, and they
-are handed to the program as an `int 3` nobody planted. Line probes have
-tombstones for exactly this; deleted breakpoints do not. Scripts in the
-increment's scratch folder: `probe_hot_bp_continue.ps1`,
-`probe_hot_bp_detach.ps1`.
+Found 2026-11-28 while those three were fixed (`TEST_CATALOG.md`, "AN"). None
+of these is fixed.
+
+- **A watchpoint hit by ANOTHER thread during a synthetic call leaves a stop
+  that cannot be resumed.** `RunMethodCall` aborts the call on a data
+  breakpoint hit whatever thread raised it, puts the CALLING thread back and
+  returns with the other thread's event held. The stop's resume releases the
+  event under `ResumeTid` (the calling thread): `ContinueDebugEvent` fails,
+  nothing is continued, and the process stays suspended. Inside a hit
+  handler (a condition that calls a function) the handler's own continue
+  fails the same way. Read from the code, not reproduced: it needs a
+  watchpoint written by a second thread while an evaluation runs.
+- **A synthetic call that ends the process leaves its exit event pending.**
+  The pump returns on `EXIT_PROCESS_DEBUG_EVENT` without continuing it and
+  without setting `FHasExited`; the session learns of the exit only if a later
+  resume happens to release that event under the right thread. Read from the
+  code.
+- **The handle of a load event whose handler failed is not closed.** The
+  fallback of a failed handler cannot know whether the handler had closed
+  `LOAD_DLL_DEBUG_INFO.hFile` already, and closing it twice could close a
+  handle value that was reused meanwhile; it is left open, and the DLL's file
+  stays locked until the debugger ends. A module loaded by such an event is
+  also unknown to the session (no symbols, no breakpoints in it).
+- **A corrupt detailed-map row overflows `TMapFile.TryParseCodeRangeRow`.** An
+  offset of 16 hex digits with the top bit set (`0001:FFFFFFFFFFFFFFF0`)
+  carries when added to the segment's address: `EIntOverflow` in a checked
+  build, which ends the MAP's index before anything is published. Now caught,
+  logged and told (the test of the index-thread guard uses exactly this row);
+  whether such a row should be skipped instead is open. An unchecked build
+  (the DevTools) wraps silently.
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:
