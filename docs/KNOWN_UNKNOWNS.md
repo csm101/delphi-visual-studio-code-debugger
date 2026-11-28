@@ -916,6 +916,31 @@ channel; `TDebugSession.OnConsole` would be the sink).
 object expansion, evaluation, multi-BPL). See "Target architecture" in
 `DAP_DEBUGGER_ARCHITECTURE.md`. These remain unanswered:
 
+- **What does the call stack built from the code of each frame (0.9.4) do on a
+  real 32-bit application?** It is proven on fixtures, where every walk
+  reaches the thread's start through code the walker can follow, so the
+  saved-EBP link is used for about two frames per walk (on the main thread:
+  the callers of the main block and of `BaseThreadInitThunk`, which never
+  return) and neither the prologue
+  probe, nor the recovery pass, nor dbghelp is reached. On
+  `Hydra2SingleEXE.exe` (530 MB) only the code was measured, read as a file:
+  of the addresses after 206 099 of its direct calls, 95.6 % reach a `ret`
+  with every call on the way accounted for, 3.5 % pass a call of unknown
+  effect on ESP, 0.9 % reach none and fall back on the link. Not measured,
+  because that program must not be run unattended: how many frames of a live
+  stack come from a link, how many walks stop short of the thread's start
+  (and what dbghelp then adds), what the first walk of a 100-module process
+  costs. `LiveSessionProbe` prints `origin=` for every frame (`code-path`,
+  `ebp-chain`, `prologue-probe`, `frameless-recover`, `dbghelp-tail`), and
+  `X86_CODE_WALK=0` gives the old walk of the same stop to compare with.
+- **A stale return address lying exactly in the slot a miscounted code path
+  names would be believed** -- by the call stack, and by step-out, which
+  plants its one-shot there and then waits for an address the thread may never
+  reach. A path is miscounted only past a call whose effect on ESP is unknown
+  (through a register or an object) AND whose callee removes stack arguments;
+  the slot then has to hold an address in executable code that follows a call
+  and that the line table does not prove wrong. None was seen on the fixtures
+  or in 300 000 samples; no fixture builds one.
 - **A synthetic call's argument kinds come from the CALLING EXPRESSION, not the
   callee's declared parameter types**, which the debug info does not surface.
   Passing `0.25` — typed `Double` by the evaluator — to a `Single` parameter

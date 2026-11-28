@@ -104,10 +104,13 @@ type
     function ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
     /// <summary>The engine's own walk of a thread that is not running (the
     /// process stopped, or the thread suspended by the caller), as raw
-    /// addresses: dbghelp's StackWalk64 on x64; the frame chain, its recovery
-    /// passes and dbghelp on x86. Origins names, frame by frame, the mechanism
-    /// that produced it. Slow and bound to the pump thread: it is the oracle
-    /// the sampling walkers are compared with, never part of a sample.</summary>
+    /// addresses. Origins names, frame by frame, the mechanism that produced
+    /// it. Bound to the pump thread, never part of a sample. On x64 it is
+    /// dbghelp's StackWalk64: the oracle the sampling walker is compared
+    /// with. On x86 it is the debugger's stop-time walk, which is built on the
+    /// x86 walker of this unit (plus the call-site proof, the fallbacks and
+    /// the dbghelp tail): agreeing with it shows that the engine adds and
+    /// loses nothing, not that the walker is right.</summary>
     function ReferenceWalk(Thread: THandle; MaxFrames: Integer; out Origins: TArray<string>): TArray<UInt64>;
   end;
 
@@ -171,6 +174,45 @@ type
     /// <summary>The code path could not be followed, or what it pointed at is
     /// not a return address: the saved-EBP link was taken as it is.</summary>
     strUnproven);
+
+  /// <summary>How a walk found a frame.</summary>
+  TSampleFrameSource = (
+    /// <summary>Frame 0: the registers the walk started from.</summary>
+    sfsSeed,
+    /// <summary>Unwound from its callee: by the unwind information (x64), or
+    /// by following the callee's code to its `ret` (x86).</summary>
+    sfsUnwound,
+    /// <summary>x86: taken from its callee's saved-EBP link.</summary>
+    sfsLink);
+
+  /// <summary>One frame of a walk with the registers the walk worked out for
+  /// it: what TSampleModuleTable.WalkFrames returns. The stop-time call stack
+  /// of a 32-bit target is built from these (TWin32Debugger.WalkRawFrames).</summary>
+  TSampleFrame = record
+    /// <summary>Where the frame executes: the program counter for frame 0, a
+    /// return address for the others.</summary>
+    Pc: UInt64;
+    /// <summary>The stack pointer of the frame: for a caller, what it is once
+    /// its callee has returned (past the return address and the arguments the
+    /// callee's `ret` removes).</summary>
+    Sp: UInt64;
+    /// <summary>The frame pointer register (RBP / EBP) as the frame has it.
+    /// For the caller of an x86 routine without a frame that is the caller's
+    /// own EBP, which the callee never changed. Meaningful when FpKnown.</summary>
+    Fp: UInt64;
+    /// <summary>False when the code of an x86 callee writes EBP in a way the
+    /// walk does not follow: the caller's EBP is then not known.</summary>
+    FpKnown: Boolean;
+    /// <summary>How the frame was found.</summary>
+    Source: TSampleFrameSource;
+  end;
+  PSampleFrame = ^TSampleFrame;
+
+  /// <summary>An extra test of a return address an x86 code path named, on top
+  /// of the walker's own (TSampleModuleTable.ReturnAddressCheck). False: the
+  /// slot is not believed. Called under the table's lock, on the walking
+  /// thread; it must not call the table.</summary>
+  TSampleReturnCheck = reference to function(ReturnAddress: UInt64): Boolean;
 
   /// <summary>The outcome of one walk.</summary>
   TSampleWalk = record
@@ -396,6 +438,13 @@ type
     FRules:      TSampleWalkRules;
     FStats:      TSampleWalkStats;
     FDeepest:    NativeUInt;
+    FReturnCheck: TSampleReturnCheck;
+    // Where the walk in progress writes its frames with their registers; nil
+    // for a walk that only wants addresses. Set and cleared under the lock.
+    FDetail:     PSampleFrame;
+    procedure NoteFrame(Index: Integer; Pc, Sp, Fp: UInt64; FpKnown: Boolean; Source: TSampleFrameSource); inline;
+    function WalkLocked(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PUInt64;
+      MaxFrames: Integer): TSampleWalk;
     function FindModule(VA: UInt64): TSampleModule;
     function IndexOfBase(Base: UInt64): Integer;
     procedure InsertModule(Module: TSampleModule);
@@ -471,6 +520,14 @@ type
     /// <summary>Walk into a new array, for tests and tools.</summary>
     function WalkToArray(const Regs: TSampleRegisters; const Stack: TSampleStack;
       out Outcome: TSampleWalk; MaxFrames: Integer = SAMPLE_DEFAULT_MAX_FRAMES): TArray<UInt64>;
+    /// <summary>The same walk as Walk, each frame with the registers the walk
+    /// worked out for it: its stack pointer, its frame pointer register and
+    /// how it was found. Frames receives up to MaxFrames records, frame 0
+    /// (the registers given) first. For a caller that needs more of a frame
+    /// than its address -- a debugger that reads the locals of a selected
+    /// frame; a sampler has no use for it.</summary>
+    function WalkFrames(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PSampleFrame;
+      MaxFrames: Integer): TSampleWalk;
     /// <summary>Reads the whole function table of the module at Base and
     /// counts what its unwind information uses. x64 only; False when there is
     /// no such module or it has no function table.</summary>
@@ -484,6 +541,13 @@ type
     /// instead of ending the walk. Only sound while the thread is still
     /// suspended, or the process stopped.</summary>
     property ReadBeyondCopy: TSampleReadProc read FReadBeyond write FReadBeyond;
+    /// <summary>x86: when set, a return address a code path named is believed
+    /// only if this agrees as well (after the walker's own test of the slot).
+    /// The stop-time walk of the debugger sets it to its call-site proof,
+    /// which decodes forward from the line table; a sampler leaves it unset.
+    /// A refusal sends the frame to its next candidate slot, then to its
+    /// saved-EBP link.</summary>
+    property ReturnAddressCheck: TSampleReturnCheck read FReturnCheck write FReturnCheck;
     /// <summary>The rules in force; every rule by default.</summary>
     property Rules: TSampleWalkRules read FRules write FRules;
     /// <summary>Counters since creation.</summary>
@@ -1065,6 +1129,21 @@ begin
   Result := FReadBeyond(VA, @Value, SizeOf(Value));
 end;
 
+// A frame of the walk in progress, for a caller that asked for the registers
+// (WalkFrames). Nothing for a walk that only wants addresses.
+procedure TSampleModuleTable.NoteFrame(Index: Integer; Pc, Sp, Fp: UInt64; FpKnown: Boolean;
+  Source: TSampleFrameSource);
+begin
+  if FDetail = nil then
+    Exit;
+  var Item := PSampleFrame(PByte(FDetail) + NativeUInt(Index) * SizeOf(TSampleFrame));
+  Item.Pc      := Pc;
+  Item.Sp      := Sp;
+  Item.Fp      := Fp;
+  Item.FpKnown := FpKnown;
+  Item.Source  := Source;
+end;
+
 { x64 }
 
 function UnwindInfoBytes(CountOfCodes, Flags: Byte): Integer; inline;
@@ -1441,6 +1520,10 @@ begin
   var UnknownInARow := 0;
   while True do begin
     Frames[Result.Count] := Ctx.Pc;
+    if Result.Count = 0 then
+      NoteFrame(0, Ctx.Pc, Ctx.Gpr[REG_RSP], Ctx.Gpr[REG_RBP], True, sfsSeed)
+    else
+      NoteFrame(Result.Count, Ctx.Pc, Ctx.Gpr[REG_RSP], Ctx.Gpr[REG_RBP], True, sfsUnwound);
     Inc(Result.Count);
     if Result.Count >= MaxFrames then begin
       Result.Ending := sweMaxFrames;
@@ -2213,6 +2296,8 @@ function TSampleModuleTable.StepByCode(const Plan: TSampleModule.TReturnPlan; va
     if (swrSlotValidation in FRules) and
        not (IsExecutableLocked(ReturnAddress) and CallEndsAt(ReturnAddress)) then
       Exit(False);
+    if Assigned(FReturnCheck) and not FReturnCheck(ReturnAddress) then
+      Exit(False);
 
     var CallerEbp := Frame.Ebp;
     var Known := Frame.EbpKnown;
@@ -2293,6 +2378,7 @@ begin
   Frame.Ebp := Cardinal(Regs.Gpr[REG_RBP]);
   Frame.EbpKnown := True;
   Frames[0] := Frame.Pc;
+  NoteFrame(0, Frame.Pc, Frame.Esp, Frame.Ebp, True, sfsSeed);
   Result.Count := 1;
   while True do begin
     if Result.Count >= MaxFrames then begin
@@ -2327,8 +2413,26 @@ begin
         Result.TopRule := strEspSlot;
     end;
     Frames[Result.Count] := Frame.Pc;
+    if ByCode then
+      NoteFrame(Result.Count, Frame.Pc, Frame.Esp, Frame.Ebp, Frame.EbpKnown, sfsUnwound)
+    else
+      NoteFrame(Result.Count, Frame.Pc, Frame.Esp, Frame.Ebp, Frame.EbpKnown, sfsLink);
     Inc(Result.Count);
   end;
+end;
+
+// One walk; the caller holds the lock.
+function TSampleModuleTable.WalkLocked(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PUInt64;
+  MaxFrames: Integer): TSampleWalk;
+begin
+  FDeepest := 0;
+  if FIs64 then
+    Result := Walk64(Regs, Stack, Frames, MaxFrames)
+  else
+    Result := Walk32(Regs, Stack, Frames, MaxFrames);
+  Result.StackBytesNeeded := FDeepest;
+  Inc(FStats.Walks);
+  Inc(FStats.Frames, Result.Count);
 end;
 
 function TSampleModuleTable.Walk(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PUInt64;
@@ -2341,14 +2445,32 @@ begin
   end;
   EnterCriticalSection(FLock);
   try
-    FDeepest := 0;
-    if FIs64 then
-      Result := Walk64(Regs, Stack, Frames, MaxFrames)
-    else
-      Result := Walk32(Regs, Stack, Frames, MaxFrames);
-    Result.StackBytesNeeded := FDeepest;
-    Inc(FStats.Walks);
-    Inc(FStats.Frames, Result.Count);
+    Result := WalkLocked(Regs, Stack, Frames, MaxFrames);
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+function TSampleModuleTable.WalkFrames(const Regs: TSampleRegisters; const Stack: TSampleStack;
+  Frames: PSampleFrame; MaxFrames: Integer): TSampleWalk;
+begin
+  Result := Default(TSampleWalk);
+  if MaxFrames <= 0 then begin
+    Result.Ending := sweMaxFrames;
+    Exit;
+  end;
+  // The walkers write their addresses somewhere; the records are filled
+  // beside them, frame by frame.
+  var Addresses: TArray<UInt64>;
+  SetLength(Addresses, MaxFrames);
+  EnterCriticalSection(FLock);
+  try
+    FDetail := Frames;
+    try
+      Result := WalkLocked(Regs, Stack, @Addresses[0], MaxFrames);
+    finally
+      FDetail := nil;
+    end;
   finally
     LeaveCriticalSection(FLock);
   end;

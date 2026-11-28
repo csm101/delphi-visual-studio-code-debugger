@@ -81,11 +81,17 @@ same holds for B: `dcc32` builds the identical sources.
 
 Notes on the starred cells:
 
-* **Call stack, x86.** A FRAMELESS routine sitting between two framed ones still
-  loses its framed caller. The recovery is designed and its exact call-site test
-  is in place (`X86Decode.CallSiteEndsAt`), but the case remains an `[Ignore]`
-  TODO-RED test (`StackAcrossRtlCallback_KeepsTheCallerOnBothBitnesses`). x64
-  does not have the problem: it unwinds from `.pdata`.
+* **Call stack, x86.** There is no unwind data on a 32-bit target, so each
+  frame is unwound from the code of its callee (0.9.4; before, the saved-EBP
+  links lost the caller of every routine without a frame, and dcc32 gives a
+  routine a frame only when it has locals or stack parameters). Proven on the
+  mono fixtures against the source's call chain and the x64 build
+  (`X86CallStackTests.pas`, `SampleWalkTests.pas`); in the package fixtures
+  the stack is required to run from the package into the host and on to the
+  thread's start; what it does on the stacks of a real application is an open
+  question
+  (`KNOWN_UNKNOWNS.md`, "Win32 targets"). Where neither the code nor a link
+  leads on, the stack ends early; the raw stack sweep is for that case.
 * **Locals, x86.** Supported for `-$O-` builds. `-$O+` omits the frame pointer
   routinely, and whether an optimised 32-bit build still carries anchorable
   offsets has **not been measured**.

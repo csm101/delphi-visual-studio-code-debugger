@@ -96,7 +96,8 @@ The debugger engine is exposed through two frontends:
 - `WinDebuggerX86.pas` — `TWin32Debugger`, a descendant of `TWinDebugger` that
   debugs a 32-bit (WOW64) target. It overrides only the architecture seam and
   inherits the event loop, breakpoints, stepping, module handling and the
-  synthetic-call pump unchanged.
+  synthetic-call pump unchanged. Its call stack is walked from the code of
+  each frame with the x86 walker of `SampleWalk.pas` ("Stack walking").
 - `TargetLayout.pas` — `TTargetLayout`, the memory layout of the DEBUGGEE
   (pointer size, dynamic-array header shape, VMT slot offsets) as a plain data
   record. `SizeOf(Pointer)` describes the adapter and says nothing about the
@@ -748,12 +749,17 @@ them.
 
 ### x86 stack walking
 
-`StackWalk64` with `IMAGE_FILE_MACHINE_I386` plus a WOW64 context unwinds a
-32-bit Delphi target correctly — no hand-rolled EBP walker is needed. dbghelp
-contributes **nothing** to that walk: invade-only, every module registered
-explicitly, and both callbacks nil all give byte-identical output with a nil
-`FuncTableEntry` throughout. The result rests on `StackWalk64`'s built-in
-frame-pointer chain plus its first-frame `[ESP]` heuristic.
+What Phase 0 measured, and what it does not cover: `StackWalk64` with
+`IMAGE_FILE_MACHINE_I386` plus a WOW64 context unwinds the frames of a 32-bit
+Delphi target that HAVE a frame. dbghelp contributes **nothing** to that walk:
+invade-only, every module registered explicitly, and both callbacks nil all
+give byte-identical output with a nil `FuncTableEntry` throughout. The result
+rests on `StackWalk64`'s built-in frame-pointer chain plus its first-frame
+`[ESP]` heuristic -- and a frame-pointer chain loses the caller of every
+routine without a frame. The call stack of a 32-bit target is therefore walked
+by the engine itself, from the code of each frame; `StackWalk64` is only its
+last resort ("Stack walking", "The walk is a seam; x86 unwinds each frame from
+its code").
 
 The i386 walk does not survive a still-planted INT3 (the walker takes a stack
 address as a return address and loses the real caller), but that is not a state
@@ -766,8 +772,13 @@ is reproducible only with the probe's `-nopatch` mode.
 The opposite of x64 in the one way that matters: **`mov ebp,esp` PRECEDES the
 allocation**. Consequences:
 
-- The return address is always at `[EBP+4]` and the caller's frame at `[EBP]`,
-  so **no frame size is needed to walk**.
+- In a routine that has a frame and has set it up, the return address is at
+  `[EBP+4]` and the caller's frame at `[EBP]`, so **no frame size is needed to
+  walk** it. dcc32 gives a routine a frame only when it has something to
+  address through EBP (locals, stack parameters, an exception frame),
+  optimization off included: in a routine without one EBP is still an
+  ancestor's, and `[EBP+4]` is where that ancestor returns to. That case is
+  the walk's business ("Stack walking"), not a matter of offsets.
 - A debug-info offset is already relative to the frame pointer — locals at
   negative offsets, parameters at positive ones — so `LocalsOffsetBase` and
   `ParamsOffsetBase` are 0. The x64 bases exist only because its frame pointer
@@ -3252,9 +3263,11 @@ step) or a `ResumeVA` to run to, plus `MinResumeSP`.
   where it was (measured, both bitnesses), so "one instruction" would appear not
   to advance and a caller looping until it does would take one stop per byte
   moved. A string move has no callee, so nothing is lost.
-- `iskOut` — `CallerReturnAddress` (`.pdata` on x64, `[EBP+4]` on x86 — the seam
-  already exists) filtered through `IsPlausibleReturnAddress`, then a one-shot
-  there. Where neither can prove an address it REFUSES; unlike source `smOut` it
+- `iskOut` — `CallerReturnAddress` (`.pdata` on x64; on x86 the same unwind as
+  the call stack: the code from the program counter to the routine's `ret`
+  names the slot of the return address, `[EBP+4]` being what it falls back on
+  — the seam already exists) filtered through `IsPlausibleReturnAddress`, then
+  a one-shot there. Where neither can prove an address it REFUSES; unlike source `smOut` it
   never degrades to single-stepping, which has no terminating condition without a
   line table.
 - Everything refuses when the disassembler backend is unavailable, quoting
@@ -3461,8 +3474,8 @@ Uses `StackWalk64` with `dbghelp.dll`'s `SymFunctionTableAccess64` /
 `StackWalkMachineType` (`IMAGE_FILE_MACHINE_AMD64`, or
 `IMAGE_FILE_MACHINE_I386` for a WOW64 target — see "Target architecture"); the
 seed context comes from `FillStackWalkContext`. Everything below describes the
-x64 path, where dbghelp does the unwinding; on i386 it contributes nothing and
-`StackWalk64`'s own frame-pointer chain carries the walk. `SymInitialize` is
+x64 path, where dbghelp does the unwinding; on i386 it contributes nothing, and
+the engine walks the stack itself ("The walk is a seam", below). `SymInitialize` is
 invoked lazily (`EnsureSymInitialized`) with `fInvadeProcess = True`,
 which enumerates only the modules mapped **at that instant** — including
 the main exe, which never produces a `LOAD_DLL` event.
@@ -3504,38 +3517,145 @@ resuming. Re-walking during that bounded window costs a repeated `StackWalk64`,
 never blocks, and stops as soon as the indexes are ready — the first complete
 result is the one that gets pinned.
 
-### The walk is a seam; x86 chains EBP
+### The walk is a seam; x86 unwinds each frame from its code
 
-`TWinDebugger.WalkRawFrames` yields the raw `(PC, FramePtr)` pairs and
-`GetStackFrames` symbolicates them. Separating the two lets a target
-architecture replace the unwind strategy without touching the (identical)
-source/function/line resolution that follows.
+`TWinDebugger.WalkRawFrames` yields the raw frames -- where each executes, its
+frame pointer register, its stack pointer -- and `GetStackFrames` symbolicates
+them. Separating the two lets a target architecture replace the unwind strategy
+without touching the (identical) source/function/line resolution that follows.
 
 - **x64** drives StackWalk64. `.pdata`/UNWIND_INFO is exact, and dbghelp's
   context copy carries the unwound RBP each frame's BPREL decode needs.
-- **x86** chains the frame pointer directly: `[EBP+4]` is the return address and
-  `[EBP]` the caller's EBP, because `mov ebp,esp` runs BEFORE the frame
-  allocation. Phase 0 concluded from a synthetic target that dbghelp's i386
-  unwind was good enough; the field disproved it. Debugging a design-time
-  package inside `bds.exe`, dbghelp returned `0x14FF318` — a **stack address** —
-  as the caller of a Delphi frame, fabricating a bogus frame and losing the real
-  caller, so the join into the VCL frames was junk. The same defect made
-  step-over hang until `CallerReturnAddress` started reading `[EBP+4]`.
+- **x86** (`TWin32Debugger.WalkRawFrames`) unwinds each frame from the CODE of
+  its callee, with the walker the sampling profiler was given
+  (`SampleWalk.pas`, `TSampleModuleTable.WalkFrames`; the mechanism is under
+  "Sampling walkers", "x86: a frame is unwound from its code"). The
+  instructions are followed from the frame's address to the routine's `ret`,
+  which says where the return address is, how many bytes of arguments the
+  `ret` removes and what EBP holds after the return: the caller's three
+  registers.
 
-Every x86 link is validated, never trusted: the return address must be
-executable code inside a known module, and the next frame pointer must be
-4-byte aligned, strictly ABOVE the current one (the stack grows down) and within
-1 MB of it. The chain genuinely does end — system DLLs are routinely built with
-the frame pointer omitted — so when it dies at depth ≤ 1 the walk asks the
-inherited StackWalk64 and appends what it offers.
+Why not the saved-EBP links, which is what this walk followed until 0.9.4:
+`[EBP+4]` is the return address of the routine EBP belongs to, and dcc32 gives
+a routine a frame only when it has something to address through EBP. A
+`procedure` that just calls another has none, so the return address into ITS
+caller is in no link, and the chain steps over that caller -- for every such
+routine anywhere on the stack, not only on top. Measured on
+`FramelessStackSample` (routines with a frame, `Keeper*`, alternating with
+routines without one), stopped in the leaf:
+
+```
+source, x64, x86 since 0.9.4   Leaf < KeeperOne < HopOne < KeeperTwo < HopThree < HopTwo < KeeperThree < main
+x86 links alone (0.9.3)        Leaf <             HopOne < KeeperTwo < HopThree <          KeeperThree < main
+```
+
+(and that is WITH the recovery pass below, which put `KeeperTwo` and
+`KeeperThree` back; stopped in `HopThree` the links alone showed `HopThree <
+main`). On a real 32-bit application a routine without a frame is on most
+stacks.
+
+**The registers of a frame.** Each raw frame carries the three the unwind
+worked out: where it executes, its stack pointer once its callee has returned
+(past the return address and the arguments the callee's `ret` removes), and
+EBP as that frame has it. For the caller of a routine without a frame EBP is
+the caller's OWN -- the callee never changed it -- which is what makes the
+locals of a recovered frame readable: `TStackFrame.FrameRBP` is that value,
+and selecting the frame reads its locals through it like any other
+(`FrameRSP` carries the stack pointer). A routine without a frame reports the
+same EBP as its caller, because that is what the register holds while it runs;
+it has no EBP-relative locals, and its prologue is not one the locals decode
+recognises, so the frame lists none rather than its caller's. When the code of
+a callee writes EBP in a way the walk does not follow, or what comes out does
+not lie in the frame (not 4-byte aligned, below the frame's stack pointer,
+more than 1 MB above it), the frame is reported with frame pointer 0, which the
+locals decode already treats as "refuse".
+
+What the walk adds around the walker, and what it kept from before:
+
+- **The stack** is copied with one read from the stack pointer to the stack
+  base the thread's 32-bit TEB gives (64 KB at most; what lies beyond is read
+  word by word, sound here because the process is stopped). A frame the walk
+  is led to outside the thread's stack ends it.
+- **Code is read as the program's** (`ReadProgramBytes`: breakpoints and code
+  patches overlaid), a page at a time, and kept with one plan per address for
+  as long as the module stays mapped. `TWinDebugger.ModuleMapChanged` tells
+  the walker when a module is loaded, unloaded or relocated after its load
+  event; what was kept of that mapping goes.
+- **The call-site proof is an extra check.** The walker believes a slot when
+  it holds an address in an executable section of a known module that follows
+  a `call`, judged from the bytes in front of it -- a filter. The engine has
+  the line table, so it adds its proof (`CallSiteVerdictAt`, next section,
+  through `TSampleModuleTable.ReturnAddressCheck`): a slot whose address is
+  PROVEN not to follow a call is refused, and the frame goes to its next
+  candidate slot and then to its link. An address the decoder cannot judge
+  (the system's code, which has no line table) is left to the walker's own
+  test. Proofs are kept per address for one revision of the symbol providers
+  and not at all while an index is still being built.
+- **The saved-EBP link** (`[EBP+4]`, `[EBP]`) is what a frame falls back on
+  when its code cannot be followed or nothing it names passes: EBP at or above
+  the frame's stack pointer, 4-byte aligned, within 1 MB, the return address
+  in executable code of a module. `TFrameOrigin` says which of the two
+  produced a frame (`code-path`, `ebp-chain`). On the main thread of the
+  fixtures two frames come from links: the callers of the main block and of
+  `BaseThreadInitThunk`, routines that never return and so have no `ret` to
+  follow the code to. Everything else comes from code.
+- **The prologue probe and the recovery of a caller a link stepped over**
+  (below) are still there, behind the code path: the first when no second
+  frame was found at all, the second for a frame that came from a link.
+- **dbghelp supplies the tail** when the walk stops before the thread's start,
+  at a matched join and with every frame validated, as before. A walk that
+  reaches the start (a return address or saved frame pointer of zero) asks
+  dbghelp nothing -- which is where most of the time went.
+
+**Cost** of one `WalkRawFrames` of a stopped thread, measured 2026-11-28 with
+`DevTools\ProbeCostProbe -walk` (its own 32-bit build as the debuggee,
+`-recurse 4 / 24 / 54 / 119`; Ryzen 9 5950X, the machine busy with another
+suite run), median of 7 rounds of 200 walks, microseconds:
+
+| frames | before (links, recovery pass, dbghelp every time) | now, call-site proofs kept | now, every proof made again |
+|---|---|---|---|
+| 10 | 470 | 8.8 | 47 |
+| 30 | 1 377 | 12.6 | 166 |
+| 60 | 2 287 | 18.0 | 342 |
+| 125 | 5 061 | 29.6 | 735 |
+
+The middle column is a walk over addresses seen before in the session (a step,
+the second thread with the same stack). The last is what the proofs cost when
+none is kept -- about 6 µs per frame, the decode of the code in front of each
+return address through the target -- and so the upper bound for the first walk
+of a stack; that first walk also follows the code of each new address once (4
+to 14 µs, "Sampling walkers"), which this measurement does not show. The
+increment 0 figures of `PROFILER_COVERAGE_PLAN.md` for the same four stacks
+(1 483 / 5 319 / 10 246 / 21 750 µs) are from before `StackWalk64` was given a
+caching read routine. `GetStackFrames` adds the naming of each frame and keeps
+the result for the stop.
+
+Phase 0 concluded from a synthetic target that dbghelp's i386 unwind was good
+enough; the field disproved it. Debugging a design-time package inside
+`bds.exe`, dbghelp returned `0x14FF318` — a **stack address** — as the caller of
+a Delphi frame, fabricating a bogus frame and losing the real caller, so the
+join into the VCL frames was junk.
+
+**`CallerReturnAddress`** -- step-out, the run-to-return of a step-over that
+starts in an import thunk, the pivot of a step-into that lands in code without
+source, instruction-level step-out -- is the same unwind for one frame. It read
+`[EBP+4]` until 0.9.4, so a step-out from a routine without a frame, or from
+the first instructions of any routine, ran past the real caller and stopped
+one or more routines further out.
+
+**The switch.** `X86_CODE_WALK=0` in the environment of the adapter or the MCP
+server leaves the saved-EBP links with the prologue probe and the recovery
+pass: the walk as it was, for comparing the two on a real application.
+In-process it is `TWin32Debugger.StopWalkRules` without `swrCodePath`, which is
+what the negative control of every test in `X86CallStackTests.pas` uses.
 
 "Inside a known module" means the debugger's OWN module table, built from the
 `CREATE_PROCESS` / `LOAD_DLL` debug events, not dbghelp's. On a WOW64 target
 dbghelp claims no module for the 32-bit `kernel32`/`ntdll`, so asking it refused
 every OS return address and truncated the stack at the last framed Delphi
 routine. That behaviour was recorded for a while as an inherent i386 limitation.
-It was not: measured on Hydra2, the EBP chain walks straight through the OS
-frames once the module test stops lying.
+It was not: measured on Hydra2, the walk goes straight through the OS frames
+once the module test stops lying.
 
 Both consumers of dbghelp output — the tail splice below a verified join, and
 the "chain produced nothing, take dbghelp's answer" path — go through one
@@ -3548,12 +3668,19 @@ earlier fixes were aimed at the wrong producer.
 
 ### Proving a stack word is a return address (x86)
 
-One x86 path cannot use the chain at all: when execution is inside a routine's
-prologue the frame is not established yet, so `[EBP+4]` belongs to the CALLER
-and the walk yields a single frame. Delphi makes this ordinary rather than
-exotic, because a constructor's compiler-generated preamble is already
-attributed to the routine's first source line. The pushed return address is
-still near the top of the stack, so the walker probes a small window above ESP.
+The proof below has three users: the walk's extra check of every return address
+a code path names (above), the prologue probe, and the raw stack scan.
+
+The prologue probe is what the walk does when neither the code nor a link gave
+a second frame. With the links alone that was ordinary rather than exotic:
+inside a routine's prologue the frame is not established yet, `[EBP+4]` belongs
+to the CALLER, and a constructor's compiler-generated preamble is already
+attributed to the routine's first source line. The code path now handles that
+case by itself (`push ebp; mov ebp, esp` ahead on the path means the return
+address is on top of the stack as it stands), and the probe is left for a
+program counter whose code cannot be followed. The pushed return address is
+then still near the top of the stack, so the walker probes a small window above
+ESP.
 
 That probe is only sound if it can tell a live return address from any other
 code address lying on the stack, and the test for that is exact:
@@ -3593,10 +3720,12 @@ thread's whole stack for words that could be return addresses. Nothing calls
 them from the ordinary walk, and their results are never merged into it.
 
 Why, given that the walk is exact: **the exact walk stops**. On i386 there is no
-unwind data, so when the chain reaches a routine built without a frame pointer
-there is nothing left to follow. Truncating is the right answer to "what is the
-call stack"; it is the wrong answer to "which of my routines is underneath
-this", which is the question a bug report actually asks.
+unwind data, so where neither the code of a routine can be followed to its
+`ret` nor a saved-EBP link leads on, there is nothing left to follow (far rarer
+since the walk follows the code, 0.9.4, than when it had the links alone).
+Truncating is the right answer to "what is the call stack"; it is the wrong
+answer to "which of my routines is underneath this", which is the question a
+bug report actually asks.
 
 How it differs from the JCL/madExcept equivalent: those accept a word if it
 points at executable memory, which any function pointer, VMT slot or dead frame
@@ -3661,6 +3790,15 @@ undecidable, which is what preserves the OS tail.
 
 ### Recovering a caller the chain stepped over (x86)
 
+Since 0.9.4 this is the SECOND line of defence. A frame unwound from the code
+of its callee has no hole in front of it, so the pass looks only at a frame
+that came from a saved-EBP link -- the caller of a routine whose code could not
+be followed either. Before, with the links alone, it was the only thing that
+put such a caller back, and it could do so for one shape only (a routine
+without a frame BETWEEN two with one, reached through a direct call): the
+caller of a leaf without a frame, and a routine without a frame called by
+another, stayed lost.
+
 A FRAMELESS routine between two framed ones is invisible to the chain: it never
 pushed EBP, so the link from its callee steps straight over it to its caller.
 What goes missing is not the frameless routine — its PC is still reported, as
@@ -3714,11 +3852,16 @@ walk described above answers "where is this thread" once per stop and may take a
 millisecond. A sampler asks a thousand times a second, of a thread it has
 suspended for that purpose only, so it has walkers of its own: no dbghelp, no
 symbol provider, nothing that belongs to the pump thread. They are built and
-proven; nothing in the engine calls them yet (the sampler is increment 13).
+proven; the sampler that will call them is increment 13. The x86 one already
+has a second user: since 0.9.4 the stop-time call stack of a 32-bit target is
+built on it (`TWin32Debugger.WalkRawFrames`, "The walk is a seam" above),
+through `WalkFrames`, which returns each frame with its registers, and
+`ReturnAddressCheck`, through which the engine adds its call-site proof.
+Neither is used by a sample.
 
 | piece | what it is |
 |---|---|
-| `TSampleModuleTable` | the modules of one target (base, size) and everything read of them: the function table and pages of unwind information and code (x64), pages of code and one plan per address (x86). `Walk` turns registers and a copied stack into return addresses |
+| `TSampleModuleTable` | the modules of one target (base, size) and everything read of them: the function table and pages of unwind information and code (x64), pages of code and one plan per address (x86). `Walk` turns registers and a copied stack into return addresses; `WalkFrames` is the same walk with the registers of each frame (`TSampleFrame`: address, stack pointer, frame pointer register, how it was found), for the debugger's own call stack |
 | `TStackSampler` | one sample: suspend, context, one read of the stack, resume, walk. Needs a process handle, a thread handle and a table, and no debugger |
 | `IStackSampleTarget` | what the engine hands a sampler: the process handle, the bitness, the modules and threads known now, the program's bytes under breakpoints and code patches, and `ReferenceWalk` (the stop-time walk as raw addresses: the oracle). `TWinDebugger` implements it; callers reach it with `Supports` |
 | `TSampleRegisters`, `TSampleStack`, `TSampleWalk` | the seed of a walk, the copy it runs over, and how it ended (`sweBottom`, `sweMaxFrames`, `sweStackCopyEnd`, `sweStackRange`, `sweUnknownCode`, `sweBadUnwindData`, `sweBrokenChain`) |
@@ -3882,11 +4025,17 @@ wants to walk later or not at all.
   epilogues, a leaf, `System.Move`), and at 4 500 random suspensions of a
   running thread per run of the test (60 000 with `DevTools\SampleWalkCost
   -cost -verify`): no difference.
-- **x86 has no such oracle** -- the engine's walk loses the frames this one
-  exists to find. Required instead: every frame the engine reports is in the
-  sampling walk, in order; the fixture's own routines on the stack are the
-  chain the source says; and that chain equals, stop for stop, the one the x64
-  run shows, which is checked against dbghelp.
+- **x86 has no such oracle.** When the walker was written the engine's own walk
+  followed the saved-EBP links and lost the frames this one exists to find;
+  since 0.9.4 the engine's walk IS this walker, so agreeing with it shows only
+  that the engine adds and loses nothing around it (required: identical at
+  every stop, at every single-stepped instruction and at every random
+  suspension). That the walker is right rests on the other two: the fixture's
+  own routines on the stack are the chain the source says, and that chain
+  equals, stop for stop, the one the x64 run shows, which is checked against
+  dbghelp. The control of every comparison is a table without `swrCodePath`
+  over the same stacks -- the saved-EBP links alone -- which must walk them
+  differently (217 of 250 walks at the fixture's stops).
 
 ### Cost
 
@@ -3907,14 +4056,17 @@ One sample of a running thread:
 | total with 34 frames | 18.8 (walk 4.7) | | 19.6 (walk 3.3) |
 
 The walk alone, over one copy, against the depth of the stack (the engine's
-walk of the same stack beside it):
+walk of the same stack beside it: `ReferenceWalk`, which also reads the
+thread's context; on x86 it is built on this walker since 0.9.4, and the
+column in front of it is what it was when it followed the saved-EBP links and
+asked dbghelp every time):
 
-| frames | x64 | x64, engine | x86 | x86, engine |
-|---|---|---|---|---|
-| 11 / 12 | 0.82 | 68 | 0.61 | 523 |
-| 31 / 32 | 2.12 | 115 | 1.51 | 1 334 |
-| 61 / 62 | 3.87 | 194 | 2.73 | 3 042 |
-| 126 / 127 | 7.74 | 334 | 5.49 | 5 857 |
+| frames | x64 | x64, engine | x86 | x86, engine before 0.9.4 | x86, engine |
+|---|---|---|---|---|---|
+| 11 / 12 | 0.82 | 68 | 0.61 | 523 | 31 |
+| 31 / 32 | 2.12 | 115 | 1.51 | 1 334 | 45 |
+| 61 / 62 | 3.87 | 194 | 2.73 | 3 042 | 46 |
+| 126 / 127 | 7.74 | 334 | 5.49 | 5 857 | 65 |
 
 0.06 to 0.08 µs per frame on x64, 0.04 to 0.05 on x86. The first time an
 address is seen costs more: a page read (x64), or 4 to 14 µs to follow its code

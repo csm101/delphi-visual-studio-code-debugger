@@ -18,11 +18,17 @@
 //        (IStackSampleTarget.ReferenceWalk): frame for frame, at every stop of
 //        the fixture, at every instruction of a single-stepped stretch, and at
 //        thousands of random suspensions of a running thread.
-//   x86  there is no such oracle: the engine's own walk drops the caller of a
-//        routine without a frame. What is required instead: every frame the
-//        engine reports is in the sampling walk, in order; and the fixture's
-//        own routines on the stack are exactly the chain the source says --
-//        the same chain the x64 run, which IS checked against dbghelp, names.
+//   x86  there is no such oracle. Until 0.9.4 the engine's own walk followed
+//        the saved-EBP links and dropped the caller of every routine without
+//        a frame; since then it is built on this very walker
+//        (TWin32Debugger.WalkRawFrames), so agreeing with it proves that the
+//        engine adds and loses nothing (its call-site proof, its fallbacks,
+//        its dbghelp tail), not that the walker is right. That it is right
+//        rests on two things: the fixture's own routines on the stack are
+//        exactly the chain the source says, and that chain is, stop for stop,
+//        the one the x64 run names -- which IS checked against dbghelp. The
+//        saved-EBP chain alone (a table without swrCodePath) is walked over
+//        the same stacks as the control: it must lose frames.
 //
 // Tests that run on both bitnesses COLLECT their failures instead of asserting
 // per binary (docs/TRAPS.md).
@@ -510,6 +516,9 @@ type
     Session:  TDebugSession;
     Target:   IStackSampleTarget;
     Table:    TSampleModuleTable;
+    // x86: the same modules walked by the saved-EBP links alone, the walk the
+    // engine made before 0.9.4. The control of every comparison.
+    BareChain: TSampleModuleTable;
     Sampler:  TStackSampler;
     Exited:   Boolean;
     ExitCode: Integer;
@@ -641,20 +650,6 @@ begin
   Result := True;
 end;
 
-// Every element of Part appears in Whole, in the same order.
-function IsOrderedPartOf(const Part, Whole: TArray<UInt64>): Boolean;
-begin
-  var At := 0;
-  for var Item in Part do begin
-    while (At < Length(Whole)) and (Whole[At] <> Item) do
-      Inc(At);
-    if At >= Length(Whole) then
-      Exit(False);
-    Inc(At);
-  end;
-  Result := True;
-end;
-
 function IsPrefixOf(const Prefix, Whole: TArray<UInt64>): Boolean;
 begin
   if Length(Prefix) > Length(Whole) then
@@ -694,6 +689,7 @@ destructor TRig.Destroy;
 begin
   Sampler.Free;
   Table.Free;
+  BareChain.Free;
   Target := nil;
   if Session <> nil then begin
     if not Session.HasExited then
@@ -763,8 +759,12 @@ begin
   if Table = nil then begin
     Table   := NewTable(ALL_RULES);
     Sampler := TStackSampler.Create(Target.SampleProcessHandle, Target.SampleTargetIs64Bit, Table);
+    if not Target.SampleTargetIs64Bit then
+      BareChain := NewTable(ALL_RULES - [swrCodePath]);
   end;
   Table.SyncModules(Target.SampleModules);
+  if BareChain <> nil then
+    BareChain.SyncModules(Target.SampleModules);
 end;
 
 function TRig.Walk(const Ref: TSampleThreadRef; out Shot: TSampleShot): TArray<UInt64>;
@@ -1495,20 +1495,24 @@ begin
   Inc(Totals.ReferenceFrames, Length(Reference));
   Fixture.Check(Shot.Walk.Ending = sweBottom,
     Format('%s: the walk ended with %s: %s', [Where, SampleWalkEndName(Shot.Walk.Ending), Rig.Describe(Frames)]));
+  // x86: what the saved-EBP links alone make of the same stack. Where a routine
+  // without a frame is on it they lose its caller, which is what the engine's
+  // walk did until 0.9.4.
+  if (Rig.BareChain <> nil) and not FramesEqual(Rig.WalkAgain(Rig.BareChain, Shot), Frames) then
+    Inc(Totals.Richer);
   if FramesEqual(Frames, Reference) then begin
     Inc(Totals.Identical);
     Exit;
   end;
-  // x64: dbghelp is the oracle, and any difference is a defect. x86: the
-  // engine's walk loses frames the sampling walk has, never the other way.
+  // x64: dbghelp is the oracle, and any difference is a defect of the sampling
+  // walk. x86: the engine's walk is built on the sampling walker, so a
+  // difference is a defect of what the engine does around it.
   if Rig.Binary.Is64 then
     Fixture.Check(False, Format('%s: sampling walk %s, StackWalk64 %s', [Where, Rig.Describe(Frames),
       Rig.Describe(Reference)]))
-  else begin
-    Inc(Totals.Richer);
-    Fixture.Check(IsOrderedPartOf(Reference, Frames), Format('%s: the engine walk %s is not contained in the ' +
-      'sampling walk %s', [Where, Rig.Describe(Reference), Rig.Describe(Frames)]));
-  end;
+  else
+    Fixture.Check(False, Format('%s: sampling walk %s, the engine''s stop-time walk %s', [Where,
+      Rig.Describe(Frames), Rig.Describe(Reference)]));
 end;
 
 // What only the shape of the stack can say at some markers.
@@ -1627,14 +1631,18 @@ begin
       Format('stop %d: x64 at %s shows "%s", x86 at %s shows "%s"', [I + 1, Seen64[I].Marker, Seen64[I].Own,
         Seen32[I].Marker, Seen32[I].Own]));
   end;
-  // Where the two x86 walks differ it is the sampling walk that has more.
-  Check(Totals32.Frames >= Totals32.ReferenceFrames,
-    Format('x86: the sampling walks have %d frames, the engine walks %d', [Totals32.Frames, Totals32.ReferenceFrames]));
-  Check(Totals32.Richer > 0, 'x86: no walk had a frame the engine walk lacks, so the leaves were not reached');
+  // The engine's stop-time walk is built on this walker: it adds and loses
+  // nothing at any stop.
+  Check(Totals32.Identical = Totals32.Walks,
+    Format('x86: %d of %d walks identical to the engine''s stop-time walk', [Totals32.Identical, Totals32.Walks]));
+  // The control: the saved-EBP links alone lose frames at these stops (the
+  // leaves without a frame, every thread waiting in a stub of the system).
+  Check(Totals32.Richer > 0, 'x86: the saved-EBP chain alone gives the same walk at every stop, so no routine ' +
+    'without a frame was on a stack');
   Note(Format('stops x64: %d stops, %d walks, %d frames; %d walks identical to StackWalk64; %d machine frames crossed',
     [Totals64.Stops, Totals64.Walks, Totals64.Frames, Totals64.Identical, Machine64]));
   Note(Format('stops x86: %d stops, %d walks, %d frames against %d of the engine walk; %d walks identical, ' +
-    '%d with frames the engine walk lacks', [Totals32.Stops, Totals32.Walks, Totals32.Frames,
+    '%d with frames the saved-EBP chain alone lacks', [Totals32.Stops, Totals32.Walks, Totals32.Frames,
     Totals32.ReferenceFrames, Totals32.Identical, Totals32.Richer]));
   AssertNoProblems;
 end;
@@ -1742,9 +1750,9 @@ begin
       Note(Format('%s: %d stops (%d in the package), %d walks, %d frames against %d of the engine walk, %d identical',
         [Binary.Caption, Totals.Stops, InPackage, Totals.Walks, Totals.Frames, Totals.ReferenceFrames,
          Totals.Identical]));
-      if Is64 then
-        Check(Totals.Identical = Totals.Walks,
-          Format('%s: %d of %d walks identical to StackWalk64', [Binary.Caption, Totals.Identical, Totals.Walks]));
+      // StackWalk64 on x64; on x86 the engine's stop-time walk, built on this walker.
+      Check(Totals.Identical = Totals.Walks,
+        Format('%s: %d of %d walks identical to the engine''s walk', [Binary.Caption, Totals.Identical, Totals.Walks]));
     finally
       Rig.Free;
       Markers.Free;
@@ -1821,9 +1829,9 @@ begin
       Check(InPackage = 2, Format('%s: %d stops inside the package, not 2', [Binary.Caption, InPackage]));
       Note(Format('%s -pkg: stops "%s", %d walks, %d frames against %d of the engine walk, %d identical',
         [Binary.Caption, Sequence, Totals.Walks, Totals.Frames, Totals.ReferenceFrames, Totals.Identical]));
-      if Is64 then
-        Check(Totals.Identical = Totals.Walks,
-          Format('%s: %d of %d walks identical to StackWalk64', [Binary.Caption, Totals.Identical, Totals.Walks]));
+      // StackWalk64 on x64; on x86 the engine's stop-time walk, built on this walker.
+      Check(Totals.Identical = Totals.Walks,
+        Format('%s: %d of %d walks identical to the engine''s walk', [Binary.Caption, Totals.Identical, Totals.Walks]));
     finally
       Rig.Free;
     end;
@@ -1928,9 +1936,10 @@ begin
       Check(Steps >= 100, Format('%s: only %d instructions between the two markers', [Binary.Caption, Steps]));
       Check(OutsideOwnCode >= 10, Format('%s: only %d instructions were outside the fixture''s own code (Move)',
         [Binary.Caption, OutsideOwnCode]));
-      if Is64 then
-        Check(Totals.Identical = Totals.Walks,
-          Format('%s: %d of %d walks identical to StackWalk64', [Binary.Caption, Totals.Identical, Totals.Walks]));
+      // StackWalk64 on x64; on x86 the engine's stop-time walk, built on this
+      // walker: at every instruction, inside prologues and epilogues too.
+      Check(Totals.Identical = Totals.Walks,
+        Format('%s: %d of %d walks identical to the engine''s walk', [Binary.Caption, Totals.Identical, Totals.Walks]));
       for var Rule in CONTROLS[Is64] do begin
         Check(ControlMisses[Rule] > 0, Format('%s: negative control: without rule %d every one of the %d walks ' +
           'was the same', [Binary.Caption, Ord(Rule), Totals.Walks]));
@@ -1938,8 +1947,8 @@ begin
           ControlMisses[Rule], Totals.Walks]));
       end;
       Note(Format('%s single-stepped: %d instructions (%d outside the fixture''s own code), %d frames against %d ' +
-        'of the engine walk, %d walks identical, %d with frames the engine walk lacks', [Binary.Caption, Steps,
-        OutsideOwnCode, Totals.Frames, Totals.ReferenceFrames, Totals.Identical, Totals.Richer]));
+        'of the engine walk, %d walks identical, %d with frames the saved-EBP chain alone lacks', [Binary.Caption,
+        Steps, OutsideOwnCode, Totals.Frames, Totals.ReferenceFrames, Totals.Identical, Totals.Richer]));
     finally
       ControlMisses.Free;
       ControlTables.Free;
@@ -2020,6 +2029,7 @@ begin
       var Rig := TRig.Create(Binary, '-spin ' + Mode);
       var ControlTables := TObjectDictionary<TSampleWalkRule, TSampleModuleTable>.Create([doOwnsValues]);
       var ControlMisses := TDictionary<TSampleWalkRule, Integer>.Create;
+      var ControlChainLost := TDictionary<TSampleWalkRule, Integer>.Create;
       try
         var Spinner: TSampleThreadRef;
         if not StartSpinning(Self, Rig, Spinner) then
@@ -2028,6 +2038,7 @@ begin
           for var Rule in CONTROLS_X86[Mode = 'rtl'] do begin
             ControlTables.Add(Rule, Rig.NewTable(ALL_RULES - [Rule]));
             ControlMisses.Add(Rule, 0);
+            ControlChainLost.Add(Rule, 0);
           end;
 
         var Totals := Default(TSuspensionTotals);
@@ -2052,14 +2063,15 @@ begin
               var Where := Format('%s, sample %d', [Binary.Caption, I]);
               Check(Shot.Walk.Ending = sweBottom, Format('%s: the walk ended with %s: %s', [Where,
                 SampleWalkEndName(Shot.Walk.Ending), Rig.Describe(Frames)]));
-              if Is64 then begin
-                var Reference := Rig.Reference(Spinner);
-                if FramesEqual(Frames, Reference) then
-                  Inc(Totals.Identical)
-                else
-                  Check(False, Format('%s: sampling walk %s, StackWalk64 %s', [Where, Rig.Describe(Frames),
-                    Rig.Describe(Reference)]));
-              end;
+              // StackWalk64 on x64, the oracle. On x86 the engine's own walk
+              // of the held thread, which is built on this walker and must
+              // add and lose nothing wherever the thread happens to be.
+              var Reference := Rig.Reference(Spinner);
+              if FramesEqual(Frames, Reference) then
+                Inc(Totals.Identical)
+              else
+                Check(False, Format('%s: sampling walk %s, the engine''s walk %s', [Where, Rig.Describe(Frames),
+                  Rig.Describe(Reference)]));
               if IsASpinChain(Rig, Mode, Frames) then
                 Inc(Totals.RightChain)
               else
@@ -2068,9 +2080,20 @@ begin
                 Inc(Totals.TopInSystem)
               else if not Rig.OwnChain(Frames).StartsWith(Rig.RoutineOf(Frames[0])) then
                 Inc(Totals.TopInRtl);
-              for var Rule in ControlTables.Keys do
-                if not IsASpinChain(Rig, Mode, Rig.WalkAgain(ControlTables[Rule], Shot)) then
+              // The same stack without one rule. A walk that comes out different
+              // is what the control counts: with the thread in a stub of the
+              // system (mode `syscall`, nearly every sample on a busy machine)
+              // the frame the rule finds is the system's, and the fixture's own
+              // chain reads the same without it -- counting only walks that
+              // lose the chain made this control fail on a loaded machine,
+              // where no sample of 1 500 happened to land in SpinLeaf.
+              for var Rule in ControlTables.Keys do begin
+                var Without := Rig.WalkAgain(ControlTables[Rule], Shot);
+                if not FramesEqual(Without, Frames) then
                   ControlMisses[Rule] := ControlMisses[Rule] + 1;
+                if not IsASpinChain(Rig, Mode, Without) then
+                  ControlChainLost[Rule] := ControlChainLost[Rule] + 1;
+              end;
             finally
               ResumeThread(Spinner.Handle);
             end;
@@ -2079,9 +2102,8 @@ begin
             Totals.Samples, SAMPLES]));
           Check(Totals.RightChain = Totals.Samples, Format('%s: %d of %d samples show the chain the source says',
             [Binary.Caption, Totals.RightChain, Totals.Samples]));
-          if Is64 then
-            Check(Totals.Identical = Totals.Samples, Format('%s: %d of %d samples identical to StackWalk64',
-              [Binary.Caption, Totals.Identical, Totals.Samples]));
+          Check(Totals.Identical = Totals.Samples, Format('%s: %d of %d samples identical to the engine''s walk',
+            [Binary.Caption, Totals.Identical, Totals.Samples]));
           // A thread that was never running would give one address 1 500 times.
           Check(Distinct.Count >= 2, Format('%s: the samples landed on only %d addresses', [Binary.Caption,
             Distinct.Count]));
@@ -2093,18 +2115,19 @@ begin
             Check(Totals.TopInSystem > SAMPLES div 10, Format('%s: only %d samples had their top frame in the system',
               [Binary.Caption, Totals.TopInSystem]));
           for var Rule in ControlTables.Keys do begin
-            Check(ControlMisses[Rule] > 0, Format('%s: negative control: without rule %d every sample still shows ' +
-              'the chain', [Binary.Caption, Ord(Rule)]));
-            Note(Format('%s: without rule %d, %d of %d samples do not show the chain', [Binary.Caption, Ord(Rule),
-              ControlMisses[Rule], Totals.Samples]));
+            Check(ControlMisses[Rule] > 0, Format('%s: negative control: without rule %d every sample is walked ' +
+              'the same', [Binary.Caption, Ord(Rule)]));
+            Note(Format('%s: without rule %d, %d of %d samples are walked differently and %d do not show the chain',
+              [Binary.Caption, Ord(Rule), ControlMisses[Rule], Totals.Samples, ControlChainLost[Rule]]));
           end;
           Note(Format('%s: %d samples on %d addresses (%d with the top frame in the RTL, %d in the system); ' +
-            '%d show the chain the source says, %d identical to StackWalk64', [Binary.Caption, Totals.Samples,
+            '%d show the chain the source says, %d identical to the engine''s walk', [Binary.Caption, Totals.Samples,
             Distinct.Count, Totals.TopInRtl, Totals.TopInSystem, Totals.RightChain, Totals.Identical]));
         finally
           Distinct.Free;
         end;
       finally
+        ControlChainLost.Free;
         ControlMisses.Free;
         ControlTables.Free;
         Rig.Free;

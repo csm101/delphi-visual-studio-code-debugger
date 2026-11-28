@@ -318,7 +318,8 @@ the session to be stopped.
   instruction instead — landing wherever it goes for `step_into`, running to
   PC + the decoded length without single-stepping a `call` or a `rep`-prefixed
   string instruction for `step_over`, and running to a PROVEN return address
-  (`.pdata` on x64, `[EBP+4]` on x86) for `step_out`. Unlike the statement-level
+  (`.pdata` on x64; on x86 the slot the code of the routine names, as for the
+  call stack) for `step_out`. Unlike the statement-level
   step (which always succeeds), an instruction-granularity step CAN BE REFUSED
   — no disassembler backend available, bytes that do not decode, or (for
   `step_out`) no provable return address — and a refusal comes back as

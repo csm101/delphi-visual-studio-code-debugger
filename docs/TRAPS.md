@@ -53,6 +53,13 @@ absurdly.
 - **Capture the WHOLE log.** The habitual `Select-Object -Last 40` truncates the
   pass/fail counts off the top when the failure list is long. That once looked
   exactly like a regression.
+- **The worker logs of a run are overwritten by the next one, and the summary
+  does not carry the message of a LOAD-SENSITIVE test.** `RunTests_shard*.log`
+  and `RunTests_recheck.log` in `DebuggerTests\Win64\Debug\` are per RUN, not
+  per filter: after a second filtered run the text of what failed in parallel
+  in the first is gone, and the only way back is to run it again until it
+  fails again. Copy those logs away before the next run whenever a summary
+  says `Load-sensitive: N`.
 - **A block of `DAP request failed: unknown error` across `Test_Types_*` has been
   seen once as a dirty run** that did not reproduce on identical code. Re-run
   before investigating.
@@ -241,14 +248,35 @@ absurdly.
   stop timeouts, with a message that said nothing about the defect. Readers
   used inside such a test return a sentinel (`RawByte`, `CodeByte` in
   `CodePatchTests.pas`: -1) and let the checks report.
-- **On x86 the engine's stop-time walk is not an oracle above a routine without
-  a frame.** It follows saved-EBP links, and the return address into the caller
-  of a frameless routine is in no link -- dcc32 leaves every routine without
-  locals frameless, optimization off included. Compared frame for frame with a
-  walk that finds those frames, 194 of 250 walks of `SampleWalkSample` "differ"
-  and none is a defect of the new walk. Compare by containment (every engine frame present, in
-  order), and get the truth from the source's call chain or from the x64 build
-  of the same fixture, which dbghelp does check (`SampleWalkTests.pas`).
+- **On x86 the engine's stop-time walk is not an oracle for the sampling
+  walker: since 0.9.4 it IS that walker.** (Before, it followed the saved-EBP
+  links and lost the caller of every routine without a frame -- dcc32 leaves
+  every routine without locals frameless, optimization off included -- so 194
+  of 250 walks of `SampleWalkSample` "differed" and none was a defect of the
+  new walk.) Two walks built on one mechanism agree whether or not the
+  mechanism is right: identical frames prove only that the engine adds and
+  loses nothing around the walker. Get the truth from the source's call chain
+  and from the x64 build of the same fixture, which dbghelp does check, and
+  take the saved-EBP links alone (a table without `swrCodePath`,
+  `TWin32Debugger.StopWalkRules`, `X86_CODE_WALK=0`) as the control that must
+  differ (`SampleWalkTests.pas`, `X86CallStackTests.pas`).
+- **A control that needs a random sample to land in one routine is a coin toss
+  on a loaded machine.** `RandomSuspensions...` counted, as its control, the
+  samples whose fixture chain is lost without the code path; in mode `syscall`
+  that takes a sample inside `SpinLeaf`, and with another suite running beside
+  it 1 468 of 1 500 samples were in the system and none in the leaf: "negative
+  control: every sample still shows the chain", twice in six runs, classified
+  LOAD-SENSITIVE. Count what the rule changes wherever the thread is (the walk
+  comes out different), and report the narrower count beside it.
+- **Step through what a stop-time routine is used for before calling a change
+  to it local.** `CallerReturnAddress` on x86 read `[EBP+4]`, which is right
+  only inside a routine that has set a frame up. Fixing it for step-out also
+  changed a step INTO a line that calls the system (the import thunk has no
+  source, so the step runs to "the return address"): until then that step
+  stopped in the caller of the routine, lines later, and from a routine
+  without a frame it never stopped at all. Nobody had reported it and no test
+  had it; it was found by writing a test for the consumer rather than for the
+  symptom.
 - **Time a microsecond-scale operation in rounds and report the median round.**
   One mean over a loop, on a machine that is also building, made a 61-frame
   walk slower than a 126-frame one. `SampleWalkCost -frames` does seven rounds.
@@ -962,9 +990,10 @@ absurdly.
   decode from an earlier proven boundary must arrive exactly there.
 - **`StackWalk64` with no read routine reads the target about 43 times per
   frame**, four or five bytes at a time: a millisecond for thirty frames on
-  x64, five on x86 where the engine walks twice. Fine at a stop, ruinous in
+  x64, five on x86 where the engine walked twice. Fine at a stop, ruinous in
   anything periodic. A read routine with a page cache makes it ten times
-  cheaper.
+  cheaper. (Since 0.9.4 the x86 call stack asks `StackWalk64` only when its
+  own walk stops short of the thread's start.)
 - **Suspending and resuming a thread advances its cycle counter** by a few
   microseconds' worth. "The counter did not move, so the thread did not run"
   needs a threshold.
