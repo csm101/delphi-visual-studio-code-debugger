@@ -2802,6 +2802,136 @@ in the stack walk's read routine (no large-address-aware fixture);
 `HoldEveryThread`'s `GetThreadContext` after each `SuspendThread` (the window it
 closes is far below anything a test can arrange).
 
+## AG. Sampling walkers (PROFILER_COVERAGE_PLAN.md increment 12)
+
+`DebuggerTests\SampleWalkTests.pas`, fixture `TSampleWalkTests`. Protocol-free.
+Debuggee `DebuggerTests\TestTarget\SampleWalkSample.dpr` (both bitnesses, built
+by `build_samplewalk_fixture.bat`, which `build_target.bat` calls), plus
+`TestHost.exe` + `TestSubject.bpl` and `ProfilerSample -pkg` for the packages.
+Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling walkers". The live tests
+run on both bitnesses, collect their failures, and write their totals to the
+worker's console log as `[SampleWalk] ...` lines.
+
+The oracle differs by bitness. On x64 it is dbghelp's `StackWalk64` as the
+engine runs it (`IStackSampleTarget.ReferenceWalk`), frame for frame. On x86
+the engine's walk loses the frames these walkers exist to find, so what is
+required is: every frame of the engine walk is in the sampling walk, in order;
+the fixture's own routines on the stack are the chain the source says; and that
+chain is, stop for stop, the one the x64 run shows.
+
+Negative controls. Every rule of the walkers has a switch
+(`TSampleModuleTable.Rules`); a test takes its rule away and requires a
+DIFFERENT walk, in the same run. The rules without a switch were controlled by
+editing the source (`SampleWalk.pas`), rebuilding the runner and seeing the
+named test fail, then restoring the unit (same SHA-256): `Frame.Esp` without
+what the `ret` removes; a `jmp` inside the function taken for a tail call; the
+taken side of a conditional jump never tried; the `finally` exit not
+recognised; code of no module taken for a leaf any number of times; the stack
+pointer of a machine frame mis-read; a stack pointer outside the stack not
+discarded.
+
+Rules on a made-up image (code, function table, unwind information and a stack
+laid out by hand; no process):
+
+- [x] **x64 prologue** (`X64_InsideAPrologue_OnlyWhatHasRunIsUndone`): before
+      the `push`, after it, in the body. Control: `swrPrologueOffset`.
+- [x] **x64 epilogue** (`X64_InsideAnEpilogue_TheRestOfItIsRun`): on the `pop`,
+      on the `ret`, on the `jmp` of a tail call; a `jmp` that stays inside the
+      function is not one. Control: `swrEpilogue`; source edit for the last.
+- [x] **x64 chained unwind information** (`X64_ChainedUnwindInformation_IsFollowed`).
+      Control: `swrChainedInfo`.
+- [x] **x64 frame register** (`X64_FrameRegister_GivesTheStackPointer`): RSP
+      moved by an alloca. Control: `swrFrameRegister`.
+- [x] **x64 register saved by a store** (`X64_SavedRegister_IsRestoredForTheCaller`):
+      the caller finds its frame through the restored RBP. Control:
+      `swrSavedRegisters`.
+- [x] **x64 machine frame** (`X64_MachineFrame_IsCrossed`). Control:
+      `swrMachineFrame`; source edit.
+- [x] **x64 leaf and code of no module** (`X64_NoFunctionEntry_IsALeaf_AndUnknownCodeTwiceEndsTheWalk`).
+      Control: `swrLeaf`; source edit.
+- [x] **The copy** (`StackBeyondTheCopy_EndsTheWalk_UnlessItMayBeRead`):
+      `sweStackCopyEnd`, `sweStackRange`, `ReadBeyondCopy`, `StackBytesNeeded`,
+      `sweMaxFrames`.
+- [x] **The table** (`Table_AWarmWalkReadsNothing_AndAnUnloadedModuleIsForgotten`):
+      100 warm walks read nothing; `RemoveModule`, `AddModule` at the same
+      address (read again), `SyncModules`.
+- [x] **x86 framed routine at every point of its life** (`X86_FramedRoutine_AtEveryPointOfItsLife_NamesItsCaller`):
+      on `push ebp`, on `mov ebp, esp`, in the body, on `pop ebp`, on `ret`.
+      Control: `swrCodePath`.
+- [x] **x86 routine without a frame** (`X86_RoutineWithoutAFrame_NamesItsCaller`):
+      registers pushed; EBP used as a scratch register. Control: `swrCodePath`.
+- [x] **x86 routines without a frame below the top, one with `ret 8`**
+      (`X86_RoutineWithoutAFrameBelowTheTop_KeepsItsCaller`). Controls:
+      `swrCodePath`, `swrCodePathBelowTop`; source edit for the `ret 8`.
+- [x] **x86 call that removes its arguments** (`X86_CallThatRemovesItsArguments_IsCountedFromTheCalleesRet`).
+      Control: `swrCalleePop`.
+- [x] **x86 slot that holds no return address** (`X86_SlotThatHoldsNoReturnAddress_IsNotBelieved`).
+      Control: `swrSlotValidation`.
+- [x] **x86 paths that do not go straight to a `ret`** (`X86_PathsThatDoNotGoStraightToARet`):
+      an indirect jump (falls back on the link), a loop left by a conditional
+      jump, the dcc32 `finally` exit. Controls: `swrCodePath`; source edits.
+- [x] **x86 link outside every module** (`X86_LinkOutsideEveryModule_BreaksTheChain`).
+      Control: `swrLinkValidation`.
+
+Live, at stops:
+
+- [x] **Every thread at every stop of the fixture** (`Stops_EveryThreadAtEveryStop_X64AgreesWithStackWalk64_X86NamesTheSameChains`):
+      62 stops, 250 walks per bitness -- deep recursion (151 frames of
+      `Descend`), three leaves without a frame, a `finally` block run plainly
+      and as an x64 funclet under an exception dispatch (machine frame), a
+      routine called from it, `except` blocks, comparers called back by
+      `TList.Sort` and `TArray.Sort`, a callback from `EnumSystemLocales`. x64:
+      250 of 250 identical to `StackWalk64`. x86: 56 identical, 194 with frames
+      the engine walk lacks, none the other way; same chains as x64 at all 62
+      stops.
+- [x] **Threads parked in the kernel** (`Stops_ThreadsParkedInTheKernel_AreWalkedFromTheWaitToTheirStart`):
+      `WaitForSingleObject` and `Sleep`; only system frames above the fixture's
+      routine, the thread's start under it.
+- [x] **Inside a package** (`Stops_InsideAPackage_AreWalkedIntoTheHost`):
+      `TestHost.exe` + `TestSubject.bpl`, top frame in the package, the host
+      further down.
+- [x] **Package loaded, unloaded, loaded again** (`Stops_PackageLoadedUnloadedLoadedAgain_TheTableFollows`):
+      `ProfilerSample -pkg`; stops inside the package's initialization at each
+      load; after the unload the table knows nothing of the mapping.
+- [x] **Code under a breakpoint** (`Code_UnderABreakpoint_IsReadAsTheProgramsOwn`):
+      a `$CC` on the `ret` of an epilogue, the thread on the `pop` before it.
+      Control: a table that reads raw memory loses the stack.
+
+Live, where a debugger never stops:
+
+- [x] **Single-stepped** (`SingleStepped_ThroughProloguesEpiloguesAndLeaves_EveryInstructionIsWalkedRight`):
+      116 (x64) and 133 (x86) instructions from `SW_STEP_START` to
+      `SW_STEP_END`, into every call, `System.Move` included. x64: every walk
+      identical to `StackWalk64`; controls `swrEpilogue` (6 walks differ) and
+      `swrPrologueOffset` (12). x86: the chain the source says at every
+      instruction; controls `swrCodePath` (134 of 134 differ) and
+      `swrCodePathBelowTop` (129).
+- [x] **Random suspensions** (`RandomSuspensions_OfARunningThread_AreWalkedRight`):
+      1 500 samples in each of three modes (`-spin leaf`, `rtl`, `syscall`) per
+      bitness. x64: all identical to `StackWalk64` of the same suspended
+      thread. Both: all show the chain the source says. x86 controls: without
+      `swrCodePath` 1 281 / 1 264 / 150 samples lose it, without
+      `swrCodePathBelowTop` 759 (mode `rtl`).
+- [x] **WOW64 context after a plain `SuspendThread`** (`Win32_PlainSuspendThread_GivesAContextAsGoodAsWow64SuspendThread`):
+      3 000 samples each way of a thread that enters the kernel on every pass;
+      all show the chain, none discarded.
+
+The capture:
+
+- [x] **A copy smaller than the stack** (`Capture_CopySmallerThanTheStack_EndsAtTheCopyWithACorrectPrefix`):
+      512 bytes at the bottom of the recursion; a correct beginning,
+      `sweStackCopyEnd`, and the whole walk again with `ReadBeyondCopy`.
+- [x] **A stack pointer outside the stack** (`Capture_StackPointerOutsideTheStack_IsDiscardedAndCounted`).
+      Control: source edit.
+
+Not covered: chained unwind information and `RUNTIME_FUNCTION_INDIRECT` on a
+live stack (no walked frame had either); version 2 unwind information beyond
+the twelve frames the fixture run meets; a stack deeper than the default copy
+on a real application; an x86 call of unknown effect that leaves a stale return
+address exactly in the slot a miscounted path names; a WOW64 thread suspended
+inside the few instructions of its 32-to-64-bit transition; two threads using
+one table at once (the lock is there, no test contends for it).
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

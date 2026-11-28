@@ -65,7 +65,7 @@ through the engine, the adapter or the MCP server (`BreakpointHitCost`,
 `DapSessionTiming`, `DataBpProbe`, `Disasm`, `ExcHandlerProbe`,
 `ExceptionStopProbe`, `LineProbeCost`, `LiveSessionProbe`, `LoaderTimingProbe`,
 `McpStdioProbe`,
-`PatchFeasibilityProbe`, `ProbeCostProbe`, `SessionEndLockProbe`, `StepPerf`,
+`PatchFeasibilityProbe`, `ProbeCostProbe`, `SampleWalkCost`, `SessionEndLockProbe`, `StepPerf`,
 `Win32SessionProbe`, `Wow64RegWriteProbe`, `Wow64StackProbe`) -- calls
 `SetErrorMode(GetErrorMode or SEM_FAILCRITICALERRORS or SEM_NOGPFAULTERRORBOX or
 SEM_NOOPENFILEERRORBOX)` as the first statement of its main block, and every
@@ -1639,6 +1639,75 @@ Measured on 2026-11-27 (16C/32T, Windows build 26300):
 | the same: runs = write calls / bytes covered / pages made private | 4 781 / 106.7 MB / 31 519 (123 MB) | 3 643 / 73.8 MB / 22 194 (87 MB) |
 | the same: time in the map / lookup of a hit address | 288 ms / 81 ns | 288 ms / 88 ns |
 | `RunTests.exe` (8.9 MB of code), `-synthetic 4`: 2 287 727 probes | armed in 215 ms with 142 write calls (0.09 µs a probe), taken away in 34 ms | |
+
+#### SampleWalkCost
+
+```bat
+rem both walks of every thread at every stop of the fixture, frame by frame
+DevTools\Win64\Debug\SampleWalkCost.exe -compare DebuggerTests\TestTarget\Win64\Debug\SampleWalkSample.exe ^
+  DebuggerTests\TestTarget\SampleWalkSample.dpr all
+
+rem what the sampling walker sees at each stop line (-dump), stopped thread only
+DevTools\Win64\Debug\SampleWalkCost.exe -compare -stopped -dump -show 0 ^
+  DebuggerTests\TestTarget\Win32\Debug\SampleWalkSample.exe DebuggerTests\TestTarget\SampleWalkSample.dpr all
+
+rem one sample of a running thread: where its time goes; -verify compares each with the engine walk
+DevTools\Win64\Debug\SampleWalkCost.exe -cost -n 30000 -expect SpinOuter ^
+  DebuggerTests\TestTarget\Win64\Debug\SampleWalkSample.exe DebuggerTests\TestTarget\SampleWalkSample.dpr ^
+  SW_SPIN_READY -spin rtl -depth 25
+
+rem the walk against the depth of the stack, at one stop
+DevTools\Win64\Debug\SampleWalkCost.exe -frames DebuggerTests\TestTarget\Win32\Debug\SampleWalkSample.exe ^
+  DebuggerTests\TestTarget\SampleWalkSample.dpr SW_RECURSE_BOTTOM -depth 56
+
+rem what the unwind information of every loaded module uses (x64)
+DevTools\Win64\Debug\SampleWalkCost.exe -survey DebuggerTests\TestTarget\Win64\Debug\SampleWalkSample.exe ^
+  DebuggerTests\TestTarget\SampleWalkSample.dpr SW_THREADS_PARKED
+
+rem no process: how often the code of a 32-bit image can be followed to a ret
+DevTools\Win64\Debug\SampleWalkCost.exe -paths DebuggerTests\TestTarget\Win32\Debug\TestTarget.exe
+```
+
+The measurements of `docs\PROFILER_COVERAGE_PLAN.md`, increment 12 (the
+sampling stack walkers, `DebuggerCore\SampleWalk.pas`; mechanism in
+`docs\DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling walkers"). Except for `-paths`
+the target runs under `TDebugSession`; the walkers themselves use only the
+handles. The first word that is not an option is the program, then the source
+file its markers are in, then the markers (`{BP:MARKER}` comments; `all` for
+every one), then the program's own arguments. Set `DAP_LOG=0` first.
+
+| Mode | What it does | What it reports |
+|---|---|---|
+| `-compare` | Runs from stop to stop and walks every thread twice at each: with `TStackSampler.Sample` and with `IStackSampleTarget.ReferenceWalk` (dbghelp's `StackWalk64` on x64; the frame chain, its recovery passes and dbghelp on x86). `-stopped`: only the thread that stopped. `-show <n>`: that many disagreements in full, with names. `-dump`: the sampling walker's stack once per stop line. `-toponly` / `-barechain`: the x86 walk with the code followed only for the top frame / not at all. | Stops, walks, frames of each walk and how many agree up to the first difference; walks identical, shorter, longer, different; how the walks ended; the x86 top rule; stack in use and needed; image pages and function tables read; x64 frames unwound by an epilogue, as a leaf, through chained information, a machine frame, version 2 information; x86 frames found by code and by a saved-EBP link. |
+| `-cost` | Lets the program run from the marker and samples its busiest thread `-n` times (`-copy <bytes>`: the stack copy; `-nativesuspend`: `SuspendThread` on a 32-bit thread). `-expect <text>`: counts the samples whose stack names a routine containing the text, and says where the others had their top frame. `-verify`: holds the thread across the sample and the engine's walk and compares the two. | Median and 10th..90th percentile of suspend, context, copy, resume, walk and their sum; frames per sample; stack in use and needed; endings; top rule; samples discarded; what `-expect` and `-verify` found; image pages read while sampling. |
+| `-frames` | At one stop: the walk over one copy, the whole sample, and the engine's walk, each in seven rounds. | Frames by each walker and how many agree; stack in use and needed; the median round of each, per frame as well. |
+| `-survey` | At one stop: reads the whole function table of every module. | Per module: entries, version 1 and 2, chained, with a frame register, a machine frame, a register saved by a store, indirect entries. |
+| `-paths <image>` | Maps a 32-bit image as a file, takes the address after each `call rel32` whose target is its own code (found by its bytes, so a few are not calls), and follows the code from it as the x86 walker does (`-limit <n>`: at most about n of them, evenly spaced). | How many reach a `ret` with every call accounted for, past a call of unknown effect on ESP, or not at all; microseconds per address. |
+
+Measured on 2026-11-28 (16C/32T, Windows build 26300, the machine busy with
+other builds), medians in microseconds:
+
+| | x64 | x86 |
+|---|---|---|
+| one sample of a running thread, 7-8 frames: suspend / context / copy / resume / walk | 1.6 / 9.3 / 1.8 / 2.0 / 1.2 = 16.0 | 16.6 / 14.8 / 3.4 / 2.4 / 1.8 = 38.7 (`Wow64SuspendThread`); 1.6 / 11.0 / 1.7 / 2.0 / 0.9 = 17.3 (`-nativesuspend`) |
+| the same with 34 frames | 18.8 (walk 4.7) | 19.6 (walk 3.3, `-nativesuspend`) |
+| `-frames`, walk over the copy, 11 / 31 / 61 / 126 frames (x86: one more) | 0.82 / 2.12 / 3.87 / 7.74 | 0.61 / 1.51 / 2.73 / 5.49 |
+| `-frames`, the engine's walk of the same stacks | 68 / 115 / 194 / 334 | 523 / 1 334 / 3 042 / 5 857 |
+| `-frames`, whole sample of the stopped thread | 11.4 / 16.2 / 19.3 / 25.3 | 33.4 / 35.4 / 37.6 / 43.8 |
+| stack in use / needed by the walk at 126 frames | 11 808 / 9 984 bytes | 5 380 / 4 080 bytes |
+| `-compare ... all`: walks identical to the engine walk | 250 of 250 | 56 of 250; the other 194 have frames the engine walk lacks, none the other way |
+| `-cost -verify`, 20 000 samples in each of `-spin leaf`, `rtl`, `syscall` | 60 000 of 60 000 identical | every sample names `SpinOuter` (and `SpinRtl` wherever the top frame is under it) |
+| `-cost -spin rtl -expect SpinRtl`, 30 000 samples: `SpinRtl` is on the stack | | in all 28 074 whose top frame is under it (the rest are in `SpinMiddle` or `SpinOuter` themselves); with `-toponly` in 13 910, with `-barechain` in 4 268 |
+| `-cost -spin syscall`, 300 000 samples with `-nativesuspend` | | 0 discarded, 0 with a wrong chain |
+| `-paths Hydra2SingleEXE.exe` (530 MB, every 6th of 2 060 990 addresses) | | 95.6 % certain, 3.5 % past an unknown call, 0.9 % to no `ret`; 14 µs per address |
+
+Increment 0 (`ProbeCostProbe -walk`, `-suspend`) had, for comparison: the
+engine's walk at 10 / 30 / 60 / 125 frames 349 / 961 / 1 976 / 3 922 µs on x64
+(before it got a read routine) and 1 483 / 5 319 / 10 246 / 21 750 µs on x86;
+`StackWalk64` with a caching read routine 40 / 89 / 140 / 266 µs; a bare EBP
+chain over one read of the stack 13 to 15 µs including the context and the
+read; suspend + context + resume 16 µs on x64, 43 µs with `Wow64SuspendThread`,
+23 µs with `SuspendThread`.
 
 #### BreakpointHitCost
 

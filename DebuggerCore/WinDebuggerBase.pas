@@ -19,7 +19,8 @@ uses
   Disassembler,        // IDisassembler: exact instruction lengths for stepping
   ZydisDisassembler,   // the only backend today; reached ONLY through the seam
   X86Decode,   // TCallSiteAnswer: the call-site verdict seam (x86 supplies it)
-  CodePatchMap;        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
+  CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
+  SampleWalk;          // IStackSampleTarget: what a stack sampler needs from the engine
 
 type
   // One unwound frame before symbolication: where the code is and where its
@@ -118,7 +119,8 @@ type
     Data:   array[0..$FFF] of Byte;
   end;
 
-  TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget)
+  TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
+    IStackSampleTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -1088,6 +1090,25 @@ type
     procedure ClearProbeHits;
     /// <summary>ICodePatchTarget: the map's counters.</summary>
     function  CodePatchStats: TCodePatchStats;
+    // IStackSampleTarget (SampleWalk.pas). All of it runs on the thread that
+    // pumps the debug events; the handles it returns can be used elsewhere.
+    /// <summary>IStackSampleTarget: the process handle, 0 without a live
+    /// process.</summary>
+    function  SampleProcessHandle: THandle;
+    /// <summary>IStackSampleTarget: True for an x64 target.</summary>
+    function  SampleTargetIs64Bit: Boolean;
+    /// <summary>IStackSampleTarget: the modules mapped now, the main image
+    /// first.</summary>
+    function  SampleModules: TArray<TSampleModuleInfo>;
+    /// <summary>IStackSampleTarget: the threads known now.</summary>
+    function  SampleThreads: TArray<TSampleThreadRef>;
+    /// <summary>IStackSampleTarget: the program's bytes at an address, without
+    /// planted breakpoints and armed code patches.</summary>
+    function  ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>IStackSampleTarget: the engine's own walk (WalkRawFrames) of a
+    /// thread that is not running, as raw addresses with the origin of each
+    /// frame: the oracle of the sampling walkers.</summary>
+    function  ReferenceWalk(Thread: THandle; MaxFrames: Integer; out Origins: TArray<string>): TArray<UInt64>;
     function  GetOnExceptionLogged: TOnExceptionLogged; procedure SetOnExceptionLogged(const V: TOnExceptionLogged);
     // Method-style accessors for the read-only properties -- needed for
     // IDebugTarget. Declared as functions; the field-backed property
@@ -9603,6 +9624,79 @@ end;
 function TWinDebugger.CodePatchStats: TCodePatchStats;
 begin
   Result := FPatchMap.Stats;
+end;
+
+{ IStackSampleTarget }
+
+function TWinDebugger.SampleProcessHandle: THandle;
+begin
+  Result := 0;
+  if not FHasExited then
+    Result := FProcess;
+end;
+
+function TWinDebugger.SampleTargetIs64Bit: Boolean;
+begin
+  Result := TargetLayout.Is64Bit;
+end;
+
+function TWinDebugger.SampleModules: TArray<TSampleModuleInfo>;
+begin
+  Result := nil;
+  if (FProcess = 0) or FHasExited then
+    Exit;
+  var Main: TSampleModuleInfo;
+  Main.Base := FImageBase;
+  Main.Size := FImageSize;
+  Main.Name := '';
+  Result := [Main];
+  for var KV in FDllBases do begin
+    var Item: TSampleModuleInfo;
+    Item.Base := KV.Value;
+    Item.Size := 0;
+    FDllSizes.TryGetValue(KV.Key, Item.Size);
+    Item.Name := KV.Key;
+    Result := Result + [Item];
+  end;
+end;
+
+function TWinDebugger.SampleThreads: TArray<TSampleThreadRef>;
+begin
+  Result := nil;
+  for var KV in FThreads do begin
+    var Item: TSampleThreadRef;
+    Item.ThreadId := KV.Key;
+    Item.Handle   := KV.Value;
+    Result := Result + [Item];
+  end;
+end;
+
+function TWinDebugger.ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+begin
+  Result := (FProcess <> 0) and (not FHasExited) and ReadCodeExact(VA, Buf, Size);
+end;
+
+function TWinDebugger.ReferenceWalk(Thread: THandle; MaxFrames: Integer;
+  out Origins: TArray<string>): TArray<UInt64>;
+var
+  // FillStackWalkContext wants a CONTEXT it can write; only the seeds are used.
+  Ctx: TContext;
+begin
+  Result  := nil;
+  Origins := nil;
+  if (FProcess = 0) or FHasExited or (Thread = 0) then
+    Exit;
+  EnsureSymInitialized;
+  var SeedPc, SeedSp, SeedFp: UInt64;
+  if not FillStackWalkContext(Thread, Ctx, SeedPc, SeedSp, SeedFp) then
+    Exit;
+  var Raw := WalkRawFrames(Thread, SeedPc, SeedSp, SeedFp, MaxFrames);
+  SetLength(Result, Length(Raw));
+  SetLength(Origins, Length(Raw));
+  for var I := 0 to High(Raw) do begin
+    Result[I]  := Raw[I].PC;
+    Origins[I] := FrameOriginName(Raw[I].Origin);
+  end;
 end;
 
 { IDebugTarget event accessors }
