@@ -4722,9 +4722,9 @@ begin
       // scope -> reject WITHOUT the multi-second brute-force sweep of every loaded
       // module. Fall back to the un-scoped sweep only when the uses graph is
       // unavailable for this frame (WarmupUsesScopeForFrame = False).
-      {$Q-}
+      {$IFOPT Q+}{$DEFINE DAPSRV_RESTORE_Q}{$Q-}{$ENDIF}
       var FrameRva: UInt64 := WarmPC - FDebugger.ImageBase;
-      {$Q+}
+      {$IFDEF DAPSRV_RESTORE_Q}{$Q+}{$UNDEF DAPSRV_RESTORE_Q}{$ENDIF}
       if (WarmPC <> 0) and WarmupUsesScopeForFrame(FrameRva) then
         R := FSession.EvaluateForFrame(Expr, Fid, FLastStackTid, AllowCalls)
       else if WarmupSymbolProvidersForEvaluate > 0 then
@@ -5180,11 +5180,19 @@ begin
       // (launch/dispatch) thread -- WaitForDebugEvent is thread-affine.
       if FLaunched and (FDebugger <> nil) then begin
         var PumpStart := GetTickCount64;
-        FSession.Pump;
+        // Guarded: a request whose handler raises is answered with an error
+        // (ProcessRequest), and an exception in the pump must not be the one
+        // thing that ends this loop, the adapter and the user's session. It
+        // reaches the Debug Console as a notice (TDebugSession.PumpGuarded).
+        // A pump that raised did not wait for an event, so it does not count
+        // as work: the idle wait below keeps a failure that repeats from
+        // spinning a core.
+        var Pumped := FSession.PumpGuarded;
         var PumpMs := GetTickCount64 - PumpStart;
         if PumpMs >= SLOW_OP_MS then
           DapLog(Format('SLOW pump: %d ms', [PumpMs]));
-        DidWork := True;
+        if Pumped then
+          DidWork := True;
       end;
 
       if FQuit then

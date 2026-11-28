@@ -155,9 +155,9 @@ begin
   if (FSymbols = nil) or (Item.VA < FImageBase) then
     Exit;   // outside the main image's RVA space -- nothing to look up here
 
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE ZYDISASM_RESTORE_Q}{$Q-}{$ENDIF}
   Rva := Item.VA - FImageBase;
-  {$Q+}
+  {$IFDEF ZYDISASM_RESTORE_Q}{$Q+}{$UNDEF ZYDISASM_RESTORE_Q}{$ENDIF}
   Item.Symbol := SymbolAt(Rva);
   if FSymbols.RvaToSourceLine(Rva, Loc) then begin
     Item.SrcFile := Loc.SourceFile;
@@ -172,9 +172,9 @@ begin
   var TargetVA := StrToUInt64('$' + M.Groups[2].Value);
   if TargetVA < FImageBase then
     Exit;   // target outside the main image -- an address is the honest answer
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE ZYDISASM_RESTORE_Q}{$Q-}{$ENDIF}
   var TargetRva := TargetVA - FImageBase;
-  {$Q+}
+  {$IFDEF ZYDISASM_RESTORE_Q}{$Q+}{$UNDEF ZYDISASM_RESTORE_Q}{$ENDIF}
   var TargetName := SymbolAt(TargetRva);
   if TargetName <> '' then
     Item.Text := Item.Text + '  ; ' + TargetName;

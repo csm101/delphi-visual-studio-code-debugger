@@ -878,8 +878,18 @@ begin
 end;
 
 function TTD32FileReader.SegOffsetToRva(SegOneBased: Word; Offs: Cardinal): UInt64;
+// Both sums wrap on purpose. The first is modulo 2^32: an external `.tds`
+// stores its offsets ImageBase LOWER than the embedded convention, and the
+// ImageBase folded into FSegmentVAs cancels that only by carrying out of 32
+// bits. The second is modulo 2^64: the shift of a module mapped below the main
+// image is `Base - exeImageBase` wrapped. Under overflow checking the first
+// raised EIntOverflow for every line and symbol of every external `.tds`, so
+// the adapter -- the one build that checks -- logged "TDS load failed" and
+// went on with the MAP alone.
 begin
+  {$IFOPT Q+}{$DEFINE TD32_RESTORE_Q}{$Q-}{$ENDIF}
   Result := UInt64(Cardinal(Offs + Cardinal(FSegmentVAs[SegOneBased - 1]))) + FOutputRvaShift;
+  {$IFDEF TD32_RESTORE_Q}{$Q+}{$UNDEF TD32_RESTORE_Q}{$ENDIF}
 end;
 
 procedure TTD32FileReader.ParseImportTable;

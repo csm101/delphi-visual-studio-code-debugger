@@ -24,6 +24,12 @@ call scripts\build_mcp.bat
 Output: `MCPDebugger\Win64\Debug\DelphiDebuggerMcp.exe`.
 (The full test pipeline `DebuggerTests\build_and_run.bat` also builds it.)
 
+The compiler options are in `MCPDebugger\DelphiDebuggerMcp.cfg`, beside the
+`.dpr`: range and overflow checking on (`-$R+ -$Q+`), as in the DAP adapter and
+the test runner, so the two front ends raise in the same places
+(`DAP_DEBUGGER_ARCHITECTURE.md`, "Build switches, and where an exception
+goes"), and `-GD` for a detailed `.map`.
+
 ## Distribution: one release, three channels
 
 The server is registered under the name **`delphi-debugger`** everywhere (the

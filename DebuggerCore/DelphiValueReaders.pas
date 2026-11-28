@@ -878,8 +878,8 @@ end;
 
 // Formatting routines below intentionally bit-reinterpret raw memory across
 // signed/unsigned widths. Disable overflow/range checks for this section.
-{$Q-}
-{$R-}
+{$IFOPT Q+}{$DEFINE VALRD_RESTORE_Q}{$Q-}{$ENDIF}
+{$IFOPT R+}{$DEFINE VALRD_RESTORE_R}{$R-}{$ENDIF}
 
 function TDelphiValueReader.RecoverObjectFromInterface(IfacePtr: UInt64): UInt64;
 // Recovers the object behind an interface reference by decoding the IMT
@@ -1182,8 +1182,8 @@ begin
   end;
 end;
 
-{$Q+}
-{$R+}
+{$IFDEF VALRD_RESTORE_Q}{$Q+}{$UNDEF VALRD_RESTORE_Q}{$ENDIF}
+{$IFDEF VALRD_RESTORE_R}{$R+}{$UNDEF VALRD_RESTORE_R}{$ENDIF}
 
 
 // Delphi TVarData layout (16 bytes, x64):
@@ -1197,8 +1197,8 @@ end;
 // Under {$Q+}{$R+} those casts raise EIntOverflow / ERangeError when the
 // high bits happen to be set (very common for stack garbage and pointers).
 // Disable the checks for this section -- the casts are the desired semantics.
-{$Q-}
-{$R-}
+{$IFOPT Q+}{$DEFINE VALRD_RESTORE_Q}{$Q-}{$ENDIF}
+{$IFOPT R+}{$DEFINE VALRD_RESTORE_R}{$R-}{$ENDIF}
 
 
 
@@ -1921,7 +1921,7 @@ begin
   Result := FormatTyped(V.RawValue, V.TypeHint);
 end;
 
-{$Q+}
-{$R+}
+{$IFDEF VALRD_RESTORE_Q}{$Q+}{$UNDEF VALRD_RESTORE_Q}{$ENDIF}
+{$IFDEF VALRD_RESTORE_R}{$R+}{$UNDEF VALRD_RESTORE_R}{$ENDIF}
 
 end.

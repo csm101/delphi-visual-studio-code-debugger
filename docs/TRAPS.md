@@ -109,22 +109,53 @@ absurdly.
   diagnostic, and dropping the lock was declined for that reason
   (`FORUM_FEEDBACK_PLAN.md` #6). A rebuild that fails with F2039 while a session
   is open is the mechanism working; kill the session, do not work around it.
-- **The adapter builds `-$Q+ -$R+`; `RunTests.cfg` and DevTools do not.** A defect
-  that exists only under overflow/range checking passes the suite. Pin the
-  directive in the unit source for arithmetic on debuggee-supplied addresses.
-  Measured cost: `RvaToVA` (`FImageBase + Rva`) raised `EIntOverflow` in the
-  adapter for every address of a module mapped under the executable, where
-  the sum wraps on purpose, and the suite -- which compiled that line with
-  `Q-` -- showed breakpoints there binding and firing.
-- **Switch overflow checking off with the save-and-restore pair, never with
-  `{$Q-}` ... `{$Q+}`.** The bare pair switches checking ON for the rest of
-  the unit in a build that compiles with it off, so the unit below the first
-  pair is not the unit the build asked for. `WinDebuggerBase.pas` uses
-  `{$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}` ...
-  `{$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}`
-  (`WinDebuggerBase_RestoresOverflowCheckingToWhatItWas` reads the source for
-  it); seven other units of `DebuggerCore` still carry bare pairs
-  (`KNOWN_UNKNOWNS.md`).
+- **The adapter, the MCP server and the test runner all build `-$R+ -$Q+`
+  (their `.cfg`); the DevTools do not.** They did not until 0.9.4: only the
+  adapter checked, so a sum that wraps passed the suite (which runs the engine
+  inside `RunTests.exe`) and raised `EIntOverflow` in a user's session.
+  Measured cost, three times: `RvaToVA` (`FImageBase + Rva`) for every address
+  of a module mapped under the executable; `SegOffsetToRva` of the TD32 reader
+  for every line of every external `.tds` -- the adapter logged "TDS load
+  failed: Integer overflow" and went on with the MAP alone while
+  `Tds_ResolvesFunctionAndLine` was green; and `SegmentRvaFromToken` of the MAP
+  reader for the one public every MAP has at a negative offset
+  (`SysInit.__ImageBase`) in a module mapped under the executable -- on the
+  index thread, so the thread ended without a word and the MAP never had a
+  public.
+  `RunnerAdapterAndMcpServer_AreBuiltWithRangeAndOverflowChecking` holds the
+  three `.cfg` together. A DevTools probe still compiles the engine unchecked:
+  a wrap it does not report is not evidence that the adapter does not raise.
+- **A check exception has no address; ask the runner for it.**
+  `RUNTESTS_TRACE_CHECKS=1` makes `RunTests.exe` note every `EIntOverflow` /
+  `ERangeError` raised in its process -- the ones a `try..except` of the engine
+  swallows too, which fail no test and still change the answer -- and write
+  the distinct sites with their call stacks, as source lines, to
+  `DebuggerTests\Win64\Debug\CheckExceptions_<pid>.txt`
+  (`CheckExceptionTrace.pas`; the lines come from `RunTests.map`). It sees the
+  runner only: the adapter and the MCP server a test starts are other
+  processes.
+- **What the checks do and do not catch (compiled and run, dcc64 36.0).** An
+  explicit cast never raises (`Cardinal(AUInt64)`, `Integer(ACardinal)`,
+  `Int64(AUInt64)`). Unsigned `+` `-` `*`, `Inc` and `Dec` that carry or
+  borrow raise `EIntOverflow`, and so does `UInt64 + negative Int64` (the
+  compiler treats the mix as unsigned). An out-of-range value ASSIGNED without
+  a cast raises `ERangeError`, as does an index past a declared `[0..0]`
+  bound (the Win32 variable-length arrays). `shl` never raises.
+- **Change a checking switch with the save-and-restore pair, never with
+  `{$Q-}` ... `{$Q+}` (the same for `$R`).** The bare pair switches checking ON
+  for the rest of the unit in a build that compiles with it off, so the unit
+  below the first pair is not the unit the build asked for. The two forms, with
+  a name of the unit's own:
+  `{$IFOPT Q+}{$DEFINE XXX_RESTORE_Q}{$Q-}{$ENDIF}` ...
+  `{$IFDEF XXX_RESTORE_Q}{$Q+}{$UNDEF XXX_RESTORE_Q}{$ENDIF}`.
+  Never one pair inside another of the same name: the inner restore finds the
+  outer name defined and switches checking on in the middle of the outer
+  region. A unit may still state the mode it is written for ABOVE its
+  `interface` line (`SampleWalk.pas` is unchecked throughout, the profiler
+  units pin both checks on); below it only the pair is accepted.
+  `EngineAndFrontEnds_RestoreOverflowAndRangeCheckingToWhatTheyWere` reads
+  every source of `DebuggerCore\`, `MCPDebugger\` and
+  `VisualStudioCodeDelphiDebugger\` for it.
 - **A source file created by an editing tool can arrive with LF line ends.**
   Every Delphi source here is CRLF, and `.gitattributes` only fixes that at a
   checkout. Check a new file with `file <path>` and convert it

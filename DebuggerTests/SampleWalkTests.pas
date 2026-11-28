@@ -206,11 +206,12 @@ begin
   PCardinal(@Bytes[Rva])^ := Value;
 end;
 
-// `call rel32` at Rva.
+// `call rel32` at Rva. The rel32 of a call backwards is negative, stored modulo
+// 2^32: computed signed and cast, which the runner's overflow checking allows.
 procedure TFakeImage.Call(Rva, TargetRva: Cardinal);
 begin
   Bytes[Rva] := $E8;
-  PCardinal(@Bytes[Rva + 1])^ := TargetRva - (Rva + 5);
+  PCardinal(@Bytes[Rva + 1])^ := Cardinal(Int64(TargetRva) - Int64(Rva) - 5);
 end;
 
 // One function-table entry. Entries are added in address order.

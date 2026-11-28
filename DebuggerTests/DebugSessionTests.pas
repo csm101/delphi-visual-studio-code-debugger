@@ -498,6 +498,9 @@ type
     function MarkerLine(const SourceBaseName, Marker: string): Integer;
   public
     [Test] procedure Launch_StopsAtBreakpoint;
+    // An exception that escapes the pump ended the adapter and the MCP server;
+    // their loops call PumpGuarded, which reports it and keeps the session.
+    [Test] procedure PumpGuarded_AStopHandlerThatRaises_IsReportedOnceAndTheSessionGoesOn;
     [Test] procedure Locals_AtEvalBody_ExposeCaption;
     [Test] procedure Evaluate_FieldAccess_ReturnsValue;
     [Test] procedure Snapshot_HasLocationAndLocals;
@@ -1773,6 +1776,93 @@ begin
   end;
 end;
 
+type
+  // Raises from the session's stop notification, as a front end's stop handler
+  // -- or the engine's own handling of a debug event -- does on a check
+  // exception.
+  TRaisingStopHandler = class
+  public
+    Raised: Integer;
+    procedure OnStopped(const Info: TStopInfo);
+  end;
+
+procedure TRaisingStopHandler.OnStopped(const Info: TStopInfo);
+begin
+  Inc(Raised);
+  raise EIntOverflow.Create('Integer overflow');
+end;
+
+// The pump was the one stage of the two front ends' loops with nothing round
+// it: an exception there ended the loop and the process (the adapter printed
+// "Fatal: Integer overflow" and the user's session was gone; the MCP server
+// went the same way). PumpGuarded is what they call now. Pump itself still
+// raises, which is what a test that asserts inside a callback needs.
+procedure TDebugSessionTests.PumpGuarded_AStopHandlerThatRaises_IsReportedOnceAndTheSessionGoesOn;
+const
+  NOTICE = 'internal error while handling a debug event (EIntOverflow: Integer overflow)';
+
+  function NoticesIn(const Lines: TArray<string>): Integer;
+  begin
+    Result := 0;
+    for var Line in Lines do
+      if Line.Contains(NOTICE) then
+        Inc(Result);
+  end;
+
+begin
+  var Line := MarkerLine(EVAL_SOURCE, 'CTOR_BODY');
+  Assert.IsTrue(Line > 0, 'CTOR_BODY marker not found');
+  var Handler := TRaisingStopHandler.Create;
+  var Session := TDebugSession.Create;
+  try
+    var Opts := Default(TLaunchOptions);
+    Opts.ExePath     := TargetExe;
+    Opts.MapPath     := TargetMap;
+    Opts.RsmPath     := TargetRsm;
+    Opts.SourceRoot  := TargetDir;
+    Opts.StopAtEntry := False;
+    Assert.IsTrue(Session.Launch(Opts), 'Launch returned False');
+    var Spec := Default(TBpLineSpec);
+    Spec.Line := Line;
+    Session.SetBreakpoints(EVAL_SOURCE, [Spec]);
+    Session.OnSessionStopped := Handler.OnStopped;
+
+    // CTOR_BODY is hit more than once in a run: two stops, two raises.
+    var Failed := 0;
+    var Notices := 0;
+    for var Stop: Integer := 1 to 2 do begin
+      var Deadline := GetTickCount64 + 60000;
+      while (Handler.Raised < Stop) and (not Session.HasExited) and (GetTickCount64 < Deadline) do
+        if not Session.PumpGuarded then
+          Inc(Failed);
+      Assert.AreEqual(Stop, Handler.Raised, Format('stop %d was never notified', [Stop]));
+      Assert.AreEqual(Stop, Failed, Format('PumpGuarded did not say that the pump raised at stop %d', [Stop]));
+      Assert.AreEqual(Ord(dsStopped), Ord(Session.State), Format('the session is not stopped at stop %d', [Stop]));
+      Inc(Notices, NoticesIn(Session.DrainDebuggerOutput));
+      // Said once: the same failure at the second stop adds no second notice.
+      Assert.AreEqual(1, Notices, Format('notices about the failure after stop %d', [Stop]));
+      // The session is still one: it knows where it is and resumes.
+      Assert.AreEqual(Line, StopLineOf(Session, Format('at stop %d', [Stop])), 'stopped at the wrong line');
+      if Stop = 1 then
+        Session.ContinueExecution;
+    end;
+
+    // And it runs the program to its end once nothing raises any more.
+    Session.OnSessionStopped := nil;
+    Session.SetBreakpoints(EVAL_SOURCE, []);
+    Session.ContinueExecution;
+    var ExitDeadline := GetTickCount64 + 60000;
+    while (not Session.HasExited) and (GetTickCount64 < ExitDeadline) do
+      Assert.IsTrue(Session.PumpGuarded, 'the pump raised with no handler left to raise');
+    Assert.IsTrue(Session.HasExited, 'the program did not run to its end after the failures');
+  finally
+    if not Session.HasExited then
+      Session.Terminate;
+    Session.Free;
+    Handler.Free;
+  end;
+end;
+
 // Regression for the zombie-debuggee handle leak: after Terminate the debuggee
 // must be fully reaped -- not left as a zombie held by our still-open debug port
 // (which kept the .exe locked and blocked rebuilds). Asserts the process id is no
@@ -1926,9 +2016,13 @@ begin
     if Got = 0 then
       Exit;
     Privs := @Buf[0];
-    for var I := 0 to Privs.PrivilegeCount - 1 do
+    // Privileges is declared [0..0] and holds PrivilegeCount entries: the index
+    // is past the declared bound on purpose, and the runner checks ranges.
+    {$IFOPT R+}{$DEFINE PRIVS_RESTORE_R}{$R-}{$ENDIF}
+    for var I := 0 to Integer(Privs.PrivilegeCount) - 1 do
       if Int64(Privs.Privileges[I].Luid) = Int64(Luid) then
         Exit(True);
+    {$IFDEF PRIVS_RESTORE_R}{$R+}{$UNDEF PRIVS_RESTORE_R}{$ENDIF}
   finally
     CloseHandle(Tok);
   end;

@@ -821,7 +821,7 @@ fixed. Increment 8 is done: the whole collection lifecycle over MCP
 (`profile_run` / `profile_wait`, `appendTo`, pause, resume, clear, snapshot,
 archives, `coverage_reference`, `coverage_diff`; 70 tools), and the MCP attach
 tools now stop the program and answer at once (owner decision) instead of
-answering `running` after 30 s. Suite on the branch: 1687 found / 1683 pass /
+answering `running` after 30 s. Suite on the branch: 1693 found / 1689 pass /
 0 fail / 4 ignored. Next: the release with coverage stage 1 and the 0.9.4
 debugger fixes (owner decision 1), then increment 9 (relocation).
 

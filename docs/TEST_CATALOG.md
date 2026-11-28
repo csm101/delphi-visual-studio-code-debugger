@@ -3203,8 +3203,9 @@ Each was open in `KNOWN_UNKNOWNS.md`; each test fails with its fix taken out
       bitnesses): every stop in the DLL has its line and routine name, a step
       over lands on a line of the routine, the `finally` block stops on both
       paths, exit code 0. Control (the old conversion): every stop "at line 0".
-      Not covered: the adapter's own build (overflow checking on), where the
-      forward conversion raised `EIntOverflow` for such a module.
+      The forward conversion raised `EIntOverflow` for such a module in a build
+      with overflow checking, which then was the adapter alone; the runner is
+      such a build since section AM.
 - [x] **A routine without a frame pointer shows its own parameter in every
       activation** (`RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation`,
       `-recurse`, both bitnesses): `Depth` is 3, 2, 1, 0 at the four stops and
@@ -3786,6 +3787,94 @@ a registration made while probes are parked (the map lists them for it:
 `Map_AHitWhilePaused_...`; the timing that needs it -- a 32-bit module armed in
 part while paused -- was met once, in a negative control, and is not forced by
 a test).
+
+## AM. One set of checking switches for the runner and both front ends (0.9.4)
+
+The adapter was the only build compiled with range and overflow checking, and
+most of the suite runs the engine inside `RunTests.exe`: a sum that wraps
+passed here and raised `EIntOverflow` in a user's session. `RunTests.cfg` and
+the new `MCPDebugger\DelphiDebuggerMcp.cfg` now ask for `-$R+ -$Q+` as the
+adapter's `.cfg` does, so every test of every section runs the engine checked,
+and the MCP end-to-end tests run a checked server. `RUNTESTS_TRACE_CHECKS=1`
+(`CheckExceptionTrace.pas`) writes where each `EIntOverflow` / `ERangeError`
+of the runner was raised, caught or not (`TRAPS.md`).
+
+- [x] **The three builds ask for the same two switches, and the runner has
+      them** (`RunnerAdapterAndMcpServer_AreBuiltWithRangeAndOverflowChecking`,
+      `BugRegressionTests.pas`, `TCompilerSwitchTests`): `-$R+` and `-$Q+` in
+      the three `.cfg`, the two properties in the adapter's `.dproj`, and
+      `{$IFOPT}` in the test unit itself, which states no switch of its own.
+      Control (`-$Q+` taken out of `RunTests.cfg`, runner rebuilt): "RunTests.cfg
+      has no -$Q+".
+- [x] **Every unit of the engine and of the front ends restores a checking
+      switch to what it was**
+      (`EngineAndFrontEnds_RestoreOverflowAndRangeCheckingToWhatTheyWere`):
+      every `.pas` / `.dpr` / `.inc` / `.dpk` of `DebuggerCore\`,
+      `MCPDebugger\` and `VisualStudioCodeDelphiDebugger\`, for `$Q` and `$R`
+      and their long names. Below the `interface` line only the save form and
+      the restore form are accepted, paired by name; above it a unit may state
+      its mode. Not vacuous: more than 50 sources, more than 40 pairs. Control
+      (a bare `{$Q-}` / `{$Q+}` pair put into `McpJson.pas`): both lines named.
+- [x] **The check refuses what it exists to refuse**
+      (`SwitchCheck_RefusesABarePairAndAnUnmatchedOne`,
+      `SwitchCheck_AcceptsAHeaderPinAndASavedPair`): eleven spellings of a
+      bare switch, a save never put back, a restore never saved, a pair inside
+      a pair of the same name, a pair that saves `$Q` and restores `$R`, a
+      bare switch beside a saved one, an include file (no header); and it
+      accepts a header pin, a comment naming a directive, `{$R *.res}`,
+      `{$REGION}` and the long names inside the two forms.
+- [x] **An external `.tds` loads in a checked build**
+      (`Tds_ResolvesFunctionAndLine`, `Tds_NameToRva_RoundTrips`,
+      `TD32ReaderTests.pas`, unchanged): `SegOffsetToRva` adds the segment
+      address to an offset stored ImageBase lower, a sum that carries out of
+      32 bits on purpose. Under overflow checking it raised for every line and
+      symbol, so the adapter logged "TDS load failed: Integer overflow --
+      continuing with MAP" for every program built with `-VT`, and showed it
+      without the locals and types the `.tds` holds. Control (the switch pair
+      taken out of `SegOffsetToRva`): both tests end with "Integer overflow",
+      as does `Td32_ExternalTds_SuppliesBothTables`, and
+      `Tds_MainModule_LoadsExternalTds` fails with "the external .tds must be
+      loaded as the main provider" -- the session-level symptom.
+- [x] **The MAP of a module mapped below the main image has its publics**
+      (`Publics_OfAModuleMappedBelowTheMainImage_AreIndexed`,
+      `MapReaderTests.pas`, a synthetic MAP loaded with the shift of a module
+      at `$3A000000` under a main image at `$60000000`): the routine listed
+      after `SysInit.__ImageBase` resolves by name, at the shifted address,
+      and that address has its routine name and its line. The public every
+      Delphi MAP has at a negative offset (`0003:FFFC8000
+      SysInit.__ImageBase`) plus a segment base that carries the wrapped
+      shift overflowed in `SegmentRvaFromToken`; on the index thread, so
+      nothing was reported, the thread ended, and no public of that MAP was
+      ever published: no routine name and no name lookup from the MAP of such
+      a module in the adapter. Found by the trace, not by a failing test
+      (`BreakpointPlacementTests`, whose fixture has TD32 as well). Control
+      (the switch pair taken out): "the public after SysInit.__ImageBase is
+      not indexed".
+- [x] **An exception in the pump is reported once and the session goes on**
+      (`PumpGuarded_AStopHandlerThatRaises_IsReportedOnceAndTheSessionGoesOn`,
+      `DebugSessionTests.pas`): a stop handler that raises `EIntOverflow` at
+      two stops of `CTOR_BODY`; `PumpGuarded` returns False each time, the
+      notice "internal error while handling a debug event (EIntOverflow:
+      Integer overflow)" is in the debugger output once, the session is
+      stopped at the breakpoint's line both times, resumes, and runs the
+      program to its end. Control (`PumpGuarded` calling `Pump` with nothing
+      round it, as the two front ends did): the test ends with "Integer
+      overflow" -- the exception that ended the adapter's and the MCP
+      server's loop.
+
+Not covered: the two front ends' own calls of `PumpGuarded`, and the MCP
+server's `AnswerPendingWait` (the deferred answer of a wait, now a tool error
+when building the snapshot raises), are not run with a failure by any test --
+nothing outside those processes can make their pump or their snapshot raise.
+A debug event whose handler raises before continuing it leaves the debuggee
+suspended (`KNOWN_UNKNOWNS.md`). The trace of check exceptions sees the runner
+only, not the adapter or the server a test starts. An exception on a reader's
+index thread still ends that thread without a line in the log. The four scans
+of token privileges in the test units indexed a `[0..0]` array past its bound
+(compiled unchecked there now), the fake image of `SampleWalkTests` computed
+the rel32 of a backward call as an unsigned difference, and the shard hash of
+`RunTests.dpr` multiplies modulo 2^32: faults of the tests' own code, found by
+the checked runner, not of the engine.
 
 ## What the suite does NOT prove (2026-08-08)
 

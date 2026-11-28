@@ -156,20 +156,40 @@ type
   // WinDebuggerBase.pas switches overflow checking off round the few
   // statements whose arithmetic wraps on purpose. Written as `{$Q-}` ...
   // `{$Q+}`, each pair switched it ON for the rest of the unit in a build that
-  // compiles with it OFF (the test runner, the MCP server, the DevTools):
-  // from the first pair down, the unit was a different unit from the one the
-  // build asked for. The state is saved and restored instead.
+  // compiles with it OFF (then the test runner and the MCP server, still the
+  // DevTools): from the first pair down, the unit was a different unit from
+  // the one the build asked for. The state is saved and restored instead.
+  //
+  // The rule is the same for every unit of the engine and of the two front
+  // ends, and for range checking as for overflow checking: outside the unit
+  // header (where a unit may state the mode it is written for), a switch is
+  // only ever changed by a pair that saves the state and puts it back. The
+  // runner, the adapter and the MCP server are all built with both checks on
+  // (their .cfg files), so that a test runs the engine the way it ships.
   [TestFixture]
   TCompilerSwitchTests = class
+  private
+    class function RepoRoot: string; static;
+    class function CheckSwitches(const Lines: TArray<string>; HasHeader: Boolean; out Pairs: Integer): string; static;
+    class function CfgSwitchesOn(const RelativePath: string): string; static;
   public
     [Test]
     procedure WinDebuggerBase_RestoresOverflowCheckingToWhatItWas;
+    [Test]
+    procedure EngineAndFrontEnds_RestoreOverflowAndRangeCheckingToWhatTheyWere;
+    [Test]
+    procedure SwitchCheck_RefusesABarePairAndAnUnmatchedOne;
+    [Test]
+    procedure SwitchCheck_AcceptsAHeaderPinAndASavedPair;
+    [Test]
+    procedure RunnerAdapterAndMcpServer_AreBuiltWithRangeAndOverflowChecking;
   end;
 
 implementation
 
 uses
   System.SysUtils, System.Classes, System.JSON,
+  System.IOUtils, System.RegularExpressions, System.Generics.Collections, System.Generics.Defaults,
   DebugInfoTypes, DebugInfoSet;
 
 { Path helpers (mirror TDebuggerTests; RunTests.exe sits in
@@ -918,6 +938,236 @@ begin
   finally
     Lines.Free;
   end;
+end;
+
+type
+  // One save or restore of a checking switch found on a source line.
+  TSwitchToken = record
+    Position: Integer;
+    Text: string;
+    Name: string;
+    Letter: string;
+    IsSave: Boolean;
+  end;
+
+class function TCompilerSwitchTests.RepoRoot: string;
+begin
+  Result := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\..\..\');
+end;
+
+class function TCompilerSwitchTests.CheckSwitches(const Lines: TArray<string>; HasHeader: Boolean;
+  out Pairs: Integer): string;
+// Returns what is wrong with the overflow- and range-checking switches of one
+// source, '' when nothing is. Accepted outside the header:
+//   {$IFOPT Q+}{$DEFINE NAME}{$Q-}{$ENDIF}  ...  {$IFDEF NAME}{$Q+}{$UNDEF NAME}{$ENDIF}
+// (R likewise; the long names OVERFLOWCHECKS / RANGECHECKS too), each save put
+// back before the same name is saved again and before the source ends. A pair
+// inside a pair of the same name is refused for a reason: the inner restore
+// would find the outer name defined and switch checking on in the middle of
+// the outer region.
+const
+  SAVE_FORM    = '\{\$IFOPT %0:s\+\}\{\$DEFINE (\w+)\}\{\$(?:%0:s-|%1:s OFF)\}\{\$ENDIF\}';
+  RESTORE_FORM = '\{\$IFDEF (\w+)\}\{\$(?:%0:s\+|%1:s ON)\}\{\$UNDEF \1\}\{\$ENDIF\}';
+  BARE_SWITCH  = '\{\$(?:[A-Z][+-],)*[QR][+-](?:,[A-Z][+-])*\}|\{\$(?:OVERFLOWCHECKS|RANGECHECKS)\s+(?:ON|OFF)\s*\}';
+  LETTERS:    array[0..1] of string = ('Q', 'R');
+  LONG_NAMES: array[0..1] of string = ('OVERFLOWCHECKS', 'RANGECHECKS');
+begin
+  Pairs := 0;
+  var Problems := '';
+  var OpenNames := TDictionary<string, string>.Create;
+  try
+    var InHeader := HasHeader;
+    for var I := 0 to High(Lines) do begin
+      var Code := Lines[I];
+      if InHeader then begin
+        var Trimmed := Code.Trim.ToLower;
+        if (Trimmed = 'interface') or Trimmed.StartsWith('uses') then
+          InHeader := False;
+        Continue;
+      end;
+      // What follows `//` is a comment: a directive named there is not one.
+      var CommentAt := Code.IndexOf('//');
+      if CommentAt >= 0 then
+        Code := Code.Substring(0, CommentAt);
+      if not Code.Contains('{$') then
+        Continue;
+
+      var Tokens: TArray<TSwitchToken> := [];
+      for var Switch := Low(LETTERS) to High(LETTERS) do
+        for var IsSave in [True, False] do begin
+          var Pattern := SAVE_FORM;
+          if not IsSave then
+            Pattern := RESTORE_FORM;
+          for var Match in TRegEx.Matches(Code, Format(Pattern, [LETTERS[Switch], LONG_NAMES[Switch]]), [roIgnoreCase]) do begin
+            var Token: TSwitchToken;
+            Token.Position := Match.Index;
+            Token.Text := Match.Value;
+            Token.Name := Match.Groups[1].Value.ToUpper;
+            Token.Letter := LETTERS[Switch];
+            Token.IsSave := IsSave;
+            Tokens := Tokens + [Token];
+          end;
+        end;
+      TArray.Sort<TSwitchToken>(Tokens, TComparer<TSwitchToken>.Construct(
+        function(const A, B: TSwitchToken): Integer
+        begin
+          Result := A.Position - B.Position;
+        end));
+
+      for var Token in Tokens do begin
+        Code := Code.Replace(Token.Text, '');
+        var OpenLetter: string;
+        var IsOpen := OpenNames.TryGetValue(Token.Name, OpenLetter);
+        if Token.IsSave and IsOpen then
+          Problems := Problems + Format('line %d: %s is saved again before it was put back; ', [I + 1, Token.Name])
+        else if Token.IsSave then
+          OpenNames.Add(Token.Name, Token.Letter)
+        else if not IsOpen then
+          Problems := Problems + Format('line %d: %s is put back but was never saved; ', [I + 1, Token.Name])
+        else if OpenLetter <> Token.Letter then
+          Problems := Problems + Format('line %d: %s saved $%s and puts back $%s; ', [I + 1, Token.Name, OpenLetter, Token.Letter])
+        else begin
+          OpenNames.Remove(Token.Name);
+          Inc(Pairs);
+        end;
+      end;
+
+      if TRegEx.IsMatch(Code, BARE_SWITCH, [roIgnoreCase]) then
+        Problems := Problems + Format('line %d: bare switch "%s"; ', [I + 1, Lines[I].Trim]);
+    end;
+    for var Name in OpenNames.Keys do
+      Problems := Problems + Format('%s is saved and never put back; ', [Name]);
+  finally
+    OpenNames.Free;
+  end;
+  Result := Problems;
+end;
+
+procedure TCompilerSwitchTests.EngineAndFrontEnds_RestoreOverflowAndRangeCheckingToWhatTheyWere;
+// Read from the sources, as above, for every unit the two shipped front ends
+// are made of.
+begin
+  var Problems := '';
+  var Sources := 0;
+  var TotalPairs := 0;
+  for var Folder in ['DebuggerCore', 'MCPDebugger', 'VisualStudioCodeDelphiDebugger'] do begin
+    var Root := RepoRoot + Folder;
+    Assert.IsTrue(TDirectory.Exists(Root), 'folder not found: ' + Root);
+    for var Path in TDirectory.GetFiles(Root, '*.*', TSearchOption.soAllDirectories) do begin
+      var Ext := ExtractFileExt(Path).ToLower;
+      if (Ext <> '.pas') and (Ext <> '.dpr') and (Ext <> '.inc') and (Ext <> '.dpk') then
+        Continue;
+      Inc(Sources);
+      var Pairs: Integer;
+      // An include file has no header of its own: it lands wherever it is included.
+      var Found := CheckSwitches(TFile.ReadAllLines(Path), Ext <> '.inc', Pairs);
+      Inc(TotalPairs, Pairs);
+      if Found <> '' then
+        Problems := Problems + sLineBreak + Path.Substring(RepoRoot.Length) + ': ' + Found;
+    end;
+  end;
+  Assert.AreEqual('', Problems, 'overflow or range checking is switched without saving and restoring the state ' +
+    '(docs/TRAPS.md has the two forms):' + Problems);
+  // Not vacuous: the folders hold the sources, and the sources do have pairs.
+  Assert.IsTrue(Sources > 50, Format('only %d source(s) read', [Sources]));
+  Assert.IsTrue(TotalPairs > 40, Format('only %d pair(s) found: the test reads nothing', [TotalPairs]));
+end;
+
+procedure TCompilerSwitchTests.SwitchCheck_RefusesABarePairAndAnUnmatchedOne;
+// The negative control of the test above: every shape it exists to refuse.
+const
+  SAVE_Q    = '  {$IFOPT Q+}{$DEFINE T_RESTORE_Q}{$Q-}{$ENDIF}';
+  RESTORE_Q = '  {$IFDEF T_RESTORE_Q}{$Q+}{$UNDEF T_RESTORE_Q}{$ENDIF}';
+  RESTORE_R = '  {$IFDEF T_RESTORE_Q}{$R+}{$UNDEF T_RESTORE_Q}{$ENDIF}';
+  BARE_SWITCHES: array[0..10] of string = ('{$Q-}', '{$Q+}', '{$R-}', '{$R+}', '{$Q-,R-}', '{$R+,Q+}',
+    '{$OVERFLOWCHECKS OFF}', '{$RANGECHECKS ON}', '{$overflowchecks on}', '  {$Q-}{$R-}', 'X := A + B; {$Q+}');
+begin
+  var Pairs: Integer;
+  for var Bare in BARE_SWITCHES do
+    Assert.IsTrue(CheckSwitches(['interface', Bare], True, Pairs).Contains('bare switch'),
+      'a bare switch must be refused: ' + Bare);
+  Assert.IsTrue(CheckSwitches([SAVE_Q, 'X := A + B;'], False, Pairs).Contains('never put back'),
+    'a save that is never put back must be refused');
+  Assert.IsTrue(CheckSwitches([RESTORE_Q], False, Pairs).Contains('never saved'),
+    'a restore without its save must be refused');
+  Assert.IsTrue(CheckSwitches([SAVE_Q, SAVE_Q, RESTORE_Q], False, Pairs).Contains('saved again'),
+    'a pair inside a pair of the same name must be refused');
+  Assert.IsTrue(CheckSwitches([SAVE_Q, RESTORE_R], False, Pairs).Contains('puts back $R'),
+    'a pair that saves one switch and restores the other must be refused');
+  Assert.IsTrue(CheckSwitches([SAVE_Q + '{$R-}', RESTORE_Q], False, Pairs).Contains('bare switch'),
+    'a bare switch beside a saved one must be refused');
+  // Without a header nothing is exempt.
+  Assert.IsTrue(CheckSwitches(['{$Q+}', 'interface'], False, Pairs).Contains('bare switch'),
+    'an include file has no header');
+end;
+
+procedure TCompilerSwitchTests.SwitchCheck_AcceptsAHeaderPinAndASavedPair;
+begin
+  var Pairs: Integer;
+  var Problems := CheckSwitches([
+    'unit Sample;',
+    '{$RANGECHECKS ON}',
+    '{$Q-}',
+    'interface',
+    'implementation',
+    '// a comment naming {$Q+} is not a directive',
+    '  {$IFOPT Q+}{$DEFINE S_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE S_RESTORE_R}{$RANGECHECKS OFF}{$ENDIF}',
+    '  X := A + B; // {$R+}',
+    '  {$IFDEF S_RESTORE_Q}{$Q+}{$UNDEF S_RESTORE_Q}{$ENDIF}{$IFDEF S_RESTORE_R}{$RANGECHECKS ON}{$UNDEF S_RESTORE_R}{$ENDIF}',
+    '  {$R *.res}',
+    '  {$REGION ''x''}',
+    '  {$IFOPT Q+}{$DEFINE S_RESTORE_Q}{$OVERFLOWCHECKS OFF}{$ENDIF}',
+    '  {$IFDEF S_RESTORE_Q}{$OVERFLOWCHECKS ON}{$UNDEF S_RESTORE_Q}{$ENDIF}',
+    'end.'], True, Pairs);
+  Assert.AreEqual('', Problems);
+  Assert.AreEqual(3, Pairs);
+end;
+
+class function TCompilerSwitchTests.CfgSwitchesOn(const RelativePath: string): string;
+// '' when the .cfg asks for both checks, else what is missing.
+begin
+  var Path := RepoRoot + RelativePath;
+  if not FileExists(Path) then
+    Exit(RelativePath + ' not found; ');
+  Result := '';
+  var Options := TFile.ReadAllLines(Path);
+  for var Wanted in ['-$R+', '-$Q+'] do begin
+    var Present := False;
+    for var Option in Options do
+      Present := Present or SameText(Option.Trim, Wanted);
+    if not Present then
+      Result := Result + Format('%s has no %s; ', [RelativePath, Wanted]);
+  end;
+end;
+
+procedure TCompilerSwitchTests.RunnerAdapterAndMcpServer_AreBuiltWithRangeAndOverflowChecking;
+// The engine runs inside this process for most of the suite. Compiled without
+// the checks the adapter has, a computation that wraps passes here and raises
+// EIntOverflow / ERangeError in a user's session (RvaToVA for a module mapped
+// below the main image did exactly that). The three builds therefore ask for
+// the same two switches, and this unit -- which states none of its own -- says
+// what the runner was really compiled with.
+const
+  CFG_FILES: array[0..2] of string = ('DebuggerTests\RunTests.cfg',
+    'VisualStudioCodeDelphiDebugger\VisualStudioCodeDelphiDebugger.cfg', 'MCPDebugger\DelphiDebuggerMcp.cfg');
+begin
+  var Missing := '';
+  for var Cfg in CFG_FILES do
+    Missing := Missing + CfgSwitchesOn(Cfg);
+  Assert.AreEqual('', Missing, 'a build of the engine does not ask for range and overflow checking: ' + Missing);
+
+  var RunnerChecksOverflow := False;
+  var RunnerChecksRange := False;
+  {$IFOPT Q+} RunnerChecksOverflow := True; {$ENDIF}
+  {$IFOPT R+} RunnerChecksRange := True; {$ENDIF}
+  Assert.IsTrue(RunnerChecksOverflow, 'RunTests.exe was compiled without overflow checking');
+  Assert.IsTrue(RunnerChecksRange, 'RunTests.exe was compiled without range checking');
+
+  // The adapter's project file must agree with its .cfg: the IDE builds from it.
+  var Dproj := TFile.ReadAllText(RepoRoot + 'VisualStudioCodeDelphiDebugger\VisualStudioCodeDelphiDebugger.dproj');
+  Assert.IsTrue(Dproj.Contains('<DCC_RangeChecking>true</DCC_RangeChecking>'), 'the adapter .dproj does not ask for range checking');
+  Assert.IsTrue(Dproj.Contains('<DCC_IntegerOverflowCheck>true</DCC_IntegerOverflowCheck>'),
+    'the adapter .dproj does not ask for overflow checking');
 end;
 
 initialization

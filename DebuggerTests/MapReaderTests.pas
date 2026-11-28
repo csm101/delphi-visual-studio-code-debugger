@@ -90,6 +90,14 @@ type
     procedure IndexingPending_WithNoFileToIndex_IsFalse;
     [Test]
     procedure IndexingPending_WhileTheIndexIsBuilt_ThenFalseOnceItIsReady;
+    // The shift of a module mapped BELOW the main image is `Base -
+    // exeImageBase` modulo 2^64, and every Delphi MAP has one public at a
+    // negative offset (`SysInit.__ImageBase`). Their sum carries, on purpose.
+    // In a build with overflow checking -- the adapter, and now this runner --
+    // it raised EIntOverflow on the index thread, which ended before any
+    // public was published: the MAP named no routine of that module.
+    [Test]
+    procedure Publics_OfAModuleMappedBelowTheMainImage_AreIndexed;
   end;
 
 implementation
@@ -250,6 +258,38 @@ begin
     '    20 0001:00002000    21 0001:00002010']);
 end;
 
+// A small PE32 image as a real MAP lists it: `SysInit.__ImageBase` -- the
+// image's own base seen from .data, hence the negative offset ($11000 +
+// $FFFEF000 is 0 modulo 2^32) -- ahead of an ordinary routine.
+function ImageBasePublicMapText: string;
+begin
+  var Lines: TArray<string> := [
+    '',
+    ' Start         Length     Name                   Class',
+    ' 0001:00401000 00010000H .text                   CODE',
+    ' 0002:00411000 00001000H .data                   DATA',
+    '',
+    '',
+    'Detailed map of segments',
+    '',
+    ' 0001:00000000 00010000 C=CODE     S=.text    G=(none)   M=UnitU    ACBP=A9',
+    '',
+    '',
+    '  Address             Publics by Value',
+    '',
+    ' 0002:FFFEF000       SysInit.__ImageBase',
+    ' 0001:00001000       UnitU.Run',
+    '',
+    '',
+    'Line numbers for UnitU(C:\src\UnitU.pas) segment .text',
+    '',
+    '    10 0001:00001000    11 0001:00001010',
+    '',
+    'Bound resource files',
+    ''];
+  Result := string.Join(#13#10, Lines);
+end;
+
 // The background indexer publishes the unit sections first and the publics
 // last, so "publics done" means everything a line lookup reads is in place.
 procedure WaitUntilIndexed(Map: TMapFile);
@@ -277,6 +317,34 @@ begin
   Result := TMapFile.Create;
   Result.LoadFromFile(FMapPath, SYNTHETIC_PREFERRED_BASE);
   WaitUntilIndexed(Result);
+end;
+
+procedure TMapReaderTests.Publics_OfAModuleMappedBelowTheMainImage_AreIndexed;
+begin
+  WriteSyntheticMap(ImageBasePublicMapText);
+  var ModuleBase: Int64 := $3A000000;
+  var MainBase: Int64 := $60000000;
+  var RunRva: Int64 := $2000;   // .text at RVA $1000 + offset $1000
+  // Both as the session has them, modulo 2^64: signed here, then cast.
+  var Shift := UInt64(ModuleBase - MainBase);
+  var ExpectedRva := UInt64(RunRva + ModuleBase - MainBase);
+  var Map := TMapFile.Create;
+  try
+    Map.LoadFromFile(FMapPath, SYNTHETIC_PREFERRED_BASE, Shift);
+    WaitUntilIndexed(Map);
+    var Rva: UInt64;
+    Assert.IsTrue(Map.NameToRva('UnitU.Run', Rva),
+      'the public after SysInit.__ImageBase is not indexed: the index thread ended on the sum that wraps');
+    Assert.AreEqual(ExpectedRva, Rva, 'UnitU.Run is at the wrong address in the main image''s RVA space');
+    var Name: string;
+    Assert.IsTrue(Map.RvaToFunctionName(Rva, Name), 'the address of UnitU.Run has no routine name');
+    Assert.IsTrue(Name.EndsWith('Run'), 'wrong routine name: ' + Name);
+    var Loc: TSourceLocation;
+    Assert.IsTrue(Map.RvaToSourceLine(Rva, Loc), 'the address of UnitU.Run has no line');
+    Assert.AreEqual(10, Loc.Line);
+  finally
+    Map.Free;
+  end;
 end;
 
 procedure TMapReaderTests.TearDown;

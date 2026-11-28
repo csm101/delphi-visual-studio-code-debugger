@@ -514,9 +514,9 @@ begin
     Exit;
   var ParseStart := GetTickCount64;
 
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   var Shift: UInt64 := Req.Base - Req.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
 
   // NOTE: this function deliberately does NOT wait for TRsmFile's own background
   // index to finish. Waiting would make the module's CLAIM last as long as the
@@ -1344,9 +1344,9 @@ begin
   Result := (FDebugger <> nil) and (Module.Base <> 0) and (Module.ImageSize > 0);
   if not Result then
     Exit;
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   Lo := Module.Base - FDebugger.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
   Hi := Lo + Module.ImageSize;
 end;
 
@@ -1408,9 +1408,9 @@ begin
   // FDebugInfo presents RVAs relative to the exe's ImageBase. A DLL/BPL function
   // at runtime VA = Module.Base + dllRva; to present it as an exe-RVA we add
   // Shift = Module.Base - exeImageBase to every emitted RVA.
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   var Shift: UInt64 := Module.Base - FDebugger.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
   MapObj.LoadFromFile(Module.MapPath, Module.PreferredBase, Shift);
   // Bound the MAP's Rva window to this module's REAL size. Without it a blanket
   // 1 GB span let an Rva from another (unknown / stripped) module fall inside this
@@ -1511,9 +1511,9 @@ begin
     Log('DLL JCL .jdbg is STALE -- ignoring, using TD32/.dcp: ' + Module.Name);
     Exit;
   end;
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   var Shift: UInt64 := Module.Base - FDebugger.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
   var Prov: IInterface;
   // ImageSize bounds the exe-space RVA window [Shift, Shift+ImageSize) this
   // module answers for, so JCL is never queried for another module's address.
@@ -1539,9 +1539,9 @@ begin
   // OutputRvaShift = Module.Base - exeImageBase (mirrors EnsureModuleMap; using
   // the BPL's own preferred base would double-count the relocation and BPs in BPL
   // code would never fire).
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   var Shift: UInt64 := Module.Base - FDebugger.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
   var Obj := TTD32FileReader.Create;
   try
     Obj.LoadFromFile(Module.FullPath, Shift);
@@ -1583,9 +1583,9 @@ begin
     Log('DLL TDS is STALE -- ignoring: ' + Module.Name);
     Exit;
   end;
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE MODSYM_RESTORE_Q}{$Q-}{$ENDIF}
   var Shift: UInt64 := Module.Base - FDebugger.ImageBase;
-  {$Q+}
+  {$IFDEF MODSYM_RESTORE_Q}{$Q+}{$UNDEF MODSYM_RESTORE_Q}{$ENDIF}
   var Obj := TTD32FileReader.Create;
   try
     Obj.LoadFromTdsFile(Module.TdsPath, Module.FullPath, Shift);

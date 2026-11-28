@@ -126,6 +126,8 @@ type
     procedure FulfilPendingWait;
     // True when what the pending call waits for has happened.
     function  WaitIsOver: Boolean;
+    // Sends the deferred answer of the armed wait: the snapshot or the run
+    // state, or the error that building it raised.
     procedure AnswerPendingWait;
     // The one deferred reply is taken: a second wait-class call is refused
     // (pause_execution is carried out, and says which call will answer).
@@ -934,24 +936,42 @@ begin
 end;
 
 procedure TMcpServer.AnswerPendingWait;
+// The answer of wait_until_stopped / continue_and_wait / a step / profile_run
+// is sent from the main loop, not from DispatchToolsCall, so it is outside the
+// try..except every other tool answer is built in. The snapshot reads the stack
+// and the locals of the stop; an exception there left Run and ended the server.
+// It is answered as any failing tool is.
 begin
   FWait.Active := False;
-  if FWait.Kind = wkProfile then
-    SendRunState(FWait.IdJson)
-  else
-    SendSnapshotResult(FWait.IdJson);
+  var IdJson := FWait.IdJson;
+  try
+    if FWait.Kind = wkProfile then
+      SendRunState(IdJson)
+    else
+      SendSnapshotResult(IdJson);
+  except
+    on E: Exception do begin
+      // The sender owns the extra fields and may not have got to free them.
+      FreeAndNil(FWait.Extra);
+      SendToolError(IdJson, E.ClassName + ': ' + E.Message);
+    end;
+  end;
 end;
 
 procedure TMcpServer.FulfilPendingWait;
 begin
-  if FWait.Active and WaitIsOver then
+  if not FWait.Active then
+    Exit;
+  if WaitIsOver then
     AnswerPendingWait;
 end;
 
 procedure TMcpServer.CheckWaitTimeout;
 begin
+  if not FWait.Active then
+    Exit;
   // Past its bound the call answers with the state as it is: `running`.
-  if FWait.Active and (GetTickCount64 >= FWait.Deadline) then
+  if GetTickCount64 >= FWait.Deadline then
     AnswerPendingWait;
 end;
 
@@ -2296,8 +2316,13 @@ begin
       end;
 
       if FSession.State in [dsLaunching, dsAttaching, dsRunning, dsStopped] then begin
-        FSession.Pump;
-        DidWork := True;
+        // Guarded, as in the DAP adapter: an exception in the pump is reported
+        // (get_debugger_output shows the notice) instead of ending this loop
+        // and the server with it. A pump that raised did not wait for an
+        // event, so it does not count as work: the loop sleeps below rather
+        // than spin on a failure that repeats.
+        if FSession.PumpGuarded then
+          DidWork := True;
       end;
 
       FulfilPendingWait;
