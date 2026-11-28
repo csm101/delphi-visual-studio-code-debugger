@@ -21,20 +21,24 @@ unit WinDebuggerX86;
 //   * The register file is reached through Wow64Get/SetThreadContext.
 //   * StackWalk64 unwinds i386 given a WOW64 context, and dbghelp contributes
 //     nothing to that walk for a Delphi target. Phase 0 concluded from this that
-//     no hand-rolled EBP walker was needed; the FIELD disproved it (see
-//     WalkRawFrames below), so the EBP chain now drives the walk and StackWalk64
-//     is the fallback.
+//     no hand-rolled walker was needed; the FIELD disproved it (see
+//     WalkRawFrames below), so the stack is walked here and StackWalk64 is the
+//     fallback.
 //   * `mov ebp,esp` PRECEDES the frame allocation on x86 -- the opposite of
-//     x64 -- so the return address is always [EBP+4] and no frame size is
-//     needed to find it.
+//     x64 -- so in a routine WITH a frame the return address is at [EBP+4] and
+//     no frame size is needed to find it. dcc32 gives a routine a frame only
+//     when it has something to address through EBP, though, so the saved-EBP
+//     links alone lose the caller of every routine without one: each frame is
+//     unwound from the code of its callee instead (SampleWalk.pas), and the
+//     link is what a frame falls back on.
 //   * There is NO x86 analogue of the Win64 parameter home slot.
 
 interface
 
 uses
-  Winapi.Windows,
+  Winapi.Windows, System.SysUtils, System.Generics.Collections,
   DebugTarget, DebugInfoSet, TargetLayout, DelphiValueReaders, WinDebuggerBase,
-  X86Decode;
+  X86Decode, SampleWalk;
 
 type
   TWin32Debugger = class(TWinDebugger)
@@ -45,8 +49,35 @@ type
     // shared pump still sees the breakpoint at the address it recognises.
     FStubScratch: UInt64;   // 108-byte FNSAVE image
     FStubCode:    UInt64;   // fnsave / frstor / jmp trap
+    // The walker of the stop-time call stack (SampleWalk.pas): the modules of
+    // the target, the pages of code read of them and one plan per address.
+    // Created on the first walk; FWalkTableStale says a module came, went or
+    // was relocated since the table last saw the module list.
+    FWalkTable:      TSampleModuleTable;
+    FWalkTableStale: Boolean;
+    FStopWalkRules:  TSampleWalkRules;
+    // Return addresses whose call site has been judged: True, a call ends
+    // there; False, proven that none does. Kept because the proof decodes the
+    // code in front of the address through the target, instruction by
+    // instruction, and a stack is mostly the addresses of the stop before. A
+    // verdict depends on what the symbol providers know, so the proofs live
+    // for one revision of the provider set and are not kept while an index is
+    // still being built; an address that could not be judged is never kept.
+    FWalkInfo:        TDebugInfoSet;
+    FCallSiteProofs:  TDictionary<UInt64, Boolean>;
+    FProofsRevision:  UInt64;
+    FProofsKept:      Boolean;
     function EnsureFpuCaptureStub: Boolean;
+    procedure ForgetCallSiteProofs;
+    function ReturnAddressNotRefuted(VA: UInt64): Boolean;
+    function WalkTable: TSampleModuleTable;
+    procedure SetStopWalkRules(const Value: TSampleWalkRules);
+    function CopyStackForWalk(TH: THandle; Sp: UInt64; var Buffer: TBytes;
+               out Stack: TSampleStack): Boolean;
+    function WalkFramesFrom(TH: THandle; Pc, Sp, Fp: UInt64; MaxFrames: Integer;
+               out Ending: TSampleWalkEnd): TArray<TSampleFrame>;
   protected
+    procedure ModuleMapChanged(Base: UInt64); override;
     function  StackWalkMachineType: DWORD; override;
     // The 32-bit TEB, which is not the one the OS reports for a WOW64 thread.
     function  TryGetThreadTeb(TID: DWORD; out TebVA: UInt64;
@@ -95,16 +126,28 @@ type
     function  ReadSyntheticCallResult(TH: THandle;
                 out IntResult, FloatResultLow: UInt64): Boolean; override;
   public
+    /// <summary>An engine for one 32-bit target. The stop-time walk follows
+    /// the code of every frame unless the environment says X86_CODE_WALK=0,
+    /// which leaves the saved-EBP links with the prologue probe and the
+    /// recovery pass, as the walk was before 0.9.4: the switch for comparing
+    /// the two on a real application.</summary>
+    constructor Create(ADebugInfo: TDebugInfoSet; PreferredBase: UInt64);
+    destructor Destroy; override;
     // Public in the base class, so kept public here.
     function  TargetLayout: TTargetLayout; override;
     function  CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64; override;
     function  SetRegisterByName(const Name: string; Value: UInt64): Boolean; override;
+    /// <summary>The rules of the stop-time walk (TSampleWalkRule): every rule
+    /// in production. Without swrCodePath the walk is the saved-EBP chain with
+    /// the prologue probe and the recovery of a caller the chain stepped
+    /// over; a test takes a rule out to prove that it notices. Setting it
+    /// forgets what the walker kept and the frames cached for the stop.</summary>
+    property StopWalkRules: TSampleWalkRules read FStopWalkRules write SetStopWalkRules;
   end;
 
 implementation
 
 uses
-  System.SysUtils,
   DapProtocol;   // DapLog: why a candidate frame was refused
 
 // Reaching the 32-bit TEB of a WOW64 thread. Neither is in Winapi.Windows.
@@ -118,6 +161,25 @@ function NtQueryInformationThread(ThreadHandle: THandle;
   external 'ntdll.dll';
 
 { ------------------------------------------------------------ architecture -- }
+
+constructor TWin32Debugger.Create(ADebugInfo: TDebugInfoSet; PreferredBase: UInt64);
+begin
+  inherited Create(ADebugInfo, PreferredBase);
+  FWalkInfo := ADebugInfo;
+  FCallSiteProofs := TDictionary<UInt64, Boolean>.Create;
+  FStopWalkRules := [Low(TSampleWalkRule)..High(TSampleWalkRule)];
+  if GetEnvironmentVariable('X86_CODE_WALK') = '0' then begin
+    FStopWalkRules := FStopWalkRules - [swrCodePath];
+    DapLog('X86_CODE_WALK=0: the x86 call stack follows the saved-EBP chain only');
+  end;
+end;
+
+destructor TWin32Debugger.Destroy;
+begin
+  FreeAndNil(FWalkTable);
+  FreeAndNil(FCallSiteProofs);
+  inherited;
+end;
 
 function TWin32Debugger.TargetLayout: TTargetLayout;
 begin
@@ -397,23 +459,200 @@ begin
   SeedFp := Ctx^.Ebp;
 end;
 
-// Walks the EBP chain instead of asking dbghelp.
+{ ------------------------------------------------------- the stop-time walk -- }
+
+// The walker of the stop-time call stack, in step with the target's modules.
 //
-// On x86 `mov ebp,esp` runs BEFORE the frame allocation, so inside a framed
-// routine the saved caller EBP is at [EBP] and the return address at [EBP+4] --
-// exact, and needing no unwind information at all. dbghelp's i386 unwind is not:
-// debugging a design-time package inside bds.exe it returned $14FF318 for the
-// caller of a Delphi frame -- a STACK address -- which fabricated a bogus frame
-// and LOST the real caller, so the join into the VCL frames was junk. The same
-// defect made step-over hang until CallerReturnAddress started reading [EBP+4]
-// directly; this applies the identical reasoning to the whole walk.
-//
-// Every link is validated rather than trusted, because the chain does end: a
-// frameless routine (system DLLs are routinely built with the frame pointer
-// omitted, and a pure-`asm` body has no frame either) leaves EBP pointing at
-// some ancestor's frame or at nothing at all. When a link fails the walk stops
-// and, if it produced almost nothing, defers to the inherited StackWalk64 --
-// which for a stack that is mostly system code may still do better.
+// It reads CODE through ReadProgramBytes -- the program's bytes under a
+// breakpoint or a probe -- and keeps the pages it read and one plan per
+// address for as long as the module stays mapped (ModuleMapChanged). The stack
+// beyond the copy a walk is given may be read on, word by word: the process is
+// stopped, which is the one condition under which that is sound. And what a
+// code path names has to pass the engine's own call-site proof as well as the
+// walker's: the walker reads the bytes in FRONT of a return address, which is a
+// filter; CallSiteVerdictAt decodes FORWARD from the line table, which is a
+// proof where the module has lines. Only a proven "no call ends here" refuses
+// -- an address the decoder cannot judge (the system's code) is left to the
+// walker's own test.
+function TWin32Debugger.WalkTable: TSampleModuleTable;
+begin
+  if FWalkTable = nil then begin
+    FWalkTable := TSampleModuleTable.Create(False,
+      function(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+      begin
+        Result := ReadProgramBytes(VA, Buf, Size);
+      end);
+    FWalkTable.Rules := FStopWalkRules;
+    FWalkTable.ReadBeyondCopy :=
+      function(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+      begin
+        Result := ReadProcessMemoryAt(VA, Buf, Size);
+      end;
+    FWalkTable.ReturnAddressCheck :=
+      function(ReturnAddress: UInt64): Boolean
+      begin
+        Result := ReturnAddressNotRefuted(ReturnAddress);
+      end;
+    FWalkTableStale := True;
+  end;
+  if FWalkTableStale then begin
+    FWalkTableStale := False;
+    FWalkTable.SyncModules(SampleModules);
+  end;
+  // Proofs made with other providers, or with an index still being built, are
+  // not the ones this walk would make.
+  var Revision: UInt64 := 0;
+  FProofsKept := False;
+  if FWalkInfo <> nil then begin
+    Revision    := FWalkInfo.Revision;
+    FProofsKept := not FWalkInfo.AnyBackgroundIndexingPending;
+  end;
+  if (Revision <> FProofsRevision) or not FProofsKept then
+    ForgetCallSiteProofs;
+  FProofsRevision := Revision;
+  Result := FWalkTable;
+end;
+
+// The proofs are read inside a walk and dropped at a module event, and the two
+// need not be on one thread (a client asks for a stack while the pump handles
+// a load): the dictionary has a lock of its own.
+procedure TWin32Debugger.ForgetCallSiteProofs;
+begin
+  if FCallSiteProofs = nil then
+    Exit;
+  TMonitor.Enter(FCallSiteProofs);
+  try
+    FCallSiteProofs.Clear;
+  finally
+    TMonitor.Exit(FCallSiteProofs);
+  end;
+end;
+
+// Whether an address a code path named as a return address may be one: not
+// when the instruction that ends there is PROVEN not to be a call.
+function TWin32Debugger.ReturnAddressNotRefuted(VA: UInt64): Boolean;
+const
+  PROOFS_KEPT_AT_MOST = 65536;
+begin
+  var CallEndsThere: Boolean;
+  TMonitor.Enter(FCallSiteProofs);
+  try
+    if FCallSiteProofs.TryGetValue(VA, CallEndsThere) then
+      Exit(CallEndsThere);
+  finally
+    TMonitor.Exit(FCallSiteProofs);
+  end;
+  var Verdict := CallSiteVerdictAt(VA);
+  Result := Verdict <> csaNo;
+  if (Verdict = csaUndecidable) or not FProofsKept then
+    Exit;
+  TMonitor.Enter(FCallSiteProofs);
+  try
+    if FCallSiteProofs.Count >= PROOFS_KEPT_AT_MOST then
+      FCallSiteProofs.Clear;
+    FCallSiteProofs.AddOrSetValue(VA, Verdict = csaYes);
+  finally
+    TMonitor.Exit(FCallSiteProofs);
+  end;
+end;
+
+procedure TWin32Debugger.SetStopWalkRules(const Value: TSampleWalkRules);
+begin
+  if Value = FStopWalkRules then
+    Exit;
+  FStopWalkRules := Value;
+  // A plan depends on the rules it was worked out under, and so does a walk.
+  FreeAndNil(FWalkTable);
+  ForgetCachedFrames;
+end;
+
+// What the walker kept of the mapping at Base is not what is there now. The
+// module list is compared again at the next walk, so a module that came is
+// read afresh and one that went is not searched.
+procedure TWin32Debugger.ModuleMapChanged(Base: UInt64);
+begin
+  inherited;
+  ForgetCallSiteProofs;
+  if FWalkTable = nil then
+    Exit;
+  FWalkTable.RemoveModule(Base);
+  FWalkTableStale := True;
+end;
+
+// One read of the thread's stack from its stack pointer up: to the stack base
+// when the 32-bit TEB gives one, SAMPLE_DEFAULT_STACK_COPY bytes at most. A walk
+// that needs more reads on from the target (WalkTable).
+function TWin32Debugger.CopyStackForWalk(TH: THandle; Sp: UInt64; var Buffer: TBytes;
+  out Stack: TSampleStack): Boolean;
+const
+  TEB32_STACK_BASE         = $4;
+  TEB32_DEALLOCATION_STACK = $E0C;
+begin
+  Stack := Default(TSampleStack);
+  if (ProcessHandle = 0) or (Sp = 0) then
+    Exit(False);
+
+  // The bounds of the stack, so that a frame the walk is led to outside it
+  // ends the walk. A thread on a stack of another kind (a fiber) is walked
+  // without them.
+  var StackBase: UInt64 := 0;
+  var TebVA: UInt64;
+  var Reason: string;
+  var Tid := GetThreadId(TH);
+  if (Tid <> 0) and TryGetThreadTeb(Tid, TebVA, Reason) then begin
+    var Base32, Floor32: UInt32;
+    if ReadProcessMemoryAt(TebVA + TEB32_STACK_BASE, @Base32, SizeOf(Base32)) and
+       ReadProcessMemoryAt(TebVA + TEB32_DEALLOCATION_STACK, @Floor32, SizeOf(Floor32)) and
+       (Sp >= Floor32) and (Sp < Base32) then
+      StackBase := Base32;
+  end;
+
+  var Wanted: NativeUInt := SAMPLE_DEFAULT_STACK_COPY;
+  if (StackBase <> 0) and (StackBase - Sp < Wanted) then
+    Wanted := NativeUInt(StackBase - Sp);
+  if Wanted = 0 then
+    Exit(False);
+  SetLength(Buffer, Wanted);
+  // A short read is still a stack: without known bounds the copy may run into
+  // the end of the committed region.
+  var Got: NativeUInt := 0;
+  if (not ReadProcessMemory(ProcessHandle, Pointer(Sp), @Buffer[0], Wanted, Got)) and (Got = 0) then begin
+    // Nothing at all: the rest of the page the stack pointer is in, then.
+    Wanted := $1000 - NativeUInt(Sp and $FFF);
+    if (not ReadProcessMemory(ProcessHandle, Pointer(Sp), @Buffer[0], Wanted, Got)) and (Got = 0) then
+      Exit(False);
+  end;
+  Stack.BaseVA  := Sp;
+  Stack.Data    := @Buffer[0];
+  Stack.Size    := Got;
+  Stack.LimitVA := StackBase;
+  Result := True;
+end;
+
+// The frames from a set of registers on, each with the registers the walk
+// worked out for it; frame 0 is the registers given. Empty when the stack
+// could not be read.
+function TWin32Debugger.WalkFramesFrom(TH: THandle; Pc, Sp, Fp: UInt64; MaxFrames: Integer;
+  out Ending: TSampleWalkEnd): TArray<TSampleFrame>;
+begin
+  Result := nil;
+  Ending := sweBrokenChain;
+  if MaxFrames <= 0 then
+    Exit;
+  var Buffer: TBytes;
+  var Stack: TSampleStack;
+  if not CopyStackForWalk(TH, Sp, Buffer, Stack) then
+    Exit;
+  var Regs := Default(TSampleRegisters);
+  Regs.Pc     := Pc;
+  Regs.Gpr[4] := Sp;   // ESP
+  Regs.Gpr[5] := Fp;   // EBP
+  SetLength(Result, MaxFrames);
+  var Outcome := WalkTable.WalkFrames(Regs, Stack, @Result[0], MaxFrames);
+  SetLength(Result, Outcome.Count);
+  Ending := Outcome.Ending;
+end;
+
 // Decode forward from a known instruction boundary and report whether one lands
 // on VA with a `call` ending there. x86 is not self-synchronising, so reading
 // BACKWARDS cannot answer this: the earlier version scanned a few bytes back
@@ -440,6 +679,37 @@ begin
     StartVA, VA);
 end;
 
+// The call stack of a 32-bit thread, before any naming.
+//
+// Every frame is unwound from the CODE of its callee (SampleWalk.pas; docs/
+// DAP_DEBUGGER_ARCHITECTURE.md, "x86: a frame is unwound from its code"): the
+// instructions are followed from the frame's address to the routine's `ret`,
+// which says where the return address is, how many bytes of arguments the
+// `ret` removes and what EBP holds after the return. That gives the caller's
+// three registers, and it is the only thing that gives them for the caller of
+// a routine WITHOUT a frame: dcc32 gives a routine a frame only when it has
+// something to address through EBP, so a `procedure` that just calls another
+// has none, the saved-EBP links step over its caller, and before 0.9.4 the
+// call stack of a real 32-bit application lost a frame for every such routine
+// anywhere on it. EBP of the caller of a routine without a frame is the
+// caller's own -- the callee never changed it -- which is what lets the locals
+// of a recovered frame be read.
+//
+// What this walk had before stays, each as what it is good at:
+//
+//   * the saved-EBP link ([EBP+4], [EBP]) is what a frame falls back on when
+//     its code cannot be followed or what the code names is not believed;
+//   * the prologue probe looks for the pushed return address near ESP when
+//     neither gave a second frame;
+//   * RecoverFramelessCallers fills in a caller that a LINK stepped over;
+//   * dbghelp supplies the tail when the walk stops before the thread's start
+//     -- at a matched join, every frame validated. dbghelp's i386 unwind is not
+//     trusted for more: debugging a design-time package inside bds.exe it
+//     returned $14FF318 for the caller of a Delphi frame -- a STACK address --
+//     which fabricated a bogus frame and LOST the real caller.
+//
+// A walk that reaches the thread's start asks dbghelp nothing, which is where
+// most of the time of the old walk went.
 function TWin32Debugger.WalkRawFrames(TH: THandle; SeedPc, SeedSp, SeedFp: UInt64;
   MaxFrames: Integer): TArray<TRawStackFrame>;
 const
@@ -449,19 +719,34 @@ const
   // by then; a wider window would start finding stale addresses.
   PROLOGUE_PROBE_SLOTS = 8;
 
-  // A frame pointer must be inside the thread's stack, above the previous one
-  // (the stack grows DOWN, so a caller's frame is at a HIGHER address), 4-byte
-  // aligned, and not absurdly far away. Anything else means the chain has run
-  // off the end of the framed region.
-  function IsPlausibleNextFramePtr(Prev, Next: UInt64): Boolean;
+  // EBP as a frame has it lies in the thread's stack at or above the frame's
+  // stack pointer, 4-byte aligned and not absurdly far away. Anything else is
+  // a routine that uses EBP for something else, and locals read through it
+  // would be whatever lies there: the frame is reported without one.
+  function IsPlausibleFramePtr(Fp, Sp: UInt64): Boolean;
   begin
-    if (Next = 0) or (Next > $FFFFFFFF) then
+    if (Fp = 0) or (Fp > $FFFFFFFF) or ((Fp and 3) <> 0) then
       Exit(False);
-    if Next <= Prev then
-      Exit(False);
-    if Next - Prev > MAX_FRAME_SPAN then
-      Exit(False);
-    Result := (Next and 3) = 0;
+    Result := (Fp >= Sp) and (Fp - Sp <= MAX_FRAME_SPAN);
+  end;
+
+  // Walks on from a frame already in Result (the last one), given its three
+  // registers, and appends what follows it. Ending says how the walk ended.
+  // (A procedure: in a nested function `Result` would be its own.)
+  procedure WalkOn(Pc, Sp, Fp: UInt64; out Ending: TSampleWalkEnd);
+  begin
+    var Frames := WalkFramesFrom(TH, Pc, Sp, Fp, MaxFrames - Length(Result) + 1, Ending);
+    for var I := 1 to High(Frames) do begin
+      var Raw := Default(TRawStackFrame);
+      Raw.PC       := Frames[I].Pc;
+      Raw.StackPtr := Frames[I].Sp;
+      if Frames[I].FpKnown and IsPlausibleFramePtr(Frames[I].Fp, Frames[I].Sp) then
+        Raw.FramePtr := Frames[I].Fp;
+      Raw.Origin := foEbpChain;
+      if Frames[I].Source = sfsUnwound then
+        Raw.Origin := foCodePath;
+      Result := Result + [Raw];
+    end;
   end;
 
   // PROVES that VA is the instruction immediately after a call -- i.e. a live
@@ -518,6 +803,11 @@ const
   // try/finally exception record: right routine, wrong statement. A frame that
   // names the correct function while pointing at the wrong line is still a
   // wrong frame, and worse than an absent one, because nothing marks it.
+  //
+  // Since the walk follows the code of each frame this is the SECOND line of
+  // defence: a frame unwound from its callee's code has no hole in front of
+  // it by construction, so only a frame that came from a link is looked at --
+  // the caller of a routine whose code could not be followed either.
   procedure RecoverFramelessCallers;
   const
     // The skipped region is one framed frame plus a frameless routine's own
@@ -536,6 +826,12 @@ const
       var Below := Result[I - 1];   // nearer the top of the stack
       var Here  := Result[I];
       var Above := Result[I + 1];
+
+      // Only a link can have stepped over a caller.
+      if Above.Origin <> foEbpChain then begin
+        Inc(I);
+        Continue;
+      end;
 
       // Step 1: name the routine the frame above called.
       var MissingEntry: UInt64 := 0;
@@ -667,38 +963,15 @@ const
           DapLog(Format('WalkRawFrames(x86): dbghelp frame $%x kept UNPROVEN ' +
             '(no instruction boundary to decode from)', [Cand.PC]));
       end;
-      if (Cand.FramePtr > $FFFFFFFF) or ((Cand.FramePtr and 3) <> 0) then
-        Cand.FramePtr := 0;   // unknown, which the locals decode already handles
-      Cand.Origin := Origin;
-      Result := Result + [Cand];
-    end;
-  end;
-
-  // Appends frames by following the saved-EBP chain from StartFp, stopping at
-  // the first link that does not hold up. Shared by the normal walk and the
-  // prologue recovery below, which differ only in where the chain starts.
-  procedure ChainFrom(StartFp: UInt64);
-  begin
-    var Fp := StartFp;
-    while Length(Result) < MaxFrames do begin
-      if (Fp = 0) or (Fp > $FFFFFFFF) then
-        Break;
-      var Ret:    UInt64 := 0;
-      var NextFp: UInt64 := 0;
-      if not ReadTargetPointer(Fp + 4, Ret) then
-        Break;
-      if not ReadTargetPointer(Fp, NextFp) then
-        Break;
-      if not IsPlausibleReturnAddress(Ret) then
-        Break;
-      if not IsPlausibleNextFramePtr(Fp, NextFp) then
-        Break;
-      var Raw := Default(TRawStackFrame);
-      Raw.Origin   := foEbpChain;
-      Raw.PC       := Ret;
-      Raw.FramePtr := NextFp;
-      Result := Result + [Raw];
-      Fp := NextFp;
+      // Only the address and the frame pointer are taken. dbghelp fills the
+      // rest from the amd64 fields of a context it never wrote.
+      var Taken := Default(TRawStackFrame);
+      Taken.PC       := Cand.PC;
+      Taken.FramePtr := Cand.FramePtr;
+      if (Taken.FramePtr > $FFFFFFFF) or ((Taken.FramePtr and 3) <> 0) then
+        Taken.FramePtr := 0;   // unknown, which the locals decode already handles
+      Taken.Origin := Origin;
+      Result := Result + [Taken];
     end;
   end;
 
@@ -711,26 +984,28 @@ begin
   Frame0.Origin   := foSeed;
   Frame0.PC       := SeedPc;
   Frame0.FramePtr := SeedFp;
+  Frame0.StackPtr := SeedSp;
   Result := [Frame0];
 
-  ChainFrom(SeedFp);
+  // Frame by frame from the code, each falling back on its saved-EBP link.
+  var Ending: TSampleWalkEnd;
+  WalkOn(SeedPc, SeedSp, SeedFp, Ending);
 
-  // The chain produced nothing beyond frame 0. The usual cause is that frame 0's
-  // frame is NOT ESTABLISHED YET: inside a routine's prologue -- and Delphi
-  // constructors have a compiler-generated preamble that the line table already
-  // attributes to the routine's first lines -- EBP still belongs to the CALLER,
-  // so [EBP+4] is not this routine's return address. Observed in the field:
-  // stopping on the first line of a constructor gave a ONE-frame call stack,
-  // while the very next line gave a correct one, with a DIFFERENT EBP for the
-  // same function.
+  // Nothing beyond frame 0: its code could not be followed and EBP is no frame
+  // pointer. With the code followed that is rare (a program counter in memory
+  // of no module); with the links alone (StopWalkRules without swrCodePath) it
+  // is the ordinary state of a routine whose frame is NOT ESTABLISHED YET --
+  // inside a prologue, and a Delphi constructor has a compiler-generated
+  // preamble that the line table already attributes to the routine's first
+  // lines. Observed in the field: stopping on the first line of a constructor
+  // gave a ONE-frame call stack, while the very next line gave a correct one.
   //
   // The pushed return address is then still near the top of the stack, at [ESP]
   // before `push ebp` and one slot higher after it. Probe a small window for a
   // word that is not merely executable but sits immediately after a CALL, which
   // is what separates a live return address from a stale one; EBP is already the
-  // caller's frame pointer, so the chain resumes from it unchanged.
-  if Length(Result) < 2 then begin
-    var Recovered := False;
+  // caller's frame pointer, so the walk goes on from the caller with it.
+  if (Length(Result) < 2) and (MaxFrames > 1) then
     for var Slot := 0 to PROLOGUE_PROBE_SLOTS - 1 do begin
       var Ret: UInt64 := 0;
       if not ReadTargetPointer(SeedSp + UInt64(Slot * 4), Ret) then
@@ -741,24 +1016,23 @@ begin
       Raw.Origin   := foPrologueProbe;
       Raw.PC       := Ret;
       Raw.FramePtr := SeedFp;
+      Raw.StackPtr := SeedSp + UInt64(Slot * 4) + 4;
       Result := Result + [Raw];
-      Recovered := True;
+      WalkOn(Raw.PC, Raw.StackPtr, Raw.FramePtr, Ending);
       Break;
     end;
-    if Recovered then
-      // EBP is already the caller's frame pointer, so the chain resumes from it.
-      ChainFrom(SeedFp);
-  end;
 
-  // Fill in framed callers the chain stepped over because a frameless routine
-  // sat between them and their callee. Runs on the chain's own output, before
-  // any dbghelp tail is spliced on, so it only ever inserts between two frames
-  // the chain already vouched for.
+  // Fill in a framed caller that a LINK stepped over because a routine without
+  // a frame sat between it and its callee. Runs before any dbghelp tail is
+  // spliced on, so it only ever inserts between two frames this walk vouched
+  // for.
   RecoverFramelessCallers;
 
-  // Still nothing to chain from: frame 0 is in frameless code, or its caller is
-  // -- which is the normal shape for a stop in a program's main block, whose
-  // caller is the RTL/OS startup. dbghelp may have something; append it to the
+  // Still nothing beyond frame 0 (with the links alone: frame 0 is in code
+  // without a frame, or its caller is -- the normal shape for a stop in a
+  // program's main block, whose caller is the RTL/OS startup; with the code
+  // followed: the first stop of a WOW64 process, in 64-bit code this session
+  // lists no module for). dbghelp may have something; append it to the
   // seed frame we already hold, through the same validation the tail splice
   // uses. Replacing Result wholesale with dbghelp's array (what this did) let
   // its unwind emit whatever it liked, checked by nothing.
@@ -769,17 +1043,24 @@ begin
     Exit;
   end;
 
-  // The chain ended where FRAMING ends, which is normal: system DLLs are built
-  // with the frame pointer omitted, so the walk runs out exactly at the boundary
-  // between Delphi code and the OS. Truncating there would drop the whole
-  // VCL/OS tail -- the first version of this walker did, and the call stack
-  // collapsed to "only the frames whose source we found". Hand the remainder to
-  // dbghelp instead, re-seeded from the last frame the chain vouched for: each
-  // mechanism then covers the region it is actually good at.
   if Length(Result) >= MaxFrames then
     Exit;
+  // The walk reached the start of the thread (a return address or a saved
+  // frame pointer of zero): there is no tail, and dbghelp -- which costs more
+  // than the whole walk above -- is not asked.
+  if Ending = sweBottom then
+    Exit;
+
+  // The walk stopped short of that: neither the code nor a link led on. With
+  // the links alone that is where FRAMING ends, which is normal -- system DLLs
+  // are built with the frame pointer omitted, so the walk runs out exactly at
+  // the boundary between Delphi code and the OS. Truncating there would drop
+  // the whole VCL/OS tail -- the first version of this walker did, and the call
+  // stack collapsed to "only the frames whose source we found". Hand the
+  // remainder to dbghelp instead: each mechanism then covers the region it is
+  // actually good at.
   var Last := Result[High(Result)];
-  if (Last.PC = 0) or (Last.FramePtr = 0) then
+  if Last.PC = 0 then
     Exit;
   // dbghelp is run from the ORIGINAL seed and spliced at a MATCHED join: find
   // our last frame's PC in its walk and take only what follows.
@@ -1238,30 +1519,42 @@ begin
   Result := 0;
 end;
 
-// On x86 the return address needs no unwind information: `mov ebp,esp` runs
-// BEFORE the frame allocation (the opposite of x64), so inside a framed routine
-// the saved caller EBP is at [EBP] and the return address is always at [EBP+4].
-// Measured in Phase 0; see the prologue notes above.
+// Where the routine the thread is in returns to: what step-out runs to, and
+// what a step into code without source (an import thunk) runs to.
 //
-// This matters beyond tidiness. The inherited implementation unwinds one frame
-// with StackWalk64, which needs dbghelp to know the module -- and in a real
-// 32-bit host loading runtime packages it frequently does not. Observed on the
-// Delphi IDE loading a design-time package: the walker returned a STACK address
-// as the caller, so step-over planted its run-to-return breakpoint somewhere
-// that never executes and the step hung.
+// The inherited implementation unwinds one frame with StackWalk64, which needs
+// dbghelp to know the module -- and in a real 32-bit host loading runtime
+// packages it frequently does not. Observed on the Delphi IDE loading a
+// design-time package: the walker returned a STACK address as the caller, so
+// step-over planted its run-to-return breakpoint somewhere that never executes
+// and the step hung. So this read [EBP+4] instead: `mov ebp,esp` runs BEFORE
+// the frame allocation (the opposite of x64), and inside a routine with a
+// frame the return address is there.
 //
-// The read is validated rather than trusted: at the very first instruction of a
-// routine EBP still belongs to the caller, and a frameless routine has no such
-// slot at all. When the slot does not hold something that looks like a return
-// address, fall back to the inherited walk rather than guess.
+// That slot is the return address of the routine EBP belongs to, though, which
+// is the routine the thread is in only when that routine has a frame and has
+// set it up. In a routine WITHOUT a frame -- every dcc32 routine with nothing
+// to address through EBP -- at the first instructions of any routine, and in
+// an import thunk, EBP is still an ancestor's, and [EBP+4] is where THAT one
+// returns to. A step-out then ran past the real caller and stopped one or more
+// routines further out; a step into a line that calls the system came back in
+// the CALLER of the routine it started in, or not at all.
+//
+// So the answer comes from the same unwind as the call stack: the code from
+// the program counter to the routine's `ret` names the slot, and the link is
+// what that falls back on. [EBP+4] read here is only what is left when the
+// stack cannot be read at all.
 function TWin32Debugger.CallerReturnAddress(TID: DWORD): UInt64;
 var
   Regs: TRegisterSnapshot;
 begin
-  Result := 0;
-  if ReadThreadRegisters(TID, Regs) and (Regs.FramePtr <> 0) then begin
+  if ReadThreadRegisters(TID, Regs) then begin
+    var Ending: TSampleWalkEnd;
+    var Frames := WalkFramesFrom(ThreadHandle(TID), Regs.Pc, Regs.StackPtr, Regs.FramePtr, 2, Ending);
+    if (Length(Frames) = 2) and IsPlausibleReturnAddress(Frames[1].Pc) then
+      Exit(Frames[1].Pc);
     var Ret: UInt64 := 0;
-    if ReadProcessMemoryAt(Regs.FramePtr + 4, @Ret, 4) and
+    if (Regs.FramePtr <> 0) and ReadProcessMemoryAt(Regs.FramePtr + 4, @Ret, 4) and
        IsPlausibleReturnAddress(Ret) then
       Exit(Ret);
   end;

@@ -201,9 +201,18 @@ rem thread that never stops running. Both bitnesses, by its own script so that
 rem it can be rebuilt alone; separate target for the usual reason.
 call "%~dp0build_samplewalk_fixture.bat"
 set SWSAMPLE_ERR=%errorlevel%
+rem Call-stack fixture for a 32-bit target: a call chain that alternates
+rem routines with a frame (same-named locals, different values) and routines
+rem dcc32 gives none, so that a caller the saved-EBP links step over is a named
+rem routine a test asks for. Both bitnesses (the 64-bit stack is what the
+rem 32-bit one is compared with), by its own script so that it can be rebuilt
+rem alone; separate target for the usual reason.
+call "%~dp0build_frameless_fixture.bat"
+set FRAMELESS_ERR=%errorlevel%
 if not "%TT_ERR%"=="0" exit /b %TT_ERR%
 if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
 if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
+if not "%FRAMELESS_ERR%"=="0" exit /b %FRAMELESS_ERR%
 if not "%DLL_ERR%"=="0" exit /b %DLL_ERR%
 if not "%EXE_ERR%"=="0" exit /b %EXE_ERR%
 if not "%TDS_ERR%"=="0" exit /b %TDS_ERR%

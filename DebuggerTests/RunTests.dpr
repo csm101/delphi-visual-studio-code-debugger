@@ -91,7 +91,8 @@ uses
   ProfilerHost    in '..\DebuggerCore\ProfilerHost.pas',
   CoverageCollectorTests in 'CoverageCollectorTests.pas',
   SampleWalk      in '..\DebuggerCore\SampleWalk.pas',
-  SampleWalkTests in 'SampleWalkTests.pas';
+  SampleWalkTests in 'SampleWalkTests.pas',
+  X86CallStackTests in 'X86CallStackTests.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because

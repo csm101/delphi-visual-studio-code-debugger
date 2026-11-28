@@ -31,12 +31,14 @@ type
     PC:       UInt64;
     FramePtr: UInt64;
     Origin:   TFrameOrigin;   // which mechanism produced it (diagnostic)
-    // x64 only, for the address a frame's locals are relative to when that is
-    // not its rbp (TWinDebugger.AdjustFrameBasesForLocals): the frame's stack
-    // pointer, rdx as the thread has it (meaningful in frame 0 only), and the
-    // non-volatile registers as unwound for the frame -- the ones a funclet
-    // keeps its routine's frame in. Zero on x86.
+    // The frame's stack pointer: for a caller, what it is once its callee has
+    // returned. 0 when the walk does not know it (an x86 frame taken from
+    // dbghelp). On x64 it is also what a frame WITHOUT an rbp of its own is
+    // addressed through (TWinDebugger.AdjustFrameBasesForLocals).
     StackPtr: UInt64;
+    // x64 only, for the same adjustment: rdx as the thread has it (meaningful
+    // in frame 0 only), and the non-volatile registers as unwound for the
+    // frame -- the ones a funclet keeps its routine's frame in. Zero on x86.
     Rdx:      UInt64;
     NonVolatile: array[0..6] of UInt64;   // rbx, rsi, rdi, r12, r13, r14, r15
   end;
@@ -686,12 +688,22 @@ type
     // start of the same storage.
     function  FillStackWalkContext(TH: THandle; var Buf: TContext;
                 out SeedPc, SeedSp, SeedFp: UInt64): Boolean; virtual;
-    // Produces the raw (PC, frame pointer) pairs of a call stack, before any
-    // symbolication. The base drives StackWalk64; x86 overrides it because
-    // dbghelp's i386 unwind is demonstrably wrong in modules it knows nothing
-    // about, while the x86 frame model makes the answer a fixed stack slot.
+    // Produces the raw frames of a call stack (where each executes, its frame
+    // pointer register, its stack pointer), before any symbolication. The base
+    // drives StackWalk64; x86 overrides it because dbghelp's i386 unwind is
+    // demonstrably wrong in modules it knows nothing about and there is no
+    // unwind data to give it: there each frame is unwound from the code of its
+    // callee (WinDebuggerX86).
     function  WalkRawFrames(TH: THandle; SeedPc, SeedSp, SeedFp: UInt64;
                 MaxFrames: Integer): TArray<TRawStackFrame>; virtual;
+    // The module mapped at Base was loaded, unloaded or relocated by the loader
+    // after its load event: whatever a walker kept of the code at that address
+    // is no longer the code that is there. The base keeps nothing; the x86 walk
+    // keeps pages of code and what it worked out from them (WinDebuggerX86).
+    procedure ModuleMapChanged(Base: UInt64); virtual;
+    // Drops the frames cached for this stop, for a change that makes the same
+    // registers walk differently (the rules of the x86 walk, in a test).
+    procedure ForgetCachedFrames;
     // Bases that turn a debug-info frame-relative offset into a real one.
     // ARCH: x64 Delphi encodes a local relative to the TOP of the locals area,
     // so the (rounded) frame size has to be added back, and a parameter sits
@@ -794,8 +806,9 @@ type
     // that is never executed and the step simply never completes.
     //
     // The base implementation unwinds one frame with StackWalk64, which needs
-    // dbghelp to know the module. A 32-bit target overrides it, because there
-    // the answer is a fixed stack slot and needs no unwind information at all.
+    // dbghelp to know the module. A 32-bit target overrides it: there the code
+    // from the program counter to the routine's `ret` names the slot, as for
+    // the call stack, and no unwind information exists to ask for.
     function  CallerReturnAddress(TID: DWORD): UInt64; virtual;
     // True when VA lies inside a module dbghelp knows about and is executable --
     // i.e. it is plausibly a return address rather than a leaf-convention guess
@@ -4815,6 +4828,7 @@ begin
   // loading long ago; so did one loaded by a synthetic call that has returned.
   if (FAttached and not FFirstBreak) or LoadedBefore then begin
     DapLog(Format('LoadDll: %s was moved off its base $%x before the debugger saw it: relocated', [Name, HeaderBase]));
+    ModuleMapChanged(Base);
     if Assigned(FOnModuleRelocated) then
       try
         FOnModuleRelocated(Base);
@@ -4848,6 +4862,9 @@ begin
     Exit;
   FRelocationWatch.Remove(EntryVA);
   DapLog(Format('Module at $%x reached its entry point $%x: relocated', [Base, EntryVA]));
+  // Code read between the load event and now was read before the loader
+  // rewrote its absolute addresses.
+  ModuleMapChanged(Base);
   if not Assigned(FOnModuleRelocated) then
     Exit;
   try
@@ -6160,6 +6177,8 @@ begin
   // Registered for EVERY module, including the ones skipped below: it costs
   // nothing and the walk's requirements are not ours to second-guess.
   RegisterModuleWithDbgHelp(Path, Base, ImageSize);
+  // A mapping at this address is new, whatever was there before.
+  ModuleMapChanged(Base);
 
   if IsForeignBitnessModule(Base) then begin
     DapLog(Format('LoadDll: ignoring 64-bit %s base=$%x in a 32-bit session',
@@ -6230,6 +6249,7 @@ begin
     Seen.Base := UInt64(Ev.UnloadDll.lpBaseOfDll);
     // The patches of that mapping are bytes that are gone: dropped at once.
     FPatchMap.ModuleUnloaded(Seen.Base);
+    ModuleMapChanged(Seen.Base);
     // A module this queue still holds the LOAD of was never told to anyone:
     // the two events cancel.
     for var I := FModuleEventsSeenInCall.Count - 1 downto 0 do begin
@@ -6266,6 +6286,8 @@ begin
   // same address, and a table that still held the first mapping's entries
   // would believe its bytes were in place.
   FPatchMap.ModuleUnloaded(Base);
+  // The same for what a walker kept of the code, and for the same reason.
+  ModuleMapChanged(Base);
   Name := '';
   // The notice about a foreign breakpoint instruction is given once per
   // address and per mapping, like everything else keyed by address.
@@ -7596,6 +7618,18 @@ begin
   Result := GetStackFrames(FStoppedTid);
 end;
 
+procedure TWinDebugger.ModuleMapChanged(Base: UInt64);
+begin
+  // Nothing kept: the x64 walk reads unwind data through dbghelp, which is
+  // told about every module event where the event is handled.
+end;
+
+procedure TWinDebugger.ForgetCachedFrames;
+begin
+  FCachedFramesTID := 0;
+  FCachedFrames    := nil;
+end;
+
 // x64: dbghelp drives the unwind off .pdata, which is exact. It mutates its own
 // context copy as it goes, so this owns a private one rather than borrowing the
 // caller's.
@@ -8097,6 +8131,7 @@ begin
     if (not TargetLayout.Is64Bit) and (Frame.IP > $FFFFFFFF) then
       Break;
     Frame.FrameRBP := Raw.FramePtr;
+    Frame.FrameRSP := Raw.StackPtr;
     Frame.Origin   := Raw.Origin;
     // Frame.IP, not the walker's raw PC: frame 0 was just re-anchored to the
     // thread's live PC above, and symbolication has to follow the corrected
@@ -8118,6 +8153,7 @@ begin
     Frame := Default(TStackFrame);
     Frame.IP       := SeedRip;
     Frame.FrameRBP := SeedRbp;
+    Frame.FrameRSP := SeedRsp;
     Frame.Origin   := foSynthesizedSeed;
     var Rva0 := VAToRva(SeedRip);
     if FDebugInfo.RvaToSourceLine(Rva0, Loc) then begin

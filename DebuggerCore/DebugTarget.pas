@@ -282,7 +282,13 @@ type
     // produced by the ordinary walk, and never mixed into it: these say where a
     // return address IS, not that it is still live.
     foRawProven,        // decoded: the instruction ending here IS a call
-    foRawUnproven       // in executable code, but no boundary to decode from
+    foRawUnproven,      // in executable code, but no boundary to decode from
+    // x86: unwound by following the code of its callee to the `ret` (the slot
+    // of the return address, what the `ret` removes, EBP after the return).
+    // The frame of a caller that no saved-EBP link leads to -- the caller of a
+    // routine without a frame -- has this origin. Last on purpose: the values
+    // above keep their ordinals.
+    foCodePath
   );
 
   TStackFrame = record
@@ -290,7 +296,14 @@ type
     FunctionName: string;
     SourceFile:   string;
     SourceLine:   Integer;
-    FrameRBP:     UInt64;   // this frame's RBP (StackWalk64 AddrFrame)
+    // The frame pointer register (RBP / EBP) as this frame has it. On x86 the
+    // caller of a routine without a frame has its OWN EBP here (the callee
+    // never changed it), and the routine without a frame has that same value:
+    // it has no frame of its own. 0 when the walk does not know it.
+    FrameRBP:     UInt64;
+    // The stack pointer of the frame: for a caller, what it is once its callee
+    // has returned. 0 when the walk does not know it.
+    FrameRSP:     UInt64;
     FuncEntryVA:  UInt64;   // VA of the frame's function entry (for prolog)
     Origin:       TFrameOrigin;
   end;
@@ -965,7 +978,8 @@ function FrameOriginName(Origin: TFrameOrigin): string;
 const
   Names: array[TFrameOrigin] of string = (
     'unknown', 'seed', 'ebp-chain', 'prologue-probe', 'frameless-recover',
-    'dbghelp-tail', 'dbghelp-whole', 'synth-seed', 'raw-proven', 'raw-unproven');
+    'dbghelp-tail', 'dbghelp-whole', 'synth-seed', 'raw-proven', 'raw-unproven',
+    'code-path');
 begin
   Result := Names[Origin];
 end;

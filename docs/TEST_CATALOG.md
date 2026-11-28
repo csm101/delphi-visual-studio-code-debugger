@@ -3255,10 +3255,17 @@ worker's console log as `[SampleWalk] ...` lines.
 
 The oracle differs by bitness. On x64 it is dbghelp's `StackWalk64` as the
 engine runs it (`IStackSampleTarget.ReferenceWalk`), frame for frame. On x86
-the engine's walk loses the frames these walkers exist to find, so what is
-required is: every frame of the engine walk is in the sampling walk, in order;
-the fixture's own routines on the stack are the chain the source says; and that
-chain is, stop for stop, the one the x64 run shows.
+there is none: what is required is that the fixture's own routines on the
+stack are the chain the source says, and that this chain is, stop for stop, the
+one the x64 run shows. The engine's own x86 walk is compared too, with a
+different meaning than when these tests were written: until 0.9.4 it followed
+the saved-EBP links and lost the frames these walkers exist to find (required
+then: every frame of the engine walk is in the sampling walk, in order, and
+the sampling walk has more somewhere); since 0.9.4 it is built on the x86
+walker (section AJ), so the two must be IDENTICAL -- which shows that the
+engine adds and loses nothing around the walker, not that the walker is right.
+The walk that must differ is now a table without `swrCodePath` over the same
+stacks: the saved-EBP links alone.
 
 Negative controls. Every rule of the walkers has a switch
 (`TSampleModuleTable.Rules`); a test takes its rule away and requires a
@@ -3322,18 +3329,24 @@ Live, at stops:
       and as an x64 funclet under an exception dispatch (machine frame), a
       routine called from it, `except` blocks, comparers called back by
       `TList.Sort` and `TArray.Sort`, a callback from `EnumSystemLocales`. x64:
-      250 of 250 identical to `StackWalk64`. x86: 56 identical, 194 with frames
-      the engine walk lacks, none the other way; same chains as x64 at all 62
-      stops.
+      250 of 250 identical to `StackWalk64`. x86: same chains as x64 at all 62
+      stops; 250 of 250 identical to the engine's stop-time walk (before 0.9.4:
+      56 identical, 194 with frames the engine walk lacked, none the other
+      way); control: the saved-EBP links alone walk 217 of the 250 stacks
+      differently.
 - [x] **Threads parked in the kernel** (`Stops_ThreadsParkedInTheKernel_AreWalkedFromTheWaitToTheirStart`):
       `WaitForSingleObject` and `Sleep`; only system frames above the fixture's
       routine, the thread's start under it.
 - [x] **Inside a package** (`Stops_InsideAPackage_AreWalkedIntoTheHost`):
       `TestHost.exe` + `TestSubject.bpl`, top frame in the package, the host
-      further down.
+      further down. Identical to the engine's walk on both bitnesses (x86
+      since 0.9.4: 36 of 36).
 - [x] **Package loaded, unloaded, loaded again** (`Stops_PackageLoadedUnloadedLoadedAgain_TheTableFollows`):
       `ProfilerSample -pkg`; stops inside the package's initialization at each
-      load; after the unload the table knows nothing of the mapping.
+      load; after the unload the table knows nothing of the mapping. Identical
+      to the engine's walk on both bitnesses (x86 since 0.9.4: 5 of 5) --
+      which is also what shows that the engine's own table follows a package
+      that is unloaded and mapped again (`TWinDebugger.ModuleMapChanged`).
 - [x] **Code under a breakpoint** (`Code_UnderABreakpoint_IsReadAsTheProgramsOwn`):
       a `$CC` on the `ret` of an epilogue, the thread on the `pop` before it.
       Control: a table that reads raw memory loses the stack.
@@ -3345,14 +3358,21 @@ Live, where a debugger never stops:
       `SW_STEP_END`, into every call, `System.Move` included. x64: every walk
       identical to `StackWalk64`; controls `swrEpilogue` (6 walks differ) and
       `swrPrologueOffset` (12). x86: the chain the source says at every
-      instruction; controls `swrCodePath` (134 of 134 differ) and
-      `swrCodePathBelowTop` (129).
+      instruction, and (since 0.9.4) every walk identical to the engine's
+      stop-time walk, inside prologues and epilogues too; controls
+      `swrCodePath` (134 of 134 differ) and `swrCodePathBelowTop` (129).
 - [x] **Random suspensions** (`RandomSuspensions_OfARunningThread_AreWalkedRight`):
       1 500 samples in each of three modes (`-spin leaf`, `rtl`, `syscall`) per
-      bitness. x64: all identical to `StackWalk64` of the same suspended
-      thread. Both: all show the chain the source says. x86 controls: without
-      `swrCodePath` 1 281 / 1 264 / 150 samples lose it, without
-      `swrCodePathBelowTop` 759 (mode `rtl`).
+      bitness. Both: all show the chain the source says, and all are identical
+      to the engine's walk of the same suspended thread (`StackWalk64` on x64;
+      on x86, since 0.9.4, the engine's own walk). x86 controls: without
+      `swrCodePath`, and in mode `rtl` without `swrCodePathBelowTop`, the walk
+      of a sample comes out different. The control counts walks that DIFFER
+      since 0.9.4; it used to count walks that lose the fixture's chain
+      (1 281 / 1 264 / 150 without `swrCodePath`, 759 without
+      `swrCodePathBelowTop`), which in mode `syscall` needs a sample inside
+      `SpinLeaf` and failed on a loaded machine when none of 1 500 landed
+      there. Both counts are in the log.
 - [x] **WOW64 context after a plain `SuspendThread`** (`Win32_PlainSuspendThread_GivesAContextAsGoodAsWow64SuspendThread`):
       3 000 samples each way of a thread that enters the kernel on every pass;
       all show the chain, none discarded.
@@ -3372,6 +3392,132 @@ on a real application; an x86 call of unknown effect that leaves a stale return
 address exactly in the slot a miscounted path names; a WOW64 thread suspended
 inside the few instructions of its 32-to-64-bit transition; two threads using
 one table at once (the lock is there, no test contends for it).
+
+## AJ. The call stack of a 32-bit target with routines that have no frame (0.9.4)
+
+`DebuggerTests\X86CallStackTests.pas`, fixture `TX86CallStackTests`: protocol-free
+(`TDebugSession` driven directly) except the last test, which goes through the
+adapter; plus one test in `McpE2ETests.pas`. Debuggee
+`DebuggerTests\TestTarget\FramelessStackSample.dpr` (both bitnesses, built by
+`build_frameless_fixture.bat`, which `build_target.bat` calls): a call chain
+that alternates routines WITH a frame (`KeeperOne`, `KeeperTwo`, `KeeperThree`,
+each holding a local `Token` of a different value) and routines dcc32 gives
+none (`Leaf`, in asm; `HopOne`; `HopThree` under `HopTwo`), a routine that
+removes its stack arguments (`Wide`, `ret 8`), and two that call into the
+system (`SystemHop` without a frame, `SystemKeeper` with one). Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "The walk is a seam; x86 unwinds each frame
+from its code". The tests run on both bitnesses, collect their failures, and
+write their totals to the worker's console log as `[X86CallStack] ...` lines.
+
+The oracle is the source's call chain and the 64-bit build of the same fixture,
+where dbghelp unwinds from the unwind data: the two builds must show the same
+chain at the same stop.
+
+Negative controls, three ways. (1) In each test: the same scenario with
+`TWin32Debugger.StopWalkRules` without `swrCodePath` -- the saved-EBP links with
+the prologue probe and the recovery pass, the walk of 0.9.3 -- which must NOT
+give the right answer (through the adapter and the MCP server: started with
+`X86_CODE_WALK=0`). (2) From outside: the whole class run with
+`X86_CODE_WALK=0` in the environment; all eight tests and the MCP one fail,
+each on the frame it is about. (3) The premise is read from the code: on x86 the
+routines the tests call "without a frame" do not begin with `push ebp`, the
+others do (`CheckWhichRoutinesHaveAFrame`).
+
+- [x] **The chain at every stop** (`Stops_InAndUnderRoutinesWithoutAFrame_ShowTheSourceChain_OnBothBitnesses`):
+      13 stops per bitness -- in the leaf without a frame, in a routine without
+      a frame after its callee returned, in one called by another without a
+      frame, in routines with a frame that have routines without one under
+      them, in a routine with `ret 8`. Each shows the chain the source says;
+      x86 and x64 agree stop for stop; the program runs to its end with exit
+      code 0. x86: 56 frames unwound from code, 26 from a link (two per stop:
+      the callers of the main block and of `BaseThreadInitThunk`, routines that
+      never return and so have no `ret` to follow the code to). Control: with
+      the links alone 9 of 13 stops show a wrong chain -- stopped in `Leaf`:
+      `Leaf < HopOne < KeeperTwo < HopThree <
+      KeeperThree < main` (`KeeperOne` and `HopTwo` lost); in `HopThree`:
+      `HopThree < main`; in `SystemHop`: `SystemHop` alone.
+- [x] **The registers of each frame** (`FrameRegisters_AreWhatTheThreadHasWhenItReturnsThere_OnBothBitnesses`):
+      from a stop in `Leaf` and from one in `Wide` the thread is returned out
+      of routine after routine with instruction-level step-outs, 7 times, to
+      the main block. At each landing the program counter and the stack
+      pointer are the ones the frame reported (x86: EBP as well), and what the
+      walk says of the frames further out is what it said from the leaf. The
+      return out of `Wide` proves the 8 bytes its `ret` removes are in the
+      caller's stack pointer. Control: with the links alone the step-out of
+      `Leaf` does not land in `KeeperOne`.
+- [x] **Locals and evaluation in each frame** (`LocalsAndEvaluation_InEachFrame_AreThatRoutinesOwn_OnBothBitnesses`):
+      stopped in `Leaf`. In the frames of `KeeperOne` (the caller of the
+      routine without a frame on top), `KeeperTwo` and `KeeperThree` (callers
+      of routines without a frame further down) the locals list `Token` =
+      1101 / 2202 / 3303 with the routine's own parameters, a string and a
+      Double, and the same names evaluate to the same values; `Token + Seed`
+      evaluates in `KeeperOne`. In the frames of the three `Hop`s no `Token`
+      is listed, `Token` does not evaluate, and the global `GSink` does.
+      Control: with the links alone `KeeperOne` is not on the stack.
+- [x] **A write in a recovered frame** (`SetVariable_InARecoveredFrame_WritesThatRoutinesLocal_OnBothBitnesses`):
+      stopped in `Leaf`, `Token` of `KeeperTwo` is set to 7777; the other two
+      keep their values, and `KeeperTwo` reads 7777 when the program gets back
+      to it. Control: with the links alone the stack under `Leaf` is not the
+      source's.
+- [x] **Step-out** (`StepOut_FromRoutinesWithoutAFrame_LandsInTheRealCaller_OnBothBitnesses`):
+      source-level step-outs from `Leaf` to the main block land, in order, in
+      `KeeperOne`, `HopOne`, `KeeperTwo`, `HopThree`, `HopTwo`, `KeeperThree`,
+      main. Control: with the links alone the first lands in `HopOne`.
+- [x] **Step into a line that calls the system** (`StepInto_ACallIntoTheSystem_ComesBackToTheLineBehindIt_OnBothBitnesses`):
+      the step finds no source in the import thunk and runs to the return
+      address of the call; it stops in the routine it started in, x86 where x64
+      does. Control: with the links alone the step from `SystemKeeper` stops
+      in the main block, 8 lines on, and the one from `SystemHop` does not stop
+      at all (the program runs to its end) -- found while writing the test, not
+      previously known.
+- [x] **A watchpoint on a local of the caller** (`DataBreakpoint_OnALocalOfTheCaller_StaysArmedInACalleeWithoutAFrame_OnBothBitnesses`):
+      armed on `Token` with the thread in `KeeperOne`; still armed at the stops
+      in `Leaf` (no frame), in `Wide` and back in `KeeperOne`, retired once
+      `KeeperOne` has returned. Control: with the links alone it is retired at
+      the stop in `Leaf`, "the stack frame that owned it has exited" -- found
+      while enumerating the consumers of the walk, not previously known.
+- [x] **Through the adapter** (`Dap_StackLocalsEvaluateSetVariableAndStepOut_ReachTheRecoveredFrames`):
+      both bitnesses, stopped in `Leaf`: `stackTrace` names the source's chain;
+      `scopes` + `variables` of the frames of `KeeperOne` and `KeeperTwo` show
+      their `Token`; `evaluate` with a `frameId` (`Token + Seed` in
+      `KeeperThree`); `setVariable` in `KeeperThree` changes that `Token` and
+      not `KeeperTwo`'s; `stepOut` lands in `KeeperOne`. Control: an adapter
+      started with `X86_CODE_WALK=0` shows no `KeeperOne`.
+- [x] **Through the MCP server** (`McpE2ETests.pas`,
+      `CallStack_Win32_UnderALeafWithoutAFrame_ShowsEveryCallerAndItsLocals`):
+      `get_call_stack` names `Leaf < KeeperOne < HopOne < KeeperTwo < HopThree <
+      HopTwo < KeeperThree`; `get_locals` with the `frameIndex` of `KeeperOne`;
+      `evaluate_expression` (`Token + Depth`) with that of `KeeperTwo`;
+      `step_out` lands in `KeeperOne`. Control: a server started with
+      `X86_CODE_WALK=0` shows no `KeeperOne`.
+
+Existing tests that cover the same walk and stayed as they were:
+`StackAcrossRtlCallback_KeepsTheCallerOnBothBitnesses` (the caller a link
+stepped over, now found by the code path first),
+`StoppedInCtorPreamble_StackStillReachesTheCallerOnBothBitnesses`,
+`Win32_CallStack_*`, `Win32_StepOut*`, the raw stack scan, the frame-selection
+and evaluation tests of both frontends.
+
+Changed in section AI by the same work (`SampleWalkTests.pas`): the x86
+comparisons with the engine's walk. That walk used to lose frames, and the
+tests required "every engine frame is in the sampling walk, in order" and "at
+least one walk has a frame the engine lacks". It is now built on the walker
+under test, so they require the two to be identical (at every stop, every
+single-stepped instruction, every random suspension, in the package fixtures)
+and take the saved-EBP links alone -- a table without `swrCodePath` over the
+same stacks -- as what must differ.
+
+Not covered: a real 32-bit application (the fixtures' stacks all reach the
+thread's start through code the walker can follow; `Hydra2SingleEXE.exe` was
+measured as a FILE only: of the addresses after its direct calls the code can
+be followed to a `ret` for 99.1 %, with every call on the way accounted for in
+95.6 %); the fallbacks behind the code path on a live stack (no fixture frame
+needs the prologue probe or the recovery pass any more, and none ends short of
+the thread's start, so the dbghelp tail is not reached either); a stale return
+address lying exactly in the slot a miscounted path names; the step-over that
+STARTS on an import thunk; `logStack` exception rules and nested-routine parent
+frames on a stack with routines without a frame (they read the same frames,
+and their existing tests pass unchanged).
 
 ## What the suite does NOT prove (2026-08-08)
 

@@ -55,6 +55,15 @@ type
     [Test] procedure Relaunch_AfterTerminate_Succeeds;
     [Test] procedure Evaluate_Object_IsExpandable;
     [Test] procedure Locals_FrameIndex_ReadsCallerFrame;
+    // A 32-bit stack with routines WITHOUT a frame on it, as an agent sees it.
+    // dcc32 gives a routine a frame only when it has something to address
+    // through EBP, and until 0.9.4 get_call_stack lost the caller of every
+    // routine without one: an agent asked "who called this" got a routine two
+    // levels up and could not read the real caller's locals at all. Fixture
+    // and engine-level proofs: X86CallStackTests.pas; this is the tool surface
+    // (get_call_stack, get_locals / evaluate_expression with frameIndex,
+    // step_out), with the saved-EBP links alone as the control.
+    [Test] procedure CallStack_Win32_UnderALeafWithoutAFrame_ShowsEveryCallerAndItsLocals;
     // The raw sweep as an AGENT sees it. What matters is not that it finds
     // things -- it is that every hit says it is a position and not a caller,
     // because an agent that mistakes one for a call chain will report a routine
@@ -3267,6 +3276,153 @@ function SnapshotIp(Snap: TJSONValue): string;
 begin
   Result := (((Snap as TJSONObject).GetValue('frames') as TJSONArray).Items[0] as TJSONObject)
     .GetValue<string>('address', '');
+end;
+
+procedure TMcpE2ETests.CallStack_Win32_UnderALeafWithoutAFrame_ShowsEveryCallerAndItsLocals;
+const
+  SAMPLE_SOURCE = 'FramelessStackSample.dpr';
+  // Leaf has no frame, nor have the three Hops; the Keepers have one each and
+  // a local Token of their own (1101, 2202, 3303).
+  ROUTINES: array[0..6] of string = ('Leaf', 'KeeperOne', 'HopOne', 'KeeperTwo', 'HopThree', 'HopTwo',
+    'KeeperThree');
+  WHOLE_CHAIN = 'Leaf < KeeperOne < HopOne < KeeperTwo < HopThree < HopTwo < KeeperThree';
+
+  // The fixture routine a frame's function names; '' for any other.
+  function RoutineOf(Frame: TJSONObject): string;
+  begin
+    var Name := Frame.GetValue<string>('function', '');
+    var Dot := Name.LastIndexOf('.');
+    if Dot >= 0 then
+      Name := Name.Substring(Dot + 1);
+    for var Routine in ROUTINES do
+      if SameText(Routine, Name) then
+        Exit(Routine);
+    Result := '';
+  end;
+
+  function ChainOf(Frames: TJSONArray): string;
+  begin
+    Result := '';
+    for var I := 0 to Frames.Count - 1 do begin
+      var Routine := RoutineOf(Frames.Items[I] as TJSONObject);
+      if Routine = '' then
+        Continue;
+      if Result <> '' then
+        Result := Result + ' < ';
+      Result := Result + Routine;
+    end;
+  end;
+
+  function IndexOf(Frames: TJSONArray; const Routine: string): Integer;
+  begin
+    for var I := 0 to Frames.Count - 1 do
+      if RoutineOf(Frames.Items[I] as TJSONObject) = Routine then
+        Exit(I);
+    Result := -1;
+  end;
+
+  // A server stopped in Leaf of the 32-bit fixture, and the stack it reports.
+  function StoppedInTheLeaf(C: TMcpTestClient): TJSONArray;
+  begin
+    var Line := MarkerLine(SAMPLE_SOURCE, 'FS_LEAF_32');
+    Assert.IsTrue(Line > 0, 'FS_LEAF_32 marker not found in ' + SAMPLE_SOURCE);
+    C.Call('initialize', nil).Free;
+    var LaunchArgs := TJSONObject.Create;
+    LaunchArgs.AddPair('program', TargetDir + 'Win32\Debug\FramelessStackSample.exe');
+    LaunchArgs.AddPair('sourceRoot', TargetDir);
+    C.CallTool('launch_debuggee', LaunchArgs).Free;
+    var BpArgs := TJSONObject.Create;
+    BpArgs.AddPair('sourceFile', SAMPLE_SOURCE);
+    BpArgs.AddPair('line', TJSONNumber.Create(Line));
+    C.CallTool('set_breakpoint', BpArgs).Free;
+    var Snap := C.CallTool('continue_and_wait', nil);
+    try
+      Assert.AreEqual('stopped', TJSONObject(Snap).GetValue<string>('state', ''),
+        'did not stop in Leaf: ' + Snap.ToJSON);
+    finally
+      Snap.Free;
+    end;
+    var Stack := C.CallTool('get_call_stack', nil);
+    if not (Stack is TJSONArray) then begin
+      var Text := Stack.ToJSON;
+      Stack.Free;
+      raise Exception.Create('get_call_stack did not return an array: ' + Text);
+    end;
+    Result := TJSONArray(Stack);
+  end;
+
+begin
+  var C := TMcpTestClient.Start(McpExe);
+  try
+    var Frames := StoppedInTheLeaf(C);
+    try
+      Assert.AreEqual(WHOLE_CHAIN, ChainOf(Frames), 'get_call_stack under Leaf: ' + Frames.ToJSON);
+
+      // The caller of the routine without a frame on top, and one further down.
+      var LocalsArgs := TJSONObject.Create;
+      LocalsArgs.AddPair('frameIndex', TJSONNumber.Create(IndexOf(Frames, 'KeeperOne')));
+      var Locals := C.CallTool('get_locals', LocalsArgs);
+      try
+        var Row: TJSONObject := nil;
+        Assert.IsTrue((Locals is TJSONArray) and McpFindRow(TJSONArray(Locals), 'Token', Row),
+          'get_locals in the frame of KeeperOne lists no Token: ' + Locals.ToJSON);
+        Assert.IsTrue(Row.GetValue<string>('value', '').StartsWith('1101'),
+          'Token of KeeperOne is not 1101: ' + Row.ToJSON);
+      finally
+        Locals.Free;
+      end;
+
+      var EvalArgs := TJSONObject.Create;
+      EvalArgs.AddPair('expression', 'Token + Depth');
+      EvalArgs.AddPair('frameIndex', TJSONNumber.Create(IndexOf(Frames, 'KeeperTwo')));
+      var Evaluated := C.CallTool('evaluate_expression', EvalArgs);
+      try
+        Assert.IsTrue((Evaluated is TJSONObject) and TJSONObject(Evaluated).GetValue<Boolean>('success', False) and
+          TJSONObject(Evaluated).GetValue<string>('value', '').StartsWith('2211'),
+          'Token + Depth in the frame of KeeperTwo is not 2211: ' + Evaluated.ToJSON);
+      finally
+        Evaluated.Free;
+      end;
+    finally
+      Frames.Free;
+    end;
+
+    // Out of the leaf, into the routine that called it.
+    var After := C.CallTool('step_out', nil);
+    try
+      Assert.AreEqual('stopped', (After as TJSONObject).GetValue<string>('state', ''),
+        'step_out of Leaf did not stop: ' + After.ToJSON);
+      Assert.IsTrue(SnapshotFunction(After).EndsWith('KeeperOne', True),
+        'step_out of Leaf landed in "' + SnapshotFunction(After) + '", not in KeeperOne');
+    finally
+      After.Free;
+    end;
+    C.CallTool('terminate_debuggee', nil).Free;
+  finally
+    C.Free;
+  end;
+
+  // Negative control: a server started with X86_CODE_WALK=0 follows the
+  // saved-EBP links, and the caller of the leaf is in none. The variable is
+  // this process's, inherited by the server, and put back at once.
+  SetEnvironmentVariable('X86_CODE_WALK', '0');
+  try
+    var Bare := TMcpTestClient.Start(McpExe);
+    try
+      var Frames := StoppedInTheLeaf(Bare);
+      try
+        Assert.IsTrue(IndexOf(Frames, 'KeeperOne') < 0,
+          'negative control: with X86_CODE_WALK=0 get_call_stack still shows KeeperOne: ' + ChainOf(Frames));
+      finally
+        Frames.Free;
+      end;
+      Bare.CallTool('terminate_debuggee', nil).Free;
+    finally
+      Bare.Free;
+    end;
+  finally
+    SetEnvironmentVariable('X86_CODE_WALK', nil);
+  end;
 end;
 
 procedure RunStepIntoInstructionAdvancesOneInstructionSameLine(const RootDir, Bitness: string);
