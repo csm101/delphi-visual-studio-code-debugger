@@ -150,8 +150,9 @@ type
   // a partial list is indistinguishable from a short one: without the flag, a
   // caller cannot tell "this module has three units" from "three so far".
   ISourceFileListProvider = interface
-    // NEXT FREE SUFFIX IS 0016 (0014 and 0015 went to ILineRecordProvider and
-    // IRoutineRangeProvider below). Reusing one is silent and catastrophic: this
+    // NEXT FREE SUFFIX IS 0017 (0014 and 0015 went to ILineRecordProvider and
+    // IRoutineRangeProvider below, 0016 to ICodeMapWindowProvider). Reusing one
+    // is silent and catastrophic: this
     // interface first shipped with 0011, already held by IThreadLocalNameProvider,
     // and `Supports` handed out that vtable instead -- so every evaluation that
     // asked whether a name was thread-local called SourceFileList and wrote its
@@ -248,6 +249,46 @@ type
     /// everything (for example an index that is still building).</param>
     /// <returns>The ranges; empty when the provider has no routine information.</returns>
     function RoutineRanges(out Complete: Boolean): TArray<TRoutineRange>;
+  end;
+
+  /// <summary>Optional: a provider that can answer for a small PART of its
+  /// line and routine tables exactly what <c>ILineRecordProvider</c> and
+  /// <c>IRoutineRangeProvider</c> answer for the whole, without building the
+  /// whole. What a question about ONE address needs (a breakpoint to be
+  /// judged) then costs what that routine costs, not what the module costs
+  /// (<c>TModuleCodeMap.BuildAround</c>).</summary>
+  /// <remarks>Every address is in the provider's own RVA space, as in the two
+  /// whole-table interfaces. An answer must agree with theirs record for
+  /// record: the same rows, the same order, the same row among those that
+  /// share a start address.</remarks>
+  ICodeMapWindowProvider = interface
+    ['{2F5A6C01-1111-4A42-8C3D-53ABAABB0016}']
+    /// <summary>The routine with the nearest start at or below an address --
+    /// the row <c>RoutineRanges</c> reports for that start -- and the start of
+    /// the row that follows it there.</summary>
+    /// <param name="Rva">Any address.</param>
+    /// <param name="Routine">The routine; its range may end below <c>Rva</c>.</param>
+    /// <param name="HasNext">Whether a routine starts above it.</param>
+    /// <param name="NextStart">That routine's start.</param>
+    /// <returns>False when every routine starts above the address.</returns>
+    function RoutineAtOrBelow(Rva: UInt64; out Routine: TRoutineRange;
+      out HasNext: Boolean; out NextStart: UInt64): Boolean;
+    /// <summary>The rows of <c>LineRecordTable.Records</c> whose address lies
+    /// in a range, in the same order, with the same <c>FileIndex</c> and
+    /// <c>Line</c>. <c>UnitIndex</c> is -1: the unit of a record is not
+    /// worked out for a part.</summary>
+    /// <param name="LoRva">First address of the range.</param>
+    /// <param name="HiRva">One past its last address.</param>
+    /// <returns>The records; empty when the range holds none.</returns>
+    function LineRecordsIn(LoRva, HiRva: UInt64): TArray<TLineRecord>;
+    /// <summary>Number of entries of <c>LineRecordTable.Files</c>: what a
+    /// record's <c>FileIndex</c> is valid against.</summary>
+    function LineRecordFileCount: Integer;
+    /// <summary>The rows of <c>RoutineRanges</c> whose name contains a text
+    /// (case-sensitive), in the same order.</summary>
+    /// <param name="Fragment">The text; not empty.</param>
+    /// <returns>The ranges.</returns>
+    function RoutinesNamedLike(const Fragment: string): TArray<TRoutineRange>;
   end;
 
   // Optional: a provider that builds its name/symbol index on a background

@@ -83,6 +83,7 @@ type
     [Test] procedure FinallyBlockRunOnlyByAnException_Stops_InTheExecutableAndInAPackage;
     [Test] procedure HitCondition_OnALineWithACopy_CountsPassesThroughTheLine;
     [Test] procedure SecondProviderNamingTheCopy_DoesNotGiveTheLineASecondRecord;
+    [Test] procedure EndOfARoutineWithAnImplicitFinally_StopsWhereTheCompilerPutItsLine;
 
     // --- 4. the byte under a running thread ---
     [Test] procedure Rearm_TwoLogpointsOnTwoThreads_BothLogEveryPass;
@@ -102,6 +103,17 @@ type
     // --- 6. a unit's final end. ---
     [Test] procedure FinalEndOfAUnit_OnBytesThatDecode_IsRefused;
     [Test] procedure FinalEndOfAUnit_Synthetic_OnlyTheLastLineOfTheUnitsOwnFileOutsideEveryRoutine;
+
+    // --- 7. what a stop shows where the frame is not at rbp (x64) ---
+    [Test] procedure RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation;
+    [Test] procedure StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals;
+
+    // --- 8. a module mapped below the executable ---
+    [Test] procedure StopInAModuleMappedBelowTheExecutable_HasItsSourceLine;
+
+    // --- 9. the first breakpoint does not build the module's whole code map ---
+    [Test] procedure FirstQuestionAboutARoutine_BuildsItsPartOfTheMap_NotTheWholeMap;
+    [Test] procedure PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures;
   end;
 
 implementation
@@ -109,7 +121,7 @@ implementation
 uses
   Winapi.Windows, System.IOUtils,
   DebugTarget, DebugInfoTypes, DebugSessionTypes, DebugSession, ModuleSymbolLoader,
-  TD32FileReader, CodeMap, Disassembler, ZydisDisassembler, PeImageFile,
+  TD32FileReader, MapFileReader, CodeMap, Disassembler, ZydisDisassembler, PeImageFile,
   RoutineAnalysis, LiveCodeAnalysis;
 
 const
@@ -2248,6 +2260,580 @@ begin
   finally
     Map.Free;
   end;
+end;
+
+procedure TBreakpointPlacementTests.EndOfARoutineWithAnImplicitFinally_StopsWhereTheCompilerPutItsLine;
+// The cleanup of a managed local is a finally block the compiler writes; its
+// source line is the routine's `end;`. ImplicitFinally runs twice: once to its
+// end, once left by an exception.
+//
+// One stop on both bitnesses: on the path that reaches `end;`. dcc64 emits the
+// cleanup a second time as a funclet WITHOUT a line record, and by decision no
+// breakpoint is derived for it (docs/DAP_DEBUGGER_ARCHITECTURE.md,
+// "Breakpoints": nothing in the debug information ties that funclet to the
+// line, and what runs there is not a statement of the user's). On x86 the
+// exception path does not pass through the first byte of the line's record
+// either. Measured, not assumed: the first version of this test expected two
+// stops on x86, because dcc32 emits a finally block once. It pins both, so
+// that a change of either is a decision and not an accident.
+const
+  EXPECTED: array[Boolean] of Integer = (1, 1);
+begin
+  var EndLine := MarkerLine(SAMPLE_SOURCE, 'BS_IMPLICIT_END');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Ended: Boolean;
+    var Stops := StopsOfARun(Binary, SAMPLE_SOURCE, [EndLine], Ended);
+    Check(CountOnLine(Stops, EndLine) = EXPECTED[Is64],
+      Format('%s: the `end;` of ImplicitFinally stopped %d time(s), expected %d (%s)',
+        [Binary.Caption, CountOnLine(Stops, EndLine), EXPECTED[Is64], DescribeStops(Stops)]));
+    Check(Length(Stops) = CountOnLine(Stops, EndLine), Binary.Caption + ': stopped elsewhere as well: ' +
+      DescribeStops(Stops));
+    Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    CheckTheProgramComputedTheSame(Binary.Caption, Is64);
+  end;
+  AssertNoProblems;
+end;
+
+{ 7. what a stop shows where the frame is not at rbp }
+
+// The value of an expression in a frame of the current stop, as text; the
+// error text in angle brackets when it does not evaluate. FrameIndex -1 names
+// no frame.
+function ValueIn(Session: TDebugSession; const Expr: string; FrameIndex: Integer = -1): string;
+begin
+  var Value: TSessionEvalResult;
+  if FrameIndex < 0 then
+    Value := Session.Evaluate(Expr)
+  else
+    Value := Session.EvaluateForFrame(Expr, FrameIndex);
+  Result := Value.Value;
+  // An integer is shown with its hexadecimal form behind it: `3  (0x3)`.
+  var Decoration := Result.IndexOf('  (');
+  if Decoration > 0 then
+    Result := Result.Substring(0, Decoration);
+  if not Value.Success then
+    Result := '<' + Value.ErrorText + '>';
+end;
+
+procedure TBreakpointPlacementTests.RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation;
+// On x64 `Recurse` has no frame pointer: its prologue is `sub rsp, 28h` and
+// its parameter is addressed through rsp. Read at "rbp + offset" it was read
+// out of the frame of RunRecurse, whose rbp the register still holds: the same
+// wrong value at every depth, and in every frame of the call stack. Each
+// activation must show its own.
+const
+  DEPTH = 3;   // RECURSE_DEPTH in the fixture
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Session := StoppedAtEntryWith(Binary, SAMPLE_SOURCE, [MarkerLine(SAMPLE_SOURCE, 'BS_RECURSE_IF')],
+      '-recurse');
+    try
+      var Reached := 0;
+      for var Expected := DEPTH downto 0 do begin
+        Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.State <> dsStopped then
+          Break;
+        Inc(Reached);
+        Check(ValueIn(Session, 'Depth') = IntToStr(Expected),
+          Format('%s: in the activation with Depth = %d, Depth reads %s',
+            [Binary.Caption, Expected, ValueIn(Session, 'Depth')]));
+      end;
+      Check(Reached = DEPTH + 1, Format('%s: stopped %d time(s) in Recurse instead of %d: %s',
+        [Binary.Caption, Reached, DEPTH + 1, HowItEnded]));
+      // The innermost stop: every activation above it is a frame of the stack,
+      // and each has a Depth of its own.
+      if Session.State = dsStopped then begin
+        var Activation := 0;
+        for var Frame in Session.GetCallStack do begin
+          if not Frame.FunctionName.EndsWith('Recurse') or Frame.FunctionName.EndsWith('RunRecurse') then
+            Continue;
+          Check(ValueIn(Session, 'Depth', Frame.Index) = IntToStr(Activation),
+            Format('%s: in frame %d, the activation with Depth = %d, Depth reads %s',
+              [Binary.Caption, Frame.Index, Activation, ValueIn(Session, 'Depth', Frame.Index)]));
+          Inc(Activation);
+        end;
+        Check(Activation = DEPTH + 1, Format('%s: %d frame(s) of Recurse on the stack instead of %d',
+          [Binary.Caption, Activation, DEPTH + 1]));
+      end;
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointPlacementTests.StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals;
+// `BreakpointSample -locals` runs through the frames whose locals are not at
+// rbp on x64, and at each stop the debugger must show what the routine's own
+// statements see:
+//
+//   * a routine without a frame pointer (FramelessTwo), stopped in it and seen
+//     as the caller of a routine stopped in;
+//   * a finally block run as a funclet, at its first line -- its frame is in
+//     rdx there -- behind a call inside the block -- the funclet keeps it in
+//     rbx across the call -- and as the CALLER of a routine stopped in;
+//   * funclets of a routine that recurses, where the frame of an inner
+//     activation is still on the stack below the one being unwound.
+//
+// The same stops on x86, where none of this is special: dcc32 gives every one
+// of these routines a frame and runs a finally block in it.
+type
+  TExpectedValue = record
+    Frame: Integer;      // -1: the stopped frame; else an index into the stack
+    Expr:  string;
+    Value: string;
+  end;
+  TExpectedStop = record
+    Marker: string;
+    Values: TArray<TExpectedValue>;
+  end;
+
+  function Here(const Expr, Value: string): TExpectedValue;
+  begin
+    Result.Frame := -1;
+    Result.Expr  := Expr;
+    Result.Value := Value;
+  end;
+
+  function InCaller(const Expr, Value: string): TExpectedValue;
+  begin
+    Result.Frame := 1;
+    Result.Expr  := Expr;
+    Result.Value := Value;
+  end;
+
+  function Stop(const Marker: string; const Values: TArray<TExpectedValue>): TExpectedStop;
+  begin
+    Result.Marker := Marker;
+    Result.Values := Values;
+  end;
+
+begin
+  // In program order. The values are the ones RunLocals passes and computes.
+  var Expected: TArray<TExpectedStop> := [
+    Stop('BS_FRAMELESS_TWO',       [Here('First', '5'), Here('Second', '10'),
+                                    InCaller('Left', '5'), InCaller('Right', '10'), InCaller('Seed', '1')]),
+    Stop('BS_NOTE_VALUE',          [InCaller('First', '5'), InCaller('Second', '10')]),
+    // FinallyWithLocals(False, 1): the block runs in the routine's body.
+    Stop('BS_FUNCLET_FIRST',       [Here('Before', '101'), Here('After', '201'), Here('Seed', '1'),
+                                    Here('Fail', 'False')]),
+    Stop('BS_NOTE_VALUE',          [InCaller('After', '201'), InCaller('Seed', '1')]),
+    Stop('BS_FUNCLET_AFTER_CALL',  [Here('Before', '101'), Here('After', '201'), Here('Seed', '1')]),
+    // FinallyWithLocals(True, 2): on x64 the block runs as a funclet.
+    Stop('BS_FUNCLET_FIRST',       [Here('Before', '102'), Here('After', '202'), Here('Seed', '2'),
+                                    Here('Fail', 'True')]),
+    Stop('BS_NOTE_VALUE',          [InCaller('After', '202'), InCaller('Seed', '2')]),
+    Stop('BS_FUNCLET_AFTER_CALL',  [Here('Before', '102'), Here('After', '202'), Here('Seed', '2')]),
+    // FinallyRecursing(2): three activations, each unwound through its block.
+    Stop('BS_FUNCLET_RECURSING',   [Here('Level', '0'), Here('Mine', '1')]),
+    Stop('BS_FUNCLET_RECURSING',   [Here('Level', '1'), Here('Mine', '11')]),
+    Stop('BS_FUNCLET_RECURSING',   [Here('Level', '2'), Here('Mine', '21')])];
+
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Lines: TArray<Integer> := nil;
+    for var Marker in ['BS_FRAMELESS_TWO', 'BS_NOTE_VALUE', 'BS_FUNCLET_FIRST', 'BS_FUNCLET_AFTER_CALL',
+                       'BS_FUNCLET_RECURSING'] do
+      Lines := Lines + [MarkerLine(SAMPLE_SOURCE, Marker)];
+    var Session := StoppedAtEntryWith(Binary, SAMPLE_SOURCE, Lines, '-locals');
+    try
+      var Reached := 0;
+      for var Wanted in Expected do begin
+        Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.State <> dsStopped then
+          Break;
+        Inc(Reached);
+        var Where := Format('%s, stop %d (%s)', [Binary.Caption, Reached, Wanted.Marker]);
+        var Line := CurrentStop(Session).Line;
+        Check(Line = MarkerLine(SAMPLE_SOURCE, Wanted.Marker), Format('%s: stopped at line %d', [Where, Line]));
+        for var Value in Wanted.Values do begin
+          var Got := ValueIn(Session, Value.Expr, Value.Frame);
+          var FrameText := 'the stopped frame';
+          if Value.Frame >= 0 then
+            FrameText := 'frame ' + IntToStr(Value.Frame);
+          Check(Got = Value.Value, Format('%s: %s in %s reads %s, the program has %s',
+            [Where, Value.Expr, FrameText, Got, Value.Value]));
+        end;
+      end;
+      Check(Reached = Length(Expected), Format('%s: %d stop(s) instead of %d: %s',
+        [Binary.Caption, Reached, Length(Expected), HowItEnded]));
+      var Ended: Boolean;
+      var More := RunToTheEnd(Session, Ended);
+      Check(Length(More) = 0, Binary.Caption + ': stopped again after the last expected stop: ' + DescribeStops(More));
+      Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 8. a module mapped below the executable }
+
+procedure TBreakpointPlacementTests.StopInAModuleMappedBelowTheExecutable_HasItsSourceLine;
+// LowModuleSample.exe has a fixed base high in the address space and loads
+// BreakpointSampleLib.dll, whose fixed base is under it: the DLL's code has
+// addresses BELOW the main image's base. The debugger's addresses are relative
+// to that base and wrap for such a module; the conversion from an address
+// answered 0 instead, and a stop in the DLL had no source line, no routine
+// name and no line to step from.
+const
+  HOST_NAME   = 'LowModuleSample';
+  HOST_SOURCE = 'LowModuleSample.dpr';
+  LIB_MODULE  = 'breakpointsamplelib.dll';
+begin
+  var LibSource := TargetDir + LIB_SOURCE;
+  var BlockLine := LineContaining(LibSource, '{BP:BSL_FINALLY_BLOCK}');
+  var FirstLine := LineContaining(LibSource, '{BP:BSL_FINALLY_BEFORE}');
+  Assert.IsTrue((BlockLine > 0) and (FirstLine > 0), 'the markers of BreakpointSampleLib were not found');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(HOST_NAME, Is64);
+    var Session := LaunchTarget(Binary, False);
+    try
+      Session.SetBreakpoints(LIB_SOURCE, LineSpecs([BlockLine, FirstLine]));
+      Session.SetBreakpoints(HOST_SOURCE, LineSpecs([MarkerLine(HOST_SOURCE, 'LM_AFTER_CALL')]));
+      var InTheLibrary := 0;
+      var BlockStops := 0;
+      var Stepped := False;
+      var AfterTheCall := False;
+      for var Round := 0 to MAX_STOPS do begin
+        if Session.State = dsStopped then
+          Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.HasExited or (Session.State <> dsStopped) then
+          Break;
+        var Frames := Session.GetCallStack;
+        if Length(Frames) = 0 then
+          Continue;
+        var Stop := CurrentStop(Session);
+        if not SameText(Frames[0].ModuleName, LIB_MODULE) then begin
+          AfterTheCall := AfterTheCall or (Stop.Line = MarkerLine(HOST_SOURCE, 'LM_AFTER_CALL'));
+          Continue;
+        end;
+        Inc(InTheLibrary);
+        // The scenario is the one it is named after.
+        Check(Frames[0].IP < Session.Debugger.ImageBase,
+          Format('%s: the library is at $%x, not below the executable at $%x', [Binary.Caption, Frames[0].IP,
+            Session.Debugger.ImageBase]));
+        Check((Stop.Line = BlockLine) or (Stop.Line = FirstLine),
+          Format('%s: a stop in the library at $%x is reported at line %d (the breakpoints are on %d and %d)',
+            [Binary.Caption, Frames[0].IP, Stop.Line, FirstLine, BlockLine]));
+        Check(Frames[0].FunctionName <> '', Format('%s: the frame at $%x in the library has no routine name',
+          [Binary.Caption, Frames[0].IP]));
+        if Stop.Line = BlockLine then
+          Inc(BlockStops);
+        // A step needs the line it starts on as well as the one it lands on:
+        // from the first statement of LibFinally to a line between it and the
+        // finally block.
+        if (Stop.Line = FirstLine) and not Stepped then begin
+          Stepped := True;
+          Session.StepOver;
+          PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+          var SteppedTo := 0;
+          if Session.State = dsStopped then
+            SteppedTo := CurrentStop(Session).Line;
+          Check((SteppedTo > FirstLine) and (SteppedTo < BlockLine),
+            Format('%s: a step over in the library from line %d landed on line %d', [Binary.Caption, FirstLine,
+              SteppedTo]));
+        end;
+      end;
+      Check(Stepped, Binary.Caption + ': never stopped on the first line of LibFinally');
+      Check(InTheLibrary > 0, Binary.Caption + ': never stopped in the library: ' + HowItEnded);
+      // Two passes through the finally block: one plain, one for an exception.
+      Check(BlockStops = 2, Format('%s: the finally block of the library stopped %d time(s) for two passes',
+        [Binary.Caption, BlockStops]));
+      Check(AfterTheCall, Binary.Caption + ': the breakpoint behind the call into the library did not stop');
+      Check(Session.HasExited and GExit.Exited and (GExit.Code = 0),
+        Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 9. the first breakpoint does not build the module's whole code map }
+
+type
+  // A TD32 reader behind a counter: how often the WHOLE tables are asked for,
+  // and how often a part of them.
+  TCountingProvider = class(TInterfacedObject, ILineRecordProvider, IRoutineRangeProvider,
+    ICodeMapWindowProvider)
+  public
+    Inner:      TTD32FileReader;
+    WholeCalls: Integer;
+    PartCalls:  Integer;
+    function LineRecordTable(out Complete: Boolean): TLineRecordTable;
+    function RoutineRanges(out Complete: Boolean): TArray<TRoutineRange>;
+    function RoutineAtOrBelow(Rva: UInt64; out Routine: TRoutineRange; out HasNext: Boolean;
+      out NextStart: UInt64): Boolean;
+    function LineRecordsIn(LoRva, HiRva: UInt64): TArray<TLineRecord>;
+    function LineRecordFileCount: Integer;
+    function RoutinesNamedLike(const Fragment: string): TArray<TRoutineRange>;
+  end;
+
+function TCountingProvider.LineRecordTable(out Complete: Boolean): TLineRecordTable;
+begin
+  Inc(WholeCalls);
+  Result := Inner.LineRecordTable(Complete);
+end;
+
+function TCountingProvider.RoutineRanges(out Complete: Boolean): TArray<TRoutineRange>;
+begin
+  Inc(WholeCalls);
+  Result := Inner.RoutineRanges(Complete);
+end;
+
+function TCountingProvider.RoutineAtOrBelow(Rva: UInt64; out Routine: TRoutineRange; out HasNext: Boolean;
+  out NextStart: UInt64): Boolean;
+begin
+  Inc(PartCalls);
+  Result := Inner.RoutineAtOrBelow(Rva, Routine, HasNext, NextStart);
+end;
+
+function TCountingProvider.LineRecordsIn(LoRva, HiRva: UInt64): TArray<TLineRecord>;
+begin
+  Inc(PartCalls);
+  Result := Inner.LineRecordsIn(LoRva, HiRva);
+end;
+
+function TCountingProvider.LineRecordFileCount: Integer;
+begin
+  Result := Inner.LineRecordFileCount;
+end;
+
+function TCountingProvider.RoutinesNamedLike(const Fragment: string): TArray<TRoutineRange>;
+begin
+  Result := Inner.RoutinesNamedLike(Fragment);
+end;
+
+// A lookup that knows one module: the image read as a file.
+function OneModuleLookup(const Name: string; Base, Size: UInt64; const Providers: TArray<IInterface>): TLiveModuleLookup;
+begin
+  Result :=
+    function(VA: UInt64; out Info: TLiveModuleInfo): Boolean
+    begin
+      Info := Default(TLiveModuleInfo);
+      Result := (VA >= Base) and (VA - Base < Size);
+      if not Result then
+        Exit;
+      Info.Name      := Name;
+      Info.Base      := Base;
+      Info.Size      := Size;
+      Info.Providers := Providers;
+    end;
+end;
+
+procedure TBreakpointPlacementTests.FirstQuestionAboutARoutine_BuildsItsPartOfTheMap_NotTheWholeMap;
+// The first source breakpoint in a module used to build the module's whole
+// code map, on the thread that dispatches debug events: half a second and
+// 100 MB on a large image. What a breakpoint asks is about ONE routine, and
+// the answer is now worked out from that routine's part of the tables. The
+// whole tables are read when a question needs them, and only then: an address
+// outside every routine, or every record of the module (line probes).
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    Assert.IsTrue(FileExists(Binary.Exe), Binary.Caption + ': fixture missing');
+    var Image := TPeImageFile.Create(Binary.Exe);
+    var Reader := TTD32FileReader.Create;
+    var KeepReader: IInterface := Reader;
+    Reader.LoadFromFile(Binary.Exe);
+    var Provider := TCountingProvider.Create;
+    var KeepProvider: IInterface := Provider;
+    Provider.Inner := Reader;
+    var Base := Image.ImageBase;
+    var Analysis := TLiveCodeAnalysis.Create(Image.Read,
+      OneModuleLookup('BreakpointSample.exe', Base, Image.SizeOfImage, [KeepProvider]));
+    try
+      Analysis.ZydisDllPath := ResolveZydisDllPathForThisExe;
+      var First, Second: UInt64;
+      Assert.IsTrue(Reader.SourceLineToRva(SAMPLE_SOURCE, MarkerLine(SAMPLE_SOURCE, 'BS_SHARED_FIRST'), First) and
+        Reader.SourceLineToRva(SAMPLE_SOURCE, MarkerLine(SAMPLE_SOURCE, 'BS_FINALLY_BLOCK'), Second),
+        Binary.Caption + ': the marker lines have no address');
+
+      // Two breakpoints in two routines: verdicts, and the copies of a line.
+      var Reason: string;
+      Check(Analysis.JudgeAddress(Base + First, Reason) = pvPlant, Binary.Caption + ': the first address is not planted');
+      Check(Analysis.JudgeAddress(Base + Second, Reason) = pvPlant, Binary.Caption + ': the second address is not planted');
+      var Copies := Analysis.CopiesOf(Base + Second);
+      // Not vacuous: on x64 the finally block has its copy in the funclet.
+      Check((Length(Copies) = 1) = Is64, Format('%s: the line in the finally block has %d copies',
+        [Binary.Caption, Length(Copies)]));
+      Check(Provider.WholeCalls = 0, Format('%s: the whole tables of the provider were asked for %d time(s) to ' +
+        'judge two addresses inside routines: the first breakpoint built the module''s whole code map',
+        [Binary.Caption, Provider.WholeCalls]));
+      Check(Provider.PartCalls > 0, Binary.Caption + ': no part of the tables was asked for either: the test shows nothing');
+      var Built := Analysis.Stats;
+      Check((Length(Built) = 1) and (not Built[0].WholeMapBuilt) and (Built[0].AnswersFromAPart = 2),
+        Binary.Caption + ': the module is not held as one answered routine by routine');
+
+      // Every record of the module, as a line-probe request asks: that is a
+      // question for the whole map, which is built now.
+      var Confirmed: TArray<Cardinal>;
+      var Tally: TConfirmedLineTally;
+      var WhyNot: string;
+      Check(Analysis.ConfirmedLineRecords(Base, nil, True, Confirmed, Tally, WhyNot) and (Tally.Confirmed > 100),
+        Format('%s: the records of the whole module were not confirmed (%d, "%s")',
+          [Binary.Caption, Tally.Confirmed, WhyNot]));
+      Check(Provider.WholeCalls > 0, Binary.Caption + ': the whole module was swept without its whole tables');
+      Built := Analysis.Stats;
+      Check((Length(Built) = 1) and Built[0].WholeMapBuilt and (Built[0].LineCount > 100),
+        Binary.Caption + ': the whole map is not held after a question that needs it');
+      // What was answered from a part is answered the same from the whole map.
+      Check(Analysis.JudgeAddress(Base + First, Reason) = pvPlant, Binary.Caption + ': the verdict changed');
+    finally
+      Analysis.Free;
+      KeepProvider := nil;
+      KeepReader := nil;
+      Image.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointPlacementTests.PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures;
+// The proof that nothing changed: for every line record of every fixture --
+// and for the byte behind each, an address that is usually not a record -- the
+// verdict, the plant decision with its reason and the copies of the line are
+// worked out twice, from the routine's part of the map and from the whole
+// map, and compared. On x86 with the MAP as second routine provider as well,
+// which is what a session has. An address the part cannot answer for (outside
+// every routine of the provider) goes to the whole map in both, and is
+// compared all the same.
+type
+  TFixture = record
+    Path:    string;
+    WithMap: Boolean;
+  end;
+var
+  Differences, Compared, FromAPart, FromTheWhole: Integer;
+
+  function Describe(Known: Boolean; const Line: TRoutineLine): string;
+  begin
+    if not Known then
+      Exit('no analysis');
+    Result := Format('%d/%s, block end $%x (%d)', [Ord(Line.Verdict), LineVerdictReasonText(Line.Reason),
+      Line.BlockEndRva, Ord(Line.BlockEnd)]);
+  end;
+
+  procedure CompareAt(const Caption: string; ByParts, ByWhole: TLiveCodeAnalysis; VA: UInt64; WithCopies: Boolean);
+  begin
+    Inc(Compared);
+    var PartLine, WholeLine: TRoutineLine;
+    var PartKnown := ByParts.TryAnalyzeAddress(VA, PartLine);
+    var WholeKnown := ByWhole.TryAnalyzeAddress(VA, WholeLine);
+    var PartReason, WholeReason: string;
+    var PartPlant := ByParts.JudgeAddress(VA, PartReason);
+    var WholePlant := ByWhole.JudgeAddress(VA, WholeReason);
+    var PartCopies := '';
+    var WholeCopies := '';
+    if WithCopies then begin
+      for var Copy in ByParts.CopiesOf(VA) do
+        PartCopies := PartCopies + IntToHex(Copy, 8) + ' ';
+      for var Copy in ByWhole.CopiesOf(VA) do
+        WholeCopies := WholeCopies + IntToHex(Copy, 8) + ' ';
+    end;
+    var Same := (Describe(PartKnown, PartLine) = Describe(WholeKnown, WholeLine)) and (PartPlant = WholePlant) and
+      (PartReason = WholeReason) and (PartCopies = WholeCopies);
+    if Same then
+      Exit;
+    Inc(Differences);
+    if Differences <= 10 then
+      Check(False, Format('%s, $%x: from the part "%s" / plant %d "%s" / copies "%s"; from the whole map "%s" / ' +
+        'plant %d "%s" / copies "%s"', [Caption, VA, Describe(PartKnown, PartLine), Ord(PartPlant), PartReason,
+        PartCopies, Describe(WholeKnown, WholeLine), Ord(WholePlant), WholeReason, WholeCopies]));
+  end;
+
+  procedure CompareFixture(const Fixture: TFixture);
+  begin
+    var Caption := ExtractFileName(ExtractFileDir(ExtractFileDir(Fixture.Path))) + '\' + ExtractFileName(Fixture.Path);
+    if Fixture.WithMap then
+      Caption := Caption + ' with its MAP';
+    Assert.IsTrue(FileExists(Fixture.Path), 'fixture missing: ' + Fixture.Path);
+    var Image := TPeImageFile.Create(Fixture.Path);
+    var Reader := TTD32FileReader.Create;
+    var KeepReader: IInterface := Reader;
+    Reader.LoadFromFile(Fixture.Path);
+    var Providers: TArray<IInterface> := [KeepReader];
+    var MapReader: TMapFile := nil;
+    var KeepMap: IInterface := nil;
+    if Fixture.WithMap then begin
+      MapReader := TMapFile.Create;
+      KeepMap := MapReader;
+      MapReader.LoadFromFile(ChangeFileExt(Fixture.Path, '.map'), Image.ImageBase);
+      var Deadline := GetTickCount64 + 30000;
+      while MapReader.BackgroundIndexingPending and (GetTickCount64 < Deadline) do
+        Sleep(2);
+      Providers := Providers + [KeepMap];
+    end;
+    var Base := Image.ImageBase;
+    var Lookup := OneModuleLookup(ExtractFileName(Fixture.Path), Base, Image.SizeOfImage, Providers);
+    var ByParts := TLiveCodeAnalysis.Create(Image.Read, Lookup);
+    var ByWhole := TLiveCodeAnalysis.Create(Image.Read, Lookup);
+    try
+      ByParts.ZydisDllPath := ResolveZydisDllPathForThisExe;
+      // Also once the whole map is there: every address a part exists for.
+      ByParts.AlwaysTryAPart := True;
+      ByWhole.ZydisDllPath := ResolveZydisDllPathForThisExe;
+      ByWhole.BuildWholeMapsAtOnce := True;
+      var Complete: Boolean;
+      for var Rec in Reader.LineRecordTable(Complete).Records do begin
+        CompareAt(Caption, ByParts, ByWhole, Base + Rec.Rva, True);
+        CompareAt(Caption, ByParts, ByWhole, Base + Rec.Rva + 1, False);
+      end;
+      for var Item in ByParts.Stats do begin
+        Inc(FromAPart, Item.AnswersFromAPart);
+        Inc(FromTheWhole, Item.AnswersFromTheWholeMap);
+        Check(Item.AnswersFromAPart > Item.AnswersFromTheWholeMap, Format('%s: %d answers from a part, %d from the ' +
+          'whole map: the part is not what answers', [Caption, Item.AnswersFromAPart, Item.AnswersFromTheWholeMap]));
+      end;
+    finally
+      ByWhole.Free;
+      ByParts.Free;
+      KeepMap := nil;
+      KeepReader := nil;
+      Image.Free;
+    end;
+  end;
+
+  function Fixture(const Path: string; WithMap: Boolean): TFixture;
+  begin
+    Result.Path    := Path;
+    Result.WithMap := WithMap;
+  end;
+
+begin
+  Differences  := 0;
+  Compared     := 0;
+  FromAPart    := 0;
+  FromTheWhole := 0;
+  for var Bitness in ['Win32', 'Win64'] do begin
+    var Dir := TargetDir + Bitness + '\Debug\';
+    for var Name in ['BreakpointSample.exe', 'AnalysisSample.exe', 'ProfilerSample.exe', 'TestTarget.exe',
+                     'BreakpointSampleLib.dll'] do
+      CompareFixture(Fixture(Dir + Name, False));
+    // A package, whose language handler and RTL are reached through imports.
+    CompareFixture(Fixture(RepoRoot + 'DebuggerTests\TestHost\' + Bitness + '\Debug\TestSubject.bpl', False));
+  end;
+  // What a 32-bit session has: the MAP names the bodies of anonymous methods.
+  for var Name in ['BreakpointSample.exe', 'AnalysisSample.exe', 'TestTarget.exe'] do
+    CompareFixture(Fixture(TargetDir + 'Win32\Debug\' + Name, True));
+  Check(Differences = 0, Format('%d of %d addresses are answered differently from the part and from the whole map',
+    [Differences, Compared]));
+  // Not vacuous: thousands of addresses, nearly all answered from a part, and
+  // some that needed the whole map.
+  Check((Compared > 5000) and (FromAPart > 5000) and (FromTheWhole > 0),
+    Format('%d addresses compared, %d answered from a part, %d from the whole map: the comparison shows nothing',
+      [Compared, FromAPart, FromTheWhole]));
+  AssertNoProblems;
 end;
 
 initialization

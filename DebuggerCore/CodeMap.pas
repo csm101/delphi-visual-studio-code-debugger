@@ -137,6 +137,11 @@ type
     FSecondRoutineCount:  Integer;
     FSecondRoutinesRefused: Integer;
     FBuildMs:             Double;
+    FIsPart:              Boolean;
+    class function CreateEmpty(const ModuleName: string; RvaShift, ImageSize: UInt64): TModuleCodeMap; static;
+    function  ToProviderRva(Rva: Cardinal): UInt64;
+    procedure TakeLineRecords(const Records: TArray<TLineRecord>;
+      const UnitOfProviderUnit: TArray<Integer>);
     function  ToModuleRva(ProviderRva: UInt64; out Rva: Cardinal): Boolean;
     function  ToModuleEnd(ProviderEndRva: UInt64; StartRva: Cardinal): Cardinal;
     function  EffectiveEnd(RoutineIndex: Integer): Cardinal;
@@ -205,6 +210,56 @@ type
       RvaShift, ImageSize: UInt64;
       const Resolver: TCodeMapPathResolver = nil;
       const SecondRoutineProvider: IRoutineRangeProvider = nil): TModuleCodeMap; static;
+    /// <summary>Builds the PART of a module's code map that one address
+    /// needs: the routine whose range holds it, the start of the routine
+    /// behind that one, and the routine's line records -- each exactly as
+    /// <c>Build</c> would hold it. Costs two bisections and the routine's
+    /// records, whatever the size of the module.</summary>
+    /// <remarks>The result is a map of one routine (index 0; index 1, when
+    /// present, only marks where the next one starts). It has no file names,
+    /// no units, and none of the module's other records: only questions about
+    /// addresses inside routine 0 may be put to it.</remarks>
+    /// <param name="ModuleName">Name of the module, kept for reports.</param>
+    /// <param name="Provider">The provider of both tables.</param>
+    /// <param name="RvaShift">As for <c>Build</c>.</param>
+    /// <param name="ImageSize">As for <c>Build</c>.</param>
+    /// <param name="Rva">Module-relative address.</param>
+    /// <returns>The map, which the caller owns; nil when the whole map would
+    /// not put the address inside a routine of this provider, or when the
+    /// provider's answer is not one a part can be trusted for. The caller
+    /// then needs the whole map.</returns>
+    class function BuildAround(const ModuleName: string;
+      const Provider: ICodeMapWindowProvider; RvaShift, ImageSize: UInt64;
+      Rva: Cardinal): TModuleCodeMap; static;
+    /// <summary>The provider's line records in a module-relative range, as
+    /// <c>Build</c> would hold them (<c>RoutineIndex</c> and
+    /// <c>CodeLength</c> are not worked out).</summary>
+    /// <param name="Provider">The provider.</param>
+    /// <param name="RvaShift">As for <c>Build</c>.</param>
+    /// <param name="ImageSize">As for <c>Build</c>.</param>
+    /// <param name="LoRva">First address of the range.</param>
+    /// <param name="HiRva">One past its last address.</param>
+    /// <returns>The records, ascending.</returns>
+    class function LinesOfProviderIn(const Provider: ICodeMapWindowProvider;
+      RvaShift, ImageSize: UInt64; LoRva, HiRva: Cardinal): TArray<TCodeMapLine>; static;
+    /// <summary>The provider's routines whose name contains a text, as
+    /// <c>Build</c> would hold them.</summary>
+    /// <param name="Provider">The provider.</param>
+    /// <param name="RvaShift">As for <c>Build</c>.</param>
+    /// <param name="ImageSize">As for <c>Build</c>.</param>
+    /// <param name="Fragment">Text to look for, case-sensitive.</param>
+    /// <returns>The routines, sorted by start; no line records are linked.</returns>
+    class function RoutinesOfProviderNamedLike(const Provider: ICodeMapWindowProvider;
+      RvaShift, ImageSize: UInt64; const Fragment: string): TArray<TCodeMapRoutine>; static;
+    /// <summary>Name of the provider's routine whose range holds an address,
+    /// by the rule of <c>FindRoutine</c>.</summary>
+    /// <param name="Provider">The provider.</param>
+    /// <param name="RvaShift">As for <c>Build</c>.</param>
+    /// <param name="ImageSize">As for <c>Build</c>.</param>
+    /// <param name="Rva">Module-relative address.</param>
+    /// <returns>The name, or an empty string when no routine holds it.</returns>
+    class function RoutineNameOfProviderAt(const Provider: ICodeMapWindowProvider;
+      RvaShift, ImageSize: UInt64; Rva: Cardinal): string; static;
 
     /// <summary>Index of the line record AT an address.</summary>
     /// <param name="Rva">Module-relative address.</param>
@@ -302,6 +357,8 @@ type
     /// <summary>Wall time <c>Build</c> took, in milliseconds, including the
     /// providers' own enumeration.</summary>
     property BuildMs: Double read FBuildMs;
+    /// <summary>True for a map of one routine (<c>BuildAround</c>).</summary>
+    property IsPart: Boolean read FIsPart;
   end;
 
 implementation
@@ -528,14 +585,24 @@ begin
   for var I := 0 to High(Table.Units) do
     UnitOfProviderUnit[I] := InternUnit(UnitIds, Table.Units[I]);
 
-  SetLength(FLines, Length(Table.Records));
+  TakeLineRecords(Table.Records, UnitOfProviderUnit);
+end;
+
+procedure TModuleCodeMap.TakeLineRecords(const Records: TArray<TLineRecord>;
+  const UnitOfProviderUnit: TArray<Integer>);
+// The provider's records as this map holds them: module-relative, one per
+// address, in order; a record outside the image or without a valid file is
+// dropped and counted. One routine for the whole table and for a part of it
+// (BuildAround), so that the two cannot come to differ.
+begin
+  SetLength(FLines, Length(Records));
   var Count := 0;
   var InOrder := True;
-  for var I := 0 to High(Table.Records) do begin
+  for var I := 0 to High(Records) do begin
     var Rva: Cardinal;
-    var FileIndex := Table.Records[I].FileIndex;
+    var FileIndex := Records[I].FileIndex;
     if (FileIndex < 0) or (FileIndex >= Length(FFiles)) or
-       not ToModuleRva(Table.Records[I].Rva, Rva) then begin
+       not ToModuleRva(Records[I].Rva, Rva) then begin
       Inc(FDroppedLineCount);
       Continue;
     end;
@@ -543,11 +610,11 @@ begin
       InOrder := False;
     FLines[Count].Rva          := Rva;
     FLines[Count].CodeLength   := 0;
-    FLines[Count].Line         := Table.Records[I].Line;
+    FLines[Count].Line         := Records[I].Line;
     FLines[Count].FileIndex    := FileIndex;
     FLines[Count].RoutineIndex := -1;
     FLines[Count].UnitIndex    := -1;
-    var ProviderUnit := Table.Records[I].UnitIndex;
+    var ProviderUnit := Records[I].UnitIndex;
     if (ProviderUnit >= 0) and (ProviderUnit < Length(UnitOfProviderUnit)) then
       FLines[Count].UnitIndex := UnitOfProviderUnit[ProviderUnit];
     Inc(Count);
@@ -555,6 +622,159 @@ begin
   SetLength(FLines, Count);
   if not InOrder then
     SortLinesByRva;
+end;
+
+function TModuleCodeMap.ToProviderRva(Rva: Cardinal): UInt64;
+// The reverse of ToModuleRva, with the same wrap-around.
+begin
+  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  Result := UInt64(Rva) + FRvaShift;
+  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+end;
+
+class function TModuleCodeMap.CreateEmpty(const ModuleName: string;
+  RvaShift, ImageSize: UInt64): TModuleCodeMap;
+begin
+  Result := TModuleCodeMap.Create;
+  Result.FModuleName := ModuleName;
+  Result.FRvaShift   := RvaShift;
+  Result.FLimit      := MAX_IMAGE_SPAN;
+  if (ImageSize > 0) and (ImageSize < MAX_IMAGE_SPAN) then
+    Result.FLimit := ImageSize;
+end;
+
+class function TModuleCodeMap.BuildAround(const ModuleName: string;
+  const Provider: ICodeMapWindowProvider; RvaShift, ImageSize: UInt64;
+  Rva: Cardinal): TModuleCodeMap;
+// What the whole map holds about the routine that contains one address, and
+// nothing else: that routine, the start of the one behind it (which is where
+// it stops owning addresses when the two ranges overlap) and its line records.
+//
+// Nil whenever the whole map would NOT put the address inside a routine of
+// this provider, and whenever anything about the provider's answer is not the
+// plain case (a row outside the image, rows out of order): the caller then
+// builds the whole map, which is the reference. The part is never a guess.
+begin
+  Result := nil;
+  if Provider = nil then
+    Exit;
+  var Map := CreateEmpty(ModuleName, RvaShift, ImageSize);
+  try
+    var Clock := TStopwatch.StartNew;
+    var Range: TRoutineRange;
+    var HasNext: Boolean;
+    var NextProviderStart: UInt64;
+    if not Provider.RoutineAtOrBelow(Map.ToProviderRva(Rva), Range, HasNext, NextProviderStart) then
+      Exit;
+    var StartRva: Cardinal;
+    if not Map.ToModuleRva(Range.StartRva, StartRva) then
+      Exit;
+    var EndRva := Map.ToModuleEnd(Range.EndRva, StartRva);
+    // The rule of FindRoutine: the nearest start at or below, and only if
+    // the address is below that routine's end.
+    if (StartRva > Rva) or (Rva >= EndRva) then
+      Exit;
+    var NextStart: Cardinal := 0;
+    if HasNext and not (Map.ToModuleRva(NextProviderStart, NextStart) and (NextStart > StartRva)) then
+      Exit;
+
+    SetLength(Map.FRoutines, 1 + Ord(HasNext));
+    Map.FRoutines[0] := Default(TCodeMapRoutine);
+    Map.FRoutines[0].StartRva         := StartRva;
+    Map.FRoutines[0].EndRva           := EndRva;
+    Map.FRoutines[0].Name             := Range.Name;
+    Map.FRoutines[0].UnitIndex        := -1;
+    Map.FRoutines[0].EndIsApproximate := Range.EndIsApproximate;
+    Map.FRoutines[0].FirstLine        := -1;
+    if HasNext then begin
+      // Only its start matters: it bounds the routine in front of it.
+      Map.FRoutines[1] := Default(TCodeMapRoutine);
+      Map.FRoutines[1].StartRva  := NextStart;
+      Map.FRoutines[1].EndRva    := NextStart;
+      Map.FRoutines[1].UnitIndex := -1;
+      Map.FRoutines[1].FirstLine := -1;
+    end;
+    Map.FRoutinesComplete := True;
+    Map.FLinesComplete    := True;
+    Map.FIsPart           := True;
+
+    // File names are not needed to judge an address inside a routine; the
+    // table has the provider's length so that a record's file index is
+    // checked as in the whole map.
+    SetLength(Map.FFiles, Provider.LineRecordFileCount);
+    var Stop := Map.EffectiveEnd(0);
+    var Records := Provider.LineRecordsIn(Map.ToProviderRva(StartRva), Map.ToProviderRva(Stop));
+    Map.TakeLineRecords(Records, nil);
+    Map.LinkLinesToRoutines;
+    Map.IndexByFileAndLine;
+    Map.FBuildMs := Clock.Elapsed.TotalMilliseconds;
+    Result := Map;
+    Map := nil;
+  finally
+    Map.Free;
+  end;
+end;
+
+class function TModuleCodeMap.LinesOfProviderIn(const Provider: ICodeMapWindowProvider;
+  RvaShift, ImageSize: UInt64; LoRva, HiRva: Cardinal): TArray<TCodeMapLine>;
+begin
+  Result := nil;
+  if (Provider = nil) or (HiRva <= LoRva) then
+    Exit;
+  var Map := CreateEmpty('', RvaShift, ImageSize);
+  try
+    SetLength(Map.FFiles, Provider.LineRecordFileCount);
+    Map.TakeLineRecords(Provider.LineRecordsIn(Map.ToProviderRva(LoRva), Map.ToProviderRva(HiRva)), nil);
+    Result := Map.FLines;
+  finally
+    Map.Free;
+  end;
+end;
+
+class function TModuleCodeMap.RoutinesOfProviderNamedLike(const Provider: ICodeMapWindowProvider;
+  RvaShift, ImageSize: UInt64; const Fragment: string): TArray<TCodeMapRoutine>;
+begin
+  Result := nil;
+  if Provider = nil then
+    Exit;
+  var Map := CreateEmpty('', RvaShift, ImageSize);
+  try
+    for var Range in Provider.RoutinesNamedLike(Fragment) do begin
+      var Routine := Default(TCodeMapRoutine);
+      if not Map.ToModuleRva(Range.StartRva, Routine.StartRva) then
+        Continue;
+      Routine.EndRva    := Map.ToModuleEnd(Range.EndRva, Routine.StartRva);
+      Routine.Name      := Range.Name;
+      Routine.UnitIndex := -1;
+      Routine.FirstLine := -1;
+      Result := Result + [Routine];
+    end;
+  finally
+    Map.Free;
+  end;
+end;
+
+class function TModuleCodeMap.RoutineNameOfProviderAt(const Provider: ICodeMapWindowProvider;
+  RvaShift, ImageSize: UInt64; Rva: Cardinal): string;
+begin
+  Result := '';
+  if Provider = nil then
+    Exit;
+  var Map := CreateEmpty('', RvaShift, ImageSize);
+  try
+    var Range: TRoutineRange;
+    var HasNext: Boolean;
+    var NextStart: UInt64;
+    if not Provider.RoutineAtOrBelow(Map.ToProviderRva(Rva), Range, HasNext, NextStart) then
+      Exit;
+    var StartRva: Cardinal;
+    if not Map.ToModuleRva(Range.StartRva, StartRva) then
+      Exit;
+    if (StartRva <= Rva) and (Rva < Map.ToModuleEnd(Range.EndRva, StartRva)) then
+      Result := Range.Name;
+  finally
+    Map.Free;
+  end;
 end;
 
 procedure TModuleCodeMap.SortLinesByRva;

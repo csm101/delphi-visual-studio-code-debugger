@@ -1288,7 +1288,8 @@ nothing is cached, because a published reader must stay immutable.
 | routines | procedure records, range as recorded | publics outside DATA/BSS/TLS | named symbols |
 | routine end | exact | approximate | approximate |
 | unit of a routine | not supplied (the map fills it, see below) | the unit of the detailed map of segments holding its start | the unit segment holding its start |
-| `Complete` | always True | False until the section index (lines) or the publics (routines) are ready; waits up to 15 s | True when the stream is valid |
+| `Complete` | always True | False until the section index (lines) or the publics (routines) are ready; waits up to 15 s while a worker is building them, and not at all when none is (nothing was loaded: no file, an empty file) | True when the stream is valid |
+| a part of the tables (`ICodeMapWindowProvider`) | yes | no | no |
 
 Mechanisms worth knowing:
 
@@ -1407,17 +1408,61 @@ Measured with `DevTools\CodeMapDump` on a 620 MB x64 and a 530 MB x86 image
 routine, 4 per record for the (file, line) index) plus 40.3 and 34.1 MB of
 routine names, which are shared with the reader while it is alive.
 
-**In a live session.** `TLiveCodeAnalysis` builds the map of a module the
-first time something asks about an address in it — today, the first source
-breakpoint there — from `TModuleSymbolLoader.CodeMapProviders` (`Td32Iface`
-or `TdsIface`, then `MapIface`, then `JclIface`; for the main executable the
-main readers in the same order) with `RvaShift` taken from
-`TModuleSymbolLoader.ModuleRvaRange`. The second routine provider is passed
-for a 32-bit module only (on x64 `.pdata` gives the entry of an anonymous
-method's body), and never waited for: a MAP whose publics are still being
-indexed is left out and the map is built once more when they are ready. A
-module's map is dropped when the module unloads and when its providers change.
-See "Breakpoints", "The analysis decides", for what it costs.
+### The part of the map one routine needs
+
+Half a second and 100 MB is what the first source breakpoint in a large module
+paid for the map until 0.9.3, on the thread that dispatches debug events
+("Breakpoints", "What is built, and when"). A breakpoint asks about ONE
+address. `TModuleCodeMap.BuildAround(ModuleName, Provider, RvaShift, ImageSize,
+Rva)` builds what the whole map holds about the routine that contains that
+address and nothing else:
+
+- routine 0: the routine with the nearest start at or below the address, when
+  the address is below its end (the rule of `FindRoutine`);
+- routine 1, when a routine follows: only its start, which is where routine 0
+  stops owning addresses when the two ranges overlap;
+- the line records of routine 0, taken through the same `TakeLineRecords` the
+  whole table goes through (module-relative, one per address, a record outside
+  the image or without a valid file dropped).
+
+It needs a provider that can answer for a part of its tables,
+`ICodeMapWindowProvider`: `RoutineAtOrBelow` (the row `RoutineRanges` reports
+for the nearest start at or below an address, and the next start),
+`LineRecordsIn` (the rows of `LineRecordTable` in an address range, without the
+unit of each: the walk that recovers it is what the whole table costs),
+`LineRecordFileCount` and `RoutinesNamedLike`. `TTD32FileReader` implements it
+with two bisections of its frozen tables; a MAP and a JDBG do not, and a module
+that has only those gets the whole map as before.
+
+A part has no file names, no units and none of the module's other records:
+only questions about addresses inside routine 0 may be put to it
+(`TModuleCodeMap.IsPart`).
+
+**It is never a guess.** `BuildAround` answers nil whenever the whole map
+would not put the address inside a routine of this provider -- the body of an
+anonymous method, a unit's final `end.`, a record between two routines -- and
+whenever the provider's answer is not the plain case (a row outside the image,
+rows out of order). The caller then builds the whole map, which is the
+reference. What an address inside a routine of the FIRST provider gets from the
+whole map does not depend on the second provider either: a range of the second
+provider becomes a routine only in a gap between two routines of the first, so
+it never bounds one of them.
+
+**In a live session.** `TLiveCodeAnalysis` takes a module's providers from
+`TModuleSymbolLoader.CodeMapProviders` (`Td32Iface` or `TdsIface`, then
+`MapIface`, then `JclIface`; for the main executable the main readers in the
+same order) with `RvaShift` from `TModuleSymbolLoader.ModuleRvaRange`. When one
+provider supplies both tables and implements `ICodeMapWindowProvider`, the
+module is answered routine by routine and its whole map is built the first
+time a question needs it (`EnsureWholeMap`): an address `BuildAround` declines,
+or a request about every record of the module (`ConfirmedLineRecords`, the line
+probes). Otherwise the whole map is built at the first question, as before.
+The second routine provider is passed for a 32-bit module only (on x64 `.pdata`
+gives the entry of an anonymous method's body), and never waited for: a MAP
+whose publics are still being indexed is left out and the map is built once
+more when they are ready. What was built for a module is dropped when the
+module unloads and when its providers change. See "Breakpoints", "What is
+built, and when", for what it costs.
 
 ## Scope
 
@@ -1702,7 +1747,32 @@ question "is this the start of an instruction" still has to be answerable.
 routine an address is in, as `.pdata` divides it: the body
 (`RegionStart = RootStart`) or one of its funclets, through nested funclets.
 Two line records of one source line in two different pieces are the same code
-emitted twice; two in the same piece are not.
+emitted twice; two in the same piece are not. `PiecesOfRoot(RootStart)` is the
+reverse: every `.pdata` function whose root is that body.
+
+### One routine without the module's map
+
+An analyzer can be made WITHOUT a code map (`TRoutineAnalysisInput.CodeMap`
+nil) and asked through `AnalyzeAddressIn(Part, Rva)`, where `Part` is the part
+of the map `TModuleCodeMap.BuildAround` builds for the address ("Code map",
+"The part of the map one routine needs"). What the analysis of one routine
+reads of the REST of the module is two things, and the input supplies both:
+
+- `NamedRoutines`: the module's routines whose name contains `Ha` -- the filter
+  the analysis applies to the map's routines before it looks for the ones it
+  recognises by name (`Halt0`, the Delphi language handler, the x86 exception
+  stubs);
+- `RoutineNameAt`: the name of the routine at an address, by the rule of
+  `FindRoutine`, for a language handler that is not one of those.
+
+Everything else an address inside a routine needs is that routine, the start
+of the next one and the routine's own records -- the part -- plus `.pdata` and
+the import table, which the analyzer reads from the image. What an address
+OUTSIDE every routine needs is not (the other records of its file for a unit's
+final `end.`, the functions `.pdata` lists beside the map's for the body of an
+anonymous method): such an analyzer is never asked about one, because no part
+exists for it. A verdict's `LineIndex` indexes the part, which is gone when the
+call returns; `TLiveCodeAnalysis` clears it.
 
 ### Cost
 
@@ -1792,26 +1862,55 @@ A module's table stays once it has been armed, even with nothing left armed in
 it: it is what says that this mapping has been dealt with
 (`ICodePatchTarget.ModuleIsArmed`). It goes at the module's unload.
 
-**An unload inside a synthetic call.** The pump of `RunMethodCall` sees the
-module events of the call (an evaluation that frees a library, a getter that
-unloads a package). It drops the mapping's code patches at once and keeps the
-base; at the next turn of the main loop, before its commands and its next event,
-`DeliverUnloadsSeenInCalls` does everything else an unload does
-(`ForgetUnloadedModule`, shared with `HandleUnloadDll`): the engine's module
-tables, the breakpoints in the range, and the session's `HandleDllUnloaded`
-(module record, analysis, line-probe requests). A load at the same base inside
-the same call cancels the pending unload. Before this the session never heard
-of such an unload: it kept the first mapping's module record, a reload got a
-second one, and a lookup by name found the stale one -- an arming attempt at an
-address nothing was mapped at ("no module is mapped at ..."). That only shows
-when the reload lands at another address, and where an image lands depends on
-what else on the machine has it mapped: the test passed alone and failed under
-the parallel suite. `ProfilerSample -pkgeval -pkgmove` takes the first address
-before the reload and makes it deterministic
-(`Package_UnloadedByAnEvaluationThenReloaded_IsArmedAgain`). The loads a
-synthetic call makes are still not reported to the session (existing limit).
-`TLineProbeHost` also re-arms a request whose mapping the engine no longer
-holds (`ModuleIsArmed`); with the unload delivered, that is a guard.
+**Module events inside a synthetic call.** The pump of `RunMethodCall` sees the
+module events of the call (an evaluation that loads or frees a library, a
+getter that unloads a package). It queues them (`NoteModuleEventSeenInCall`:
+for a load, the name and path are taken from the event's file handle while it
+is valid; for an unload, the mapping's code patches are dropped at once), and
+at the next turn of the main loop, before its commands and its next event,
+`DeliverModuleEventsSeenInCalls` does in the order they came what the main
+loop does at such an event:
+
+- an unload: `ForgetUnloadedModule`, shared with `HandleUnloadDll` -- the
+  engine's module tables, the breakpoint records in the range (dropped, nothing
+  written: "Breakpoints", "One byte, several records"), and the session's
+  `HandleDllUnloaded` (module record, analysis, line-probe requests);
+- a load: `NoteLoadedModule`, shared with `HandleLoadDll` -- dbghelp, the
+  engine's module tables, the session's `HandleDllLoaded` (module record,
+  symbols when the module owns a pending breakpoint, the breakpoints re-posted
+  and planted, line-probe requests, the prefetcher).
+
+A load and the unload of the same mapping that are both still in the queue
+cancel: nobody was told of that module (the loader maps some images twice in
+passing). An unload followed by a load at the same address is a NEW mapping
+and both are delivered; up to 0.9.3 the load cancelled the unload, which left
+the breakpoints of the first mapping flagged planted in a mapping that never
+had their bytes.
+
+A module the call loaded has run its entry point by the time the call
+returns, so a fixed-base image that had to move is relocated by then and is
+told to the session as such (`WatchModuleRelocation`, as for a module present
+at attach). When the call did NOT return (aborted, timed out, raised), the
+loader may have been cut half-way, and the module gets the ordinary watch on
+its entry point.
+
+Before the unloads were delivered the session kept the first mapping's module
+record, a reload got a second one, and a lookup by name found the stale one --
+an arming attempt at an address nothing was mapped at ("no module is mapped at
+..."). That only shows when the reload lands at another address, and where an
+image lands depends on what else on the machine has it mapped: the test passed
+alone and failed under the parallel suite. `ProfilerSample -pkgeval -pkgmove`
+takes the first address before the reload and makes it deterministic
+(`Package_UnloadedByAnEvaluationThenReloaded_IsArmedAgain`). Before the loads
+were delivered (0.9.4) the session never heard of a module an evaluation
+loaded: it was not in the module list, its symbols were not loaded, and a
+breakpoint in its source stayed unbound while the program ran the line
+(`Package_LoadedByAnEvaluation_IsReportedToTheSession`). What stays as it was:
+the breakpoints of such a module are planted after the call, so the code the
+call itself ran in it -- its initialization -- is not stopped in, and its
+lines are not recorded by a probe. `TLineProbeHost` also re-arms a request
+whose mapping the engine no longer holds (`ModuleIsArmed`); with the events
+delivered, that is a guard.
 
 **Bytes the program writes over a probe.** Only the debugger's own writes tell
 the map (`WriteMemoryAt`, `WriteMemoryPartial`). A program that patches its own
@@ -1873,7 +1972,13 @@ engine (`ThreadsBehindARestoredByte`) finds every thread whose program counter
 is one past an address that held a byte of ours, and every thread that owes a
 re-arm and stands past its instruction, without keeping it suspended (a thread
 suspended while it raises would queue its event after the detach, to nobody).
-The held event is released -- under the event thread's id -- and
+The held event is released -- under the event thread's id, and with the status
+that stop asked for (`FPendingContinueStatus`, consumed like every other
+resume): at a first-chance exception stop that is "not handled", so the
+exception goes on to the program's own handler. Up to 0.9.3 it was released
+with `DBG_CONTINUE` whatever the stop: a Delphi `raise` the program was about
+to handle returned like a call and the program carried on behind it
+(`Detach_AtAFirstChanceExceptionStop_LeavesTheExceptionToTheProgram`). Then
 `DrainQueuedEventsBeforeDetach` reads events until each of those threads has
 delivered its event and the queue is empty, for at most 1.5 s per silent thread
 (one that ran a one-byte instruction there) and 4 s in all. A breakpoint trap is
@@ -2227,7 +2332,32 @@ are three operations and nothing else touches the byte:
 |---|---|---|
 | `PlantInt3(record)` | the record claims the byte: it writes `$CC`, or adopts the program's byte a planted sibling already saved and writes nothing | every plant |
 | `SuspendInt3At(VA)` / `RearmInt3At(VA)` | TRANSIENT: the program's byte goes back and EVERY record at the address is marked unplanted, so that the instruction can run once; the re-arm plants all of them again | the hit path, `UnpatchBpAtRip`, the skip inside a synthetic call, the clean detach |
-| `DeleteBreakpointRecord(index)` | PERMANENT: the record goes; the byte goes back only when no other planted record at the address needs it | `ClearBreakpointsByFile`, `ClearAddressBreakpointsByModule`, `ClearStepBps`, module unload |
+| `DeleteBreakpointRecord(index)` | PERMANENT: the record goes; the byte goes back only when no other planted record at the address needs it | `ClearBreakpointsByFile`, `ClearAddressBreakpointsByModule`, `ClearStepBps` |
+
+Two things are not among them, on purpose:
+
+- **A module unload writes nothing.** The records in the unloaded range are
+  dropped (`ForgetUnloadedModule`); the bytes they saved belong to a mapping
+  that is going or gone. Up to 0.9.3 they were "given back" there. At an
+  unload event of the main loop that was a write into a mapping about to
+  disappear; for an unload seen inside a synthetic call, which is dealt with
+  after the call, it was a write into whatever the call had put at that
+  address since
+  (`Package_UnloadedByAnEvaluationThatTakesItsAddress_GetsNoByteOfTheOldMapping`:
+  one byte of the old code in memory the program had just allocated).
+- **A memory write goes UNDER a planted breakpoint.** `WriteMemoryAt` and
+  `WriteMemoryPartial` (a memory editor, DAP `writeMemory`, `setVariable`)
+  write the caller's bytes with `$CC` kept at every address where a record is
+  planted (`BufferKeepingPlantedInt3`), and every planted record there takes
+  the byte written as the program's (`AdoptBytesWrittenUnderBreakpoints`).
+  The rule "the byte is `$CC` while a record is planted there" therefore
+  holds across a write, readers of code see the new byte, and that byte is
+  what comes back when the breakpoint goes. Up to 0.9.3 the write replaced
+  the `$CC` and told only the patch map: the breakpoint stopped firing while
+  its record said "planted", and later put the byte it had saved over what
+  the user had written
+  (`MemoryWrittenOverABreakpoint_GoesUnderIt_AndIsWhatTheBreakpointGivesBack`).
+  A probe armed on a written address is still given up, as before.
 
 Three defects of 0.9.3 came from one `RemoveInt3(record)` doing both jobs:
 
@@ -2318,13 +2448,33 @@ first moment the executable's bytes can be read; the usual
 
 What is built, and when (`LiveCodeAnalysis.pas`):
 
-- Per module, on the first question about an address in it: the code map (with
-  a MAP as second routine provider on a 32-bit module, see "Code map") and a
+- Per module, on the first question about an address in it: a
   `TRoutineAnalyzer` that reads through `IDebugTarget.ReadCodeMemoryAt`, so it
   sees the program's bytes under planted breakpoints and armed line probes.
-- Per address, on the first question about it: the analysis of the ONE routine
-  that holds it. The verdict is kept, so re-arming a breakpoint after a hit is
-  a dictionary lookup and never an analysis.
+  NOT the module's code map, when its provider can supply the part of it one
+  routine needs ("Code map", "The part of the map one routine needs"): a TD32
+  or `.tds` reader can. A module known from a MAP or a JDBG alone gets its
+  whole map here, as every module did up to 0.9.3.
+- Per address, on the first question about it: the part of the map for the
+  routine that holds it (two bisections and the routine's records) and the
+  analysis of that ONE routine. The verdict is kept, so re-arming a breakpoint
+  after a hit is a dictionary lookup and never an analysis.
+- The module's whole code map (with a MAP as second routine provider on a
+  32-bit module), the first time a question needs it: an address outside every
+  routine of the provider -- the body of an anonymous method, a unit's final
+  `end.` -- or every record of the module (line probes). The verdicts given
+  from parts stay: they are the ones the whole map gives
+  (`PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures`,
+  and `BreakpointPlanProbe -compare` over a large image). Measured
+  2026-11-28 with `-compare 4`, every fourth line record and the byte behind
+  it, verdict, plant decision and copies: on the 620 MB x64 image 1 440 008
+  addresses, 8 514 of which needed the whole map, no difference; on the 530 MB
+  x86 image, without its MAP and with it, 1 395 606 addresses, 9 517 for the
+  whole map, no difference.
+- The copies of a line ("A line emitted twice", below) without the whole map
+  as well: the other pieces of the routine are `.pdata` functions
+  (`TRoutineAnalyzer.PiecesOfRoot`), and the records of the line are looked
+  for in those instead of among every record of the file.
 - A module's map, analyzer and verdicts go when the module unloads and when its
   providers change; everything goes when the process exits. Anything keyed by
   address must not survive an unload (`TRAPS.md`).
@@ -2340,19 +2490,23 @@ Measured with `DevTools\BreakpointPlanProbe` (the same class over a file; the
 debug information is loaded when the session starts, breakpoint or not, and is
 not part of these figures):
 
-| image | first source breakpoint in the module | of which the code map | memory |
-|---|---|---|---|
-| fixtures (1.3 MB) | 1 to 4 ms | 0.1 to 3 ms | 0.1 MB |
-| x64, 620 MB, 2.88 million line records | 485 ms | 425 ms | 103 MB |
-| x86, 530 MB, 2.79 million line records, no MAP | 438 ms | 413 ms | 88 MB |
-| the same with its MAP (145 MB) as second routine provider | 648 ms | 623 ms | 87 MB |
+| image | first source breakpoint, whole map built (up to 0.9.3; the tool's `-whole`) | memory | first source breakpoint, routine by routine | memory |
+|---|---|---|---|---|
+| fixtures (1.3 MB) | 1 to 4 ms | 0.1 MB | 0.8 to 1.1 ms | 0.1 to 1.3 MB |
+| x64, 620 MB, 2.88 million line records | 487 to 532 ms, 419 to 470 of them the code map | 102.6 MB | 64 to 66 ms, 0.12 of them the routine's part of the map | 12.9 MB |
+| x86, 530 MB, 2.79 million line records, no MAP | 432 ms, 406 of them the code map | 87.3 MB | 28 ms, 0.10 of them the part | 0.4 MB |
+| the same with its MAP (145 MB) as second routine provider | 659 ms, 634 of them the code map | 87.4 MB | 32 ms, 0.04 of them the part | 0.1 MB |
 
-That is half a second, once per module and per load, on the thread that
-dispatches debug events: at the first breakpoint set in a stopped session, or
-at the first module event when breakpoints were set before the launch. It is
-the code map, not the analysis (a routine is milliseconds), and it is not
-hidden behind a thread. Every later breakpoint in the module costs the analysis
-of its routine; the same address again costs a microsecond.
+Up to 0.9.3 that was half a second, once per module and per load, on the
+thread that dispatches debug events: at the first breakpoint set in a stopped
+session, or at the first module event when breakpoints were set before the
+launch. What is left is the analyzer's set-up, which is still read for the
+whole module: `.pdata` and the funclet links on x64 (65 ms, 13 MB for 422 648
+functions), the import names and the pass over the routine names on x86. It is
+not hidden behind a thread. Every later breakpoint costs its routine: 0.15 to
+0.17 ms for an address in another routine of the large images, a microsecond
+for the same address again. A breakpoint on an address outside every routine
+of the provider builds the whole map then, at the old price, once.
 
 What is still planted that should not be: a record the analysis cannot confirm
 and cannot refute (34 682 of 2.79 million on the large x86 image, 2 108 of 2.88
@@ -2437,7 +2591,14 @@ to be thrown away, and the breakpoints judged again when the answer exists.
   debug events and must not: `BuildState` asks `IBackgroundIndexProvider`
   first, for the first provider and for the second alike, and does not touch
   the tables of one that is pending. With the second provider pending the map
-  is built without it; with the first pending nothing is built.
+  is built without it; with the first pending nothing is built. "Pending"
+  means a worker is running that will publish the index
+  (`TMapFile.BackgroundIndexingPending`). A `TMapFile` with nothing to index
+  -- never loaded, a file that is not there, an empty file that cannot be
+  mapped, a worker that ended without publishing -- answered "pending" for
+  ever up to 0.9.3, and the module was never analysed; it is "not pending"
+  now, its tables are empty and incomplete, and it falls under the next case
+  (`IndexingPending_WithNoFileToIndex_IsFalse`).
 - *The tables are incomplete.* A provider that is not indexing and still says
   it could not enumerate everything gives a map in which a missing record reads
   as "outside every routine". That map is not used. The module's state is kept
@@ -2539,16 +2700,65 @@ On x86 there is nothing to copy: dcc32 emits a `finally` block once, the plain
 path falls into it and `System.@HandleFinally` calls the same code
 (`Win32_FinallyBlock_StopsOnBothPathsAtOneAddress`).
 
-Two limits, both measured on `BreakpointSample`:
+A stop in a funclet is a stop in a function of its own, whose `rbp` is not the
+routine's: what it shows is in "Local variable readout", "Frames whose locals
+are not at rbp".
 
-- The cleanup of managed locals (an implicit `finally`, whose line is the
-  routine's `end;`) has a funclet too, but the funclet has NO line record of
-  its own: the `end;` line has one record, in the body. A breakpoint on such an
-  `end;` still stops on the plain path only.
-- A stop in a funclet is a stop in a function of its own: the routine's locals
-  are addressed there through `rdx`, the frame the dispatcher passes, and not
-  through `rbp`. The stop is named correctly (routine, file, line); the locals
-  shown at it are read from the funclet's frame and are not the routine's.
+**The `end;` of a routine with an implicit finally stops on the plain path
+only, and that is a decision (0.9.4).** The cleanup of managed locals is a
+`finally` block the compiler writes; its line is the routine's `end;`. dcc64
+emits it twice like any other, but the funclet has NO line record: the `end;`
+line has one record, in the body (measured on `BreakpointSample`,
+`ImplicitFinally`). A copy there could be derived -- the scope table of the
+routine names the funclet and the range it protects, and the record covering
+the end of that range is the inline cleanup -- but it is not planted, for
+three reasons:
+
+1. Nothing in the debug information ties that funclet to a source line. For a
+   written `finally` line the copy is a line record of the same file and line;
+   here it would be an inference from the exception tables, unmeasured on real
+   binaries, and a wrong inference stops the user on a line that is not what
+   is running.
+2. What runs there is not a statement of the user's. On the exception path
+   the routine never reaches its `end;`: execution left it at the `raise` or
+   at the call that raised, and the dispatcher runs the cleanup while it
+   unwinds. A breakpoint on `end;` is set to look at the routine as it
+   returns; a stop in the middle of an unwind, from which a step leads into
+   the RTL's dispatch and not to the caller, is another thing under the same
+   line.
+3. The written `finally` line is different in exactly that: the user's own
+   statement runs on both paths, and a breakpoint that misses one of them
+   misses a statement.
+
+The two bitnesses agree in this: on x86 too a breakpoint on such an `end;`
+stops on the plain path only: the exception path does not pass through the
+first byte of the line's record, which is where the breakpoint is (measured on
+`BreakpointSample`; the opposite had been assumed, on the grounds that dcc32
+emits a finally block once). `EndOfARoutineWithAnImplicitFinally_StopsWhereTheCompilerPutItsLine`
+pins one stop on each bitness, so that a change is a decision and not an
+accident. Should the second stop ever be wanted on x64, the derivation above
+is where to start, and a stop there shows the right locals since 0.9.4.
+
+**A module mapped below the executable.** The engine's addresses are relative
+to the main image (`RvaToVA`, `VAToRva`), and a module's providers answer
+shifted by `Base - exeImageBase`. For a module mapped UNDER the executable
+that difference wraps, so the whole RVA space is taken modulo 2^64 and both
+conversions wrap on purpose, in every build. Up to 0.9.3 `VAToRva` answered 0
+for an address under the image base: a breakpoint there bound and fired (the
+forward direction wrapped), but the stop had no source line, a step did not
+know the line it started on, and the x86 call-site proof declined the address
+outright. `RvaToVA` in turn raised `EIntOverflow` for such a module in a build
+with overflow checking, which is the adapter and nothing else. Which modules
+land there: a fixed-base DLL the loader had to move (low on x64), and any DLL
+without a dynamic base under an executable that has one. Fixture:
+`LowModuleSample.exe` (`{$IMAGEBASE $60000000}`, no dynamic base) loads
+`BreakpointSampleLib.dll` (`$3A000000`) without taking its address first, so
+the DLL is under the executable on both bitnesses and in every run
+(`StopInAModuleMappedBelowTheExecutable_HasItsSourceLine`). The 35 call sites
+of `VAToRva` all pass the result to a provider lookup, a comparison within one
+routine, or `RvaToVA`; the two that tested "below the image base" first
+(`NearestInstructionBoundaryBefore`, `FunctionEntryOf`) now refuse only the
+image base itself.
 
 ### A condition that will not evaluate STOPS, and says why
 
@@ -3838,6 +4048,68 @@ lists the parameter, and the RTL is full of them.
 The offset bases (`LocalsOffsetBase` / `ParamsOffsetBase`) are virtual too: the
 x64 anchors below exist because its frame pointer is established after the
 allocation, and they are 0 on x86.
+
+### Frames whose locals are not at rbp (x64)
+
+Every address above is "the frame's `rbp` plus an offset", and
+`TStackFrame.FrameRBP` is that base. Two kinds of frame have no `rbp` of their
+own; for those the stack walk puts the address the SAME offsets work from into
+`FrameRBP` (`TWinDebugger.AdjustFrameBasesForLocals`, called by
+`GetStackFrames`), and `GetLocalValues` and `CurrentFrameParamHomeAddr` take
+frame 0's base from there (`TopFrameLocalsBase`). x86 is not touched: dcc32
+gives every such routine a frame and runs a finally block in it.
+
+**A routine without a frame pointer.** A routine with parameters and no locals
+is compiled as `sub rsp, N` alone: its parameters are spilled to their home
+slots and addressed through `rsp`, and `rbp` is still the CALLER's. Read at
+`rbp + offset`, a parameter was read out of the caller's frame -- the same
+wrong value at every depth of a recursion and in every frame of the stack
+(`Recurse` of `BreakpointSample`: 5495392 for `Depth`). The debug information
+records the offsets as if a `push rbp` had been made, so the base is the
+frame's stack pointer minus eight: `home slot of the first parameter = base +
+N + ExtraPushBytes + 16` as in a routine with a frame. The frame's stack
+pointer is what `StackWalk64` unwound for it (`TRawStackFrame.StackPtr`).
+Recognised by its first bytes (`RoutineHasNoFramePointer`: pushes of
+non-volatile registers other than `rbp`, then `sub rsp, imm`); the frame size
+still comes from the unwind data, as for any routine. Not covered: a LEAF
+routine, which does not even allocate and has no unwind data -- the frame-size
+probe does not recognise it and no locals are reported, as before.
+
+**A finally funclet.** dcc64 emits a `finally` block a second time as a
+function of its own that the exception dispatch calls -- and `Exit` through
+the block, with `mov rdx, [rbp+28h]; call` -- with the routine's frame in
+`rdx`. The funclet then sets up a frame of its OWN (`push rbp; [pushes;]
+[sub rsp, N;] mov rbp, rsp`) and reaches the routine's locals through:
+
+| what the block does | where the routine's frame is |
+|---|---|
+| no call | `rdx`, throughout (`mov eax, [rdx+3Ch]`) |
+| a call | `rbx`, saved right after the prologue (`mov rbx, rdx`) |
+| a `try` of its own | a slot of its own frame (`mov [rbp+8], rdx`) |
+
+So a stop in a funclet read the routine's locals from the funclet's frame:
+plausible names, values from somewhere else. `FuncletHolding` recognises the
+case (the pc is in a `.pdata` function that starts inside the routine and that
+the routine's scope table names as the target of a `finally`), and
+`DecodeFuncletFrameKeeping` reads from the funclet's first bytes which of the
+three it is. Then:
+
+- in the prologue (frame 0 only): `rdx`, which nothing has touched yet;
+- kept in a register or a slot: that register as unwound for the frame
+  (`TRawStackFrame.NonVolatile`), or the slot read through the funclet's own
+  `rbp` -- also for a funclet that is the CALLER of the routine stopped in;
+- kept in `rdx` by the block itself: `rdx`, accepted when it is the frame of
+  an activation of the routine further out on the same stack; failing that,
+  the nearest such activation.
+
+A `finally` nested in a `finally` block runs in the same funclet as its inline
+copy: the compiler puts a thunk in front (`sub rsp; mov rdx, [rdx+8]; call`)
+that turns the outer funclet's frame into the routine's. The thunk has no line
+record and its shape is not recognised; a stop there keeps the old base.
+
+Tests: `RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation`,
+`StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals`
+(`BreakpointSample -recurse`, `-locals`).
 
 ### Cross-unit local disambiguation
 

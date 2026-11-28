@@ -49,7 +49,16 @@
 //                 unloads it by evaluating DropPackageForEval, then loads it
 //                 again and calls one routine of it; with -pkgmove as well,
 //                 the address of the first mapping is reserved first, so that
-//                 the second one is mapped elsewhere.
+//                 the second one is mapped elsewhere;
+//   -raisecaught  raises one Delphi exception and catches it: a debugger that
+//                 stops at the raise and detaches must leave it to the handler;
+//   -pkgloadeval  waits at a line where the debugger LOADS TestPackage.bpl by
+//                 evaluating LoadPackageForEval, then calls one routine of it;
+//   -pkgtake      loads TestPackage.bpl and waits at a line where the debugger
+//                 evaluates DropPackageAndTakeItsAddress: the package is
+//                 unloaded and zero-filled memory of the program's own is put
+//                 at its address inside the same call; the program then checks
+//                 that it is still all zero.
 //
 // Two more switches change WHEN things run and combine with the others:
 //
@@ -896,11 +905,115 @@ begin
   Ran(74);                                   // {BP:PS_PKGEVAL_DONE}
 end;
 
+{ ------------------- an exception the debugger stops at and detaches from -- }
+
+// Raises once and catches it. A debugger that stops at the raise and detaches
+// from there must leave the exception to this handler. Dismissed instead, the
+// `raise` returns like a call and the statement behind it runs.
+const
+  RAISE_NOT_YET  = 0;
+  RAISE_CAUGHT   = 1;
+  RAISE_RETURNED = 2;
+
+var
+  GRaiseOutcome: Integer = RAISE_NOT_YET;
+
+// In a routine of its own, so that the compiler does not take what follows the
+// call for unreachable.
+procedure RaiseOnce;
+begin
+  raise EProgrammerNotFound.Create('detach');
+end;
+
+procedure RunRaiseCaught;
+begin
+  try
+    RaiseOnce;
+    GRaiseOutcome := RAISE_RETURNED;
+  except
+    on E: EProgrammerNotFound do
+      GRaiseOutcome := RAISE_CAUGHT;
+  end;
+  if GRaiseOutcome <> RAISE_CAUGHT then
+    Halt(EXIT_WRONG_SUM);
+end;
+
+{ ------------------------------------ a package an evaluation loads -- }
+
+var
+  GLoadedByEval: HMODULE = 0;
+
+// Called by the debugger at a stop: the package is mapped, initialised and
+// returned inside a synthetic call, whose pump sees the load, not the main
+// loop.
+function LoadPackageForEval: Integer;
+begin
+  GLoadedByEval := LoadPackage(ExtractFilePath(ParamStr(0)) + 'TestPackage.bpl');
+  Result := 11;
+end;
+
+procedure RunPkgLoadEval;
+begin
+  GKeep := @LoadPackageForEval;
+  Ran(77);                                   // {BP:PS_PKGLOAD_BEFORE}
+  // Without the debugger's evaluation, the program loads it itself.
+  if GLoadedByEval = 0 then
+    GLoadedByEval := LoadPackage(ExtractFilePath(ParamStr(0)) + 'TestPackage.bpl');
+  var Make: TPkgMake;
+  @Make := GetProcAddress(GLoadedByEval, 'PkgMakePersistentWidget');
+  if (not Assigned(Make)) or (Make() = 0) then
+    Halt(EXIT_WRONG_SUM);
+  Ran(78);                                   // {BP:PS_PKGLOAD_DONE}
+end;
+
+{ ------------- a package an evaluation unloads, and whose address it takes -- }
+
+var
+  GTaken:     PByte = nil;
+  GTakenSize: NativeUInt = 0;
+
+// Called by the debugger at a stop: the package goes away and memory of the
+// program's own takes its place -- the whole extent of the image, zero-filled
+// -- before the call returns. Nothing of the old mapping may be written into
+// it.
+function DropPackageAndTakeItsAddress: Integer;
+begin
+  var Base := PByte(GEvalPkg);
+  var NtHeaders := PImageNtHeaders(Base + PImageDosHeader(Base)._lfanew);
+  GTakenSize := NtHeaders.OptionalHeader.SizeOfImage;
+  UnloadPackage(GEvalPkg);
+  GEvalPkg := 0;
+  GTaken := VirtualAlloc(Base, GTakenSize, MEM_RESERVE or MEM_COMMIT, PAGE_READWRITE);
+  Result := 13;
+  if GTaken = nil then
+    Result := 0;
+end;
+
+procedure RunPkgTake;
+begin
+  GEvalPkg := LoadPackage(ExtractFilePath(ParamStr(0)) + 'TestPackage.bpl');
+  GKeep := @DropPackageAndTakeItsAddress;
+  Ran(79);                                   // {BP:PS_PKGTAKE_LOADED}
+  // Without the debugger's evaluation there is nothing to check.
+  if GTaken = nil then
+    Exit;
+  Ran(80);                                   // {BP:PS_PKGTAKE_DONE}
+  for var I: NativeUInt := 1 to GTakenSize do
+    if GTaken[I - 1] <> 0 then
+      Halt(EXIT_WRONG_SUM);
+end;
+
 // True when a scenario behind a switch ran: the default run is skipped then.
 function RunSwitchedScenario: Boolean;
 begin
   Result := True;
-  if FindCmdLineSwitch('race') then begin
+  if FindCmdLineSwitch('raisecaught') then
+    RunRaiseCaught
+  else if FindCmdLineSwitch('pkgloadeval') then
+    RunPkgLoadEval
+  else if FindCmdLineSwitch('pkgtake') then
+    RunPkgTake
+  else if FindCmdLineSwitch('race') then begin
     var Threads := StrToIntDef(SwitchValue('race'), DEFAULT_RACE_THREADS);
     if (Threads < 1) or (Threads > MAX_RACE_THREADS) then
       Threads := DEFAULT_RACE_THREADS;

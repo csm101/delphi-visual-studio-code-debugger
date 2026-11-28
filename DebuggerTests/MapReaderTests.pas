@@ -81,6 +81,15 @@ type
     // its sidecar took longer than 50 ms to load.
     [Test]
     procedure SourceLineToRva_RightAfterLoad_WaitsForTheIndex;
+    // "Indexing pending" means a worker is running that will publish the
+    // index. A reader with nothing to index -- its file does not exist, or is
+    // empty and cannot be mapped -- has no worker and never will be ready; it
+    // reported "pending" for ever, and whoever polled for the index (the
+    // routine analysis of a session) never looked at the module.
+    [Test]
+    procedure IndexingPending_WithNoFileToIndex_IsFalse;
+    [Test]
+    procedure IndexingPending_WhileTheIndexIsBuilt_ThenFalseOnceItIsReady;
   end;
 
 implementation
@@ -461,6 +470,64 @@ begin
     CheckLine(Map, $2210, 'Gen.pas', 500);
     CheckLine(Map, $2310, 'UnitU.pas', 30);
     CheckLine(Map, $6000, 'Gen.pas', 600);
+  finally
+    Map.Free;
+  end;
+end;
+
+procedure TMapReaderTests.IndexingPending_WithNoFileToIndex_IsFalse;
+
+  procedure CheckNothingIsPending(const Caption, Path: string);
+  begin
+    var Map := TMapFile.Create;
+    try
+      Map.LoadFromFile(Path, SYNTHETIC_PREFERRED_BASE);
+      Assert.IsFalse(Map.BackgroundIndexingPending,
+        Caption + ': reported as still indexing, with nothing to index and no worker running');
+      // And it does not claim tables it does not have.
+      var Complete := True;
+      Assert.AreEqual(0, Integer(Length(Map.RoutineRanges(Complete))), Caption + ': routine ranges out of nothing');
+      Assert.IsFalse(Complete, Caption + ': its empty routine table is reported complete');
+      Complete := True;
+      Assert.AreEqual(0, Integer(Length(Map.LineRecordTable(Complete).Records)), Caption + ': line records out of nothing');
+      Assert.IsFalse(Complete, Caption + ': its empty line table is reported complete');
+    finally
+      Map.Free;
+    end;
+  end;
+
+begin
+  // Never loaded at all.
+  var Fresh := TMapFile.Create;
+  try
+    Assert.IsFalse(Fresh.BackgroundIndexingPending, 'a reader nothing was loaded into reports indexing');
+  finally
+    Fresh.Free;
+  end;
+  WriteSyntheticMap('');
+  CheckNothingIsPending('a file that does not exist', TPath.Combine(FTempDir, 'no-such.map'));
+  // Empty: it exists, and a mapping of zero bytes cannot be created.
+  CheckNothingIsPending('an empty file', FMapPath);
+end;
+
+procedure TMapReaderTests.IndexingPending_WhileTheIndexIsBuilt_ThenFalseOnceItIsReady;
+// The other half: the answer is still "not pending" only once the index is
+// there. A reader that said so too early would have its tables read while they
+// are being built.
+begin
+  var MapPath := ExtractFilePath(ParamStr(0)) + '..\..\TestTarget\Win64\Debug\TestTarget.map';
+  Assert.IsTrue(FileExists(MapPath), 'fixture missing: ' + MapPath);
+  var Map := TMapFile.Create;
+  try
+    Map.LoadFromFile(MapPath, SYNTHETIC_PREFERRED_BASE);
+    var Deadline := GetTickCount64 + 30000;
+    while Map.BackgroundIndexingPending and (GetTickCount64 < Deadline) do
+      Sleep(1);
+    Assert.IsFalse(Map.BackgroundIndexingPending, 'the index of TestTarget.map was not ready in 30 s');
+    var Complete := False;
+    var Ranges := Map.RoutineRanges(Complete);
+    Assert.IsTrue(Complete and (Length(Ranges) > 0),
+      'not pending any more, and the routine table is not there: "not pending" was said before the index was ready');
   finally
     Map.Free;
   end;

@@ -7,8 +7,11 @@ program BreakpointPlanProbe;
 // (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Breakpoints"), through the very class
 // the session uses for a live process (DebuggerCore\LiveCodeAnalysis.pas):
 //
-//   * what the FIRST breakpoint in the module costs: the code map and the
-//     analyzer are built by the first question, on the calling thread;
+//   * what the FIRST breakpoint in the module costs: the analyzer is built by
+//     the first question, on the calling thread, and the first routine's part
+//     of the code map with it -- or, with -whole, the module's whole code map,
+//     as releases up to 0.9.3 built it;
+//   * with -compare, whether the two ways of answering agree;
 //   * for a source line: every line record it has, the piece of the routine
 //     each is in (x64: body or funclet), the verdict of the routine analysis,
 //     and which of them get a breakpoint.
@@ -17,7 +20,18 @@ program BreakpointPlanProbe;
 //   BreakpointPlanProbe.exe <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>]
 //                           [-line <source file>:<line>]... [-notcode]
 //                           [-lastlines | -listlast [-src <dir>]...]
+//                           [-whole] [-compare [<n>]]
 //
+//   -whole           build the module's whole code map at the first question
+//                    (TLiveCodeAnalysis.BuildWholeMapsAtOnce): the cost before
+//                    0.9.4, for comparison with the default
+//   -compare [<n>]   answer twice -- from the part of the code map one routine
+//                    needs, and from the whole map -- for every n-th line
+//                    record (default: every record), for the byte behind it
+//                    and for the copies of its line, and list what differs.
+//                    Exit code 1 when anything does. Each address analyses its
+//                    routine once per way: minutes on a large image, and about
+//                    1.5 GB with n = 4
 //   -map <file>      also load this MAP, as the session does when one lies
 //                    beside the binary. On a 32-bit image it becomes the second
 //                    routine provider of the code map (it names the bodies of
@@ -91,6 +105,10 @@ type
     LastLines:  Boolean;
     ListLast:   Boolean;
     SourceDirs: TArray<string>;
+    // Build the whole code map at the first question, as releases up to 0.9.3 did.
+    Whole:      Boolean;
+    // > 0: compare the two ways of answering on every CompareStep-th record.
+    CompareStep: Integer;
   end;
 
 function GetProcessMemoryInfo(Process: THandle; var Counters: TProcessMemoryCounters;
@@ -112,6 +130,7 @@ begin
   Writeln('Usage: BreakpointPlanProbe.exe <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>]');
   Writeln('                               [-line <source file>:<line>]... [-notcode]');
   Writeln('                               [-lastlines [-src <dir>]...]');
+  Writeln('                               [-whole] [-compare [<every n-th record>]]');
 end;
 
 function ParseOptions(out Options: TOptions): Boolean;
@@ -138,6 +157,15 @@ begin
       Inc(I);
     end else if SameText(Arg, '-notcode') then
       Options.NotCode := True
+    else if SameText(Arg, '-whole') then
+      Options.Whole := True
+    else if SameText(Arg, '-compare') then begin
+      Options.CompareStep := 1;
+      if HasValue and (StrToIntDef(ParamStr(I + 1), 0) > 0) then begin
+        Options.CompareStep := StrToInt(ParamStr(I + 1));
+        Inc(I);
+      end;
+    end
     else if SameText(Arg, '-lastlines') then
       Options.LastLines := True
     else if SameText(Arg, '-listlast') then begin
@@ -464,6 +492,117 @@ begin
   end;
 end;
 
+// -compare. The breakpoint path asks two things of the analysis: the verdict
+// for an address and the copies of a line. Both are answered here twice --
+// from the part of the code map one routine needs, and from the module's whole
+// map -- for every n-th line record, for the byte behind it (an address that is
+// usually NOT a record) and for the copies of the record. They must agree in
+// everything a caller reads. Exit code 1 when they do not.
+procedure CompareTheTwoWays(const Options: TOptions; Image: TPeImageFile;
+  const Providers: TArray<IInterface>; const ModuleName: string);
+const
+  MAX_LISTED = 25;
+var
+  ImageBase, ImageSize: UInt64;
+  Lookup: TLiveModuleLookup;
+  Differences, Compared: Integer;
+
+  function Describe(Known: Boolean; const Line: TRoutineLine): string;
+  begin
+    if not Known then
+      Exit('no analysis');
+    Result := Format('%d/%s block end $%x (%d)', [Ord(Line.Verdict), LineVerdictReasonText(Line.Reason),
+      Line.BlockEndRva, Ord(Line.BlockEnd)]);
+  end;
+
+  procedure Differ(Rva: Cardinal; const What, FromAPart, FromTheWhole: string);
+  begin
+    Inc(Differences);
+    if Differences <= MAX_LISTED then
+      Writeln(Format('  DIFFERENT at $%.8x, %s: part "%s", whole map "%s"', [Rva, What, FromAPart, FromTheWhole]));
+  end;
+
+  procedure CompareAt(ByParts, ByWhole: TLiveCodeAnalysis; Rva: Cardinal; WithCopies: Boolean);
+  begin
+    Inc(Compared);
+    var PartLine, WholeLine: TRoutineLine;
+    var PartKnown := ByParts.TryAnalyzeAddress(ImageBase + Rva, PartLine);
+    var WholeKnown := ByWhole.TryAnalyzeAddress(ImageBase + Rva, WholeLine);
+    if Describe(PartKnown, PartLine) <> Describe(WholeKnown, WholeLine) then
+      Differ(Rva, 'verdict', Describe(PartKnown, PartLine), Describe(WholeKnown, WholeLine));
+    var PartReason, WholeReason: string;
+    var PartPlant := ByParts.JudgeAddress(ImageBase + Rva, PartReason);
+    var WholePlant := ByWhole.JudgeAddress(ImageBase + Rva, WholeReason);
+    if (PartPlant <> WholePlant) or (PartReason <> WholeReason) then
+      Differ(Rva, 'plant verdict', IntToStr(Ord(PartPlant)) + ' ' + PartReason,
+        IntToStr(Ord(WholePlant)) + ' ' + WholeReason);
+    if not WithCopies then
+      Exit;
+    var PartCopies := '';
+    for var Copy in ByParts.CopiesOf(ImageBase + Rva) do
+      PartCopies := PartCopies + IntToHex(Copy, 8) + ' ';
+    var WholeCopies := '';
+    for var Copy in ByWhole.CopiesOf(ImageBase + Rva) do
+      WholeCopies := WholeCopies + IntToHex(Copy, 8) + ' ';
+    if PartCopies <> WholeCopies then
+      Differ(Rva, 'copies', PartCopies, WholeCopies);
+  end;
+
+begin
+  ImageBase := Image.ImageBase;
+  ImageSize := Image.SizeOfImage;
+  Lookup :=
+    function(VA: UInt64; out Info: TLiveModuleInfo): Boolean
+    begin
+      Info := Default(TLiveModuleInfo);
+      Result := (VA >= ImageBase) and (VA - ImageBase < ImageSize);
+      if not Result then
+        Exit;
+      Info.Name      := ModuleName;
+      Info.Base      := ImageBase;
+      Info.Size      := ImageSize;
+      Info.Providers := Providers;
+    end;
+  var LineProvider: ILineRecordProvider;
+  var RoutineProvider: IRoutineRangeProvider;
+  if not TModuleCodeMap.PickProviders(Providers, LineProvider, RoutineProvider) then begin
+    Writeln('-compare: no provider of line records and routine ranges');
+    Exit;
+  end;
+  var Complete: Boolean;
+  var Records := LineProvider.LineRecordTable(Complete).Records;
+  var ByParts := TLiveCodeAnalysis.Create(Image.Read, Lookup);
+  var ByWhole := TLiveCodeAnalysis.Create(Image.Read, Lookup);
+  try
+    ByParts.ZydisDllPath   := Options.ZydisDll;
+    ByParts.AlwaysTryAPart := True;
+    ByWhole.ZydisDllPath   := Options.ZydisDll;
+    ByWhole.BuildWholeMapsAtOnce := True;
+    Differences := 0;
+    Compared    := 0;
+    var Clock := TStopwatch.StartNew;
+    var I := 0;
+    while I <= High(Records) do begin
+      if Records[I].Rva < ImageSize - 1 then begin
+        CompareAt(ByParts, ByWhole, Cardinal(Records[I].Rva), True);
+        CompareAt(ByParts, ByWhole, Cardinal(Records[I].Rva) + 1, False);
+      end;
+      Inc(I, Options.CompareStep);
+    end;
+    Writeln(Format('the two ways of answering, on every %d. of %d line records and the byte behind each',
+      [Options.CompareStep, Length(Records)]));
+    for var Item in ByParts.Stats do
+      Writeln(Format('  addresses compared %d: %d answered from a part of the map, %d needed the whole map',
+        [Compared, Item.AnswersFromAPart, Item.AnswersFromTheWholeMap]));
+    Writeln(Format('  differences        %d   (%.1f s)', [Differences, Clock.Elapsed.TotalSeconds]));
+    if Differences > 0 then
+      ExitCode := 1;
+  finally
+    ByWhole.Free;
+    ByParts.Free;
+  end;
+end;
+
 procedure Run(const Options: TOptions);
 begin
   var Image := TPeImageFile.Create(Options.BinaryPath);
@@ -485,8 +624,8 @@ begin
     var MapLoadMs := 0.0;
     var MapIndexMs := 0.0;
     if (Options.MapPath <> '') and not FileExists(Options.MapPath) then
-      // A TMapFile over a file that is not there reports its index as pending
-      // for ever; the wait below would only run out.
+      // Without the file the run would be one without a MAP, measured as if
+      // it had one.
       raise Exception.Create('-map: no such file: ' + Options.MapPath);
     if Options.MapPath <> '' then begin
       MapReader := TMapFile.Create;
@@ -524,6 +663,7 @@ begin
       end);
     try
       Analysis.ZydisDllPath := Options.ZydisDll;
+      Analysis.BuildWholeMapsAtOnce := Options.Whole;
 
       // --- the first breakpoint: any address of the module ---
       // The address a provider gives for the first requested line, or the
@@ -555,16 +695,43 @@ begin
       Writeln('the first source breakpoint in the module');
       Writeln(Format('  first verdict, everything included     %8.1f ms  (address $%x: %d)',
         [FirstMs, FirstRva, Ord(FirstVerdict)]));
-      if Length(Stats) = 1 then begin
+      if (Length(Stats) = 1) and Stats[0].WholeMapBuilt then begin
         Writeln(Format('    of which the code map                %8.1f ms  (%d line records, %d routines, %d from the MAP)',
           [Stats[0].MapBuildMs, Stats[0].LineCount, Stats[0].RoutineCount,
            Stats[0].SecondProviderRoutineCount]));
+        Writeln(Format('    of which the analyzer set-up         %8.1f ms  (decoder available: %s)',
+          [Stats[0].AnalyzerSetupMs, BoolToStr(Stats[0].DecoderAvailable, True)]));
+      end
+      else if Length(Stats) = 1 then begin
+        Writeln(Format('    of which the routine''s part of the map %7.3f ms  (the whole code map was not built)',
+          [Stats[0].PartBuildMs]));
         Writeln(Format('    of which the analyzer set-up         %8.1f ms  (decoder available: %s)',
           [Stats[0].AnalyzerSetupMs, BoolToStr(Stats[0].DecoderAvailable, True)]));
       end else
         Writeln('    no code map was built: ' + IntToStr(Length(Stats)) + ' modules analysed');
       Writeln(Format('  private bytes grown by it              %8.1f MB', [Growth / (1024 * 1024)]));
       Writeln(Format('  the same address asked again           %8.3f ms', [AgainMs]));
+
+      // What the SECOND breakpoint costs: another routine of the module.
+      if Length(Stats) = 1 then begin
+        var OtherRva: UInt64 := 0;
+        var Range: TRoutineRange;
+        var HasNext: Boolean;
+        var NextStart: UInt64;
+        // The routine in front of the first one (a program's entry point is
+        // usually its last routine).
+        if Reader.RoutineAtOrBelow(FirstRva, Range, HasNext, NextStart) and (Range.StartRva > 0) and
+           Reader.RoutineAtOrBelow(Range.StartRva - 1, Range, HasNext, NextStart) then
+          OtherRva := Range.StartRva;
+        if OtherRva <> 0 then begin
+          Clock := TStopwatch.StartNew;
+          Analysis.JudgeAddress(ImageBase + OtherRva, Reason);
+          Writeln(Format('  an address in another routine          %8.3f ms', [Clock.Elapsed.TotalMilliseconds]));
+        end;
+      end;
+
+      if Options.CompareStep > 0 then
+        CompareTheTwoWays(Options, Image, Providers, ModuleName);
 
       if (Length(Options.Lines) = 0) and not Options.NotCode and not Options.LastLines then
         Exit;

@@ -595,7 +595,7 @@ const
         Continue;
       end;
 
-      var Raw: TRawStackFrame;
+      var Raw := Default(TRawStackFrame);
       Raw.Origin := foFramelessRecover;
       Raw.PC := Found;
       // The missing routine IS framed -- it is its callee that was not -- and
@@ -693,7 +693,7 @@ const
         Break;
       if not IsPlausibleNextFramePtr(Fp, NextFp) then
         Break;
-      var Raw: TRawStackFrame;
+      var Raw := Default(TRawStackFrame);
       Raw.Origin   := foEbpChain;
       Raw.PC       := Ret;
       Raw.FramePtr := NextFp;
@@ -707,7 +707,7 @@ begin
   if MaxFrames <= 0 then
     Exit;
 
-  var Frame0: TRawStackFrame;
+  var Frame0 := Default(TRawStackFrame);
   Frame0.Origin   := foSeed;
   Frame0.PC       := SeedPc;
   Frame0.FramePtr := SeedFp;
@@ -737,7 +737,7 @@ begin
         Break;
       if not IsPlausibleReturnAddress(Ret) or not IsAfterCallSite(Ret) then
         Continue;
-      var Raw: TRawStackFrame;
+      var Raw := Default(TRawStackFrame);
       Raw.Origin   := foPrologueProbe;
       Raw.PC       := Ret;
       Raw.FramePtr := SeedFp;

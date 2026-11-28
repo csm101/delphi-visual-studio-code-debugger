@@ -1886,65 +1886,78 @@ What the analysis does not close:
   nearly all good code (on x86 without a MAP, mostly the bodies of anonymous
   methods). A record that is skewed but happens to land on an instruction
   boundary is planted too, and stops at the wrong place.
-- **The `end;` of an x64 routine with an implicit finally stops on the plain
-  path only.** A source line inside a written `finally` block now gets a
-  breakpoint in the funclet as well; the implicit one has no line record in
-  its funclet to plant on.
-- **A stop inside an x64 funclet shows wrong locals.** There the frame is
-  addressed through `rdx`, not `rbp`. Reachable since increment 4, which is
-  what first made a breakpoint stop inside a funclet.
 - **A fixed-base module that had to move and has no entry point is never
   analysed** (its relocation has no observable end), so it keeps the zero-byte
   fallback. A module already loaded at attach is taken as relocated at once;
-  that path has no test.
-- **The first source breakpoint in a very large module costs about half a
-  second and 100 MB**, on the pump thread: it builds that module's whole code
-  map. Measured with `DevTools\BreakpointPlanProbe`. Building the map for the
-  asked routine only would remove it; not done.
+  that path has no test. Since 0.9.4 a module loaded by an evaluation is taken
+  the same way once the call has returned.
+- **The first source breakpoint in a very large module still costs what the
+  routine analyzer's set-up costs**: 65 ms and 13 MB on a 620 MB x64 image
+  (`.pdata` and the funclet links, read for the whole module), 28 ms on the
+  530 MB x86 one (import names and the pass over routine names). The code map
+  is no longer part of it. Reading `.pdata` per routine would remove the rest;
+  not done.
 - **No fixture has a line record inside an instruction**, so that refusal is
   tested on the decision function, not through a live breakpoint.
 
-## Three defects met while testing breakpoint placement — OPEN
+## Found while fixing the engine defects of 0.9.4 — OPEN
 
-Found 2026-11-27; none is caused by that work, none is fixed. The first two
-are also in `TRAPS.md`, because a test that trips on them fails for a reason
-that has nothing to do with what it tests.
+Found 2026-11-28 while the entries that stood here were fixed (a detach at an
+exception stop, a memory write over a breakpoint, modules loaded and unloaded
+by an evaluation, the address conversion for a module under the executable,
+locals where the frame is not at `rbp`, a MAP reader with nothing to index,
+the overflow-checking switches of `WinDebuggerBase.pas`). None of these is
+fixed.
 
-- **No source line at a stop in a module mapped BELOW the main image.**
-  `TWinDebugger.VAToRva` returns 0 for an address under the image base. A
-  relocated DLL lands low on x64. `VAToRva` has 35 call sites; what a
-  module-relative or wrapped RVA would do to each has not been reviewed.
-- **x64: a parameter of a frameless routine evaluates to a constant wrong
-  value.** `Evaluate('Depth')` in a routine whose prologue is only `sub rsp`
-  (fixture `BreakpointSample`, `Recurse`). Cause not established.
-- **A `TMapFile` over a file that does not exist reports its index as pending
-  for ever.** In a session that now means the module is never analysed (it
-  used to mean a 15 s wait).
-
-## Five more defects met while building line probes — OPEN
-
-Found 2026-11-27 in the profiler plan's increment 5; none is caused by it, none
-is fixed.
-
-- **A memory write over a planted breakpoint leaves its record stale.**
-  `WriteMemoryAt` / `WriteMemoryPartial` now tell the patch map that a probe
-  was overwritten; nothing tells the breakpoint list. The record keeps the
-  `OrigByte` it saved and restores it later over what the user wrote.
-- **`HandleUnloadDll` writes into memory that is already unmapped.** The
-  write fails silently, so nothing visible happens today; it is a write that
-  should not be attempted.
-- **The `{$Q-} ... {$Q+}` pairs in `WinDebuggerBase.pas` switch overflow
-  checking ON for the rest of the unit** in a build that compiles with it off.
-  The pattern should save and restore the state (`{$IFOPT Q+}`).
-- **A detach at a first-chance exception stop swallows the exception.**
-  `Terminate` continues the held event with `DBG_CONTINUE` instead of
-  `FPendingContinueStatus`, so a Delphi `raise` the program was about to
-  handle is dismissed and the program carries on after the `raise` as if it
-  had not happened. Read from the code; no test yet.
-- **A module LOADED by code the debugger's own call runs (an evaluation) is
-  not reported to the session.** Its unload now is (increment 5); its load is
-  not, so its symbols, breakpoints and probes wait for something else to make
-  the session look. Not measured what a user sees.
+- **The adapter is the only build that checks overflow, and no test runs the
+  engine that way.** `RvaToVA` raised `EIntOverflow` in the adapter for every
+  address of a module mapped under the executable, and nothing in the suite
+  could see it: `RunTests`, the MCP server and the DevTools compile
+  `DebuggerCore` with `Q-`. The conversion is fixed; the gap is not. Until
+  0.9.3 the first `{$Q-}` / `{$Q+}` pair of `WinDebuggerBase.pas` happened to
+  switch checking ON for the rest of that unit in those builds as well; with
+  the pairs made to restore the state, the test runner now compiles the whole
+  unit without it. The same pairs are still written the old way in
+  `ModuleSymbolLoader`, `DebugSession`, `JclDebugReader`, `MapFileReader`,
+  `TargetLayout`, `ZydisDisassembler` and `DelphiValueReaders`. To decide:
+  build `RunTests` with `-$Q+ -$R+` like the adapter, or pin the switches in
+  the units.
+- **A leaf routine shows no locals on x64.** A compiled routine that makes no
+  call and has no locals has no prologue and no unwind data
+  (`mov [rsp+8], ecx` is its first instruction); the frame-size probe does not
+  recognise it and the engine declines, as it does for a hand-written `asm`
+  body. Its parameters are in their home slots at `rsp+8`, `rsp+16`, ... once
+  spilled; telling a compiled leaf from an `asm` one that never spills them
+  is the open part.
+- **A funclet that is not shaped like dcc64's finally funclet keeps the old
+  frame.** The routine's frame is found from the funclet's prologue
+  (`push rbp`, pushes, `sub rsp`, `mov rbp, rsp`, then optionally
+  `mov rbx, rdx` or `mov [rbp+d], rdx`). Not recognised, and left as before:
+  the thunk the compiler puts in front of a `finally` nested in a `finally`
+  block (`sub rsp; mov rdx, [rdx+8]; call`), which has no line record in the
+  fixtures; the handler funclet of a `safecall` routine; anything `-$O+`
+  shapes differently. Not measured on a large image.
+- **In a funclet whose block changes `rdx` without having saved it**, a stop
+  behind that point takes the nearest activation of the routine on the stack.
+  That is the wrong activation when the routine recurses and an inner
+  activation is still below the one being unwound. The compiler saves `rdx`
+  whenever the block needs the frame after a call, so this needs a block that
+  does not use the routine's frame at all behind a call; no fixture has one.
+- **The disassembler does not name code in a module under the executable.**
+  `TZydisDisassembler.Symbolicate` still returns early for an address below
+  the image base, the test `VAToRva` had. Display only.
+- **A module unloaded and loaded again inside ONE evaluation** is now told to
+  the session as an unload and a load, in that order (it used to be told
+  nothing, which left the breakpoints of the first mapping flagged planted in
+  a mapping that never had their bytes). No fixture does that.
+- **The names the routine analysis recognises come from the first routine
+  provider only when a part of the map is used.** With the whole map, a
+  routine taken from the second provider (x86: the body of an anonymous
+  method, named by the MAP) is also looked at, so one whose MAP name contains
+  `Halt0`, `DelphiExceptionHandler` or `HandleFinally` is taken for that RTL
+  routine. That is a misreading the part does not repeat; it is also the one
+  place where the two can differ. None on the fixtures or on the 530 MB x86
+  image with its MAP (`BreakpointPlanProbe -compare`).
 
 ## Profiler and code coverage — what the plan still assumes
 

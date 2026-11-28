@@ -960,9 +960,11 @@ the exits agree.
 #### BreakpointPlanProbe
 
 ```bat
-DevTools\Win64\Debug\BreakpointPlanProbe.exe <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>] [-line <source file>:<line>]... [-notcode] [-lastlines [-listlast] [-src <dir>]...]
+DevTools\Win64\Debug\BreakpointPlanProbe.exe <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>] [-line <source file>:<line>]... [-notcode] [-lastlines [-listlast] [-src <dir>]...] [-whole] [-compare [<n>]]
 
 rem examples
+DevTools\Win64\Debug\BreakpointPlanProbe.exe DebuggerTests\TestTarget\Win64\Debug\BreakpointSample.exe -compare
+DevTools\Win64\Debug\BreakpointPlanProbe.exe <large image> -whole
 DevTools\Win64\Debug\BreakpointPlanProbe.exe DebuggerTests\TestTarget\Win64\Debug\BreakpointSample.exe -line BreakpointSample.dpr:56
 DevTools\Win64\Debug\BreakpointPlanProbe.exe DebuggerTests\TestTarget\Win32\Debug\TestTarget.exe -map DebuggerTests\TestTarget\Win32\Debug\TestTarget.map -notcode
 DevTools\Win64\Debug\BreakpointPlanProbe.exe DebuggerTests\TestTarget\Win32\Debug\TestTarget.exe -map DebuggerTests\TestTarget\Win32\Debug\TestTarget.map -lastlines -src DebuggerTests\TestTarget
@@ -975,13 +977,27 @@ questions the engine asks before it plants a source breakpoint
 process, so the answers and the timings are the session's.
 
 - **What the first breakpoint in the module costs.** The first question builds
-  the code map and the analyzer; the tool prints that time, its two parts, the
-  growth of the process's private bytes, and what the same address costs when
-  asked again. The time to load the debug information is printed apart: a
+  the analyzer and the part of the code map the first routine needs; the tool
+  prints that time, its two parts, the growth of the process's private bytes,
+  what the same address costs when asked again and what an address in another
+  routine costs. The time to load the debug information is printed apart: a
   session pays it at start, breakpoint or not. With `-map` the MAP is loaded
   as the session loads one that lies beside the binary, and on a 32-bit image
   it becomes the second routine provider of the code map. The tool waits for
   the MAP's background index before asking; a session never does.
+- **`-whole`**: the module's WHOLE code map is built at the first question, as
+  releases up to 0.9.3 did. Measured 2026-11-28 on a 620 MB x64 image and a
+  530 MB x86 one (without and with its 145 MB MAP), `-whole` against the
+  default: 487 ms / 102.6 MB against 66 ms / 12.9 MB; 432 ms / 87.3 MB against
+  28 ms / 0.4 MB; 659 ms / 87.4 MB against 32 ms / 0.1 MB. What is left is the
+  analyzer's set-up (`.pdata` on x64).
+- **`-compare [<n>]`**: the proof that the two ways agree. For every n-th line
+  record, for the byte behind it and for the copies of its line, the verdict,
+  the plant decision and the copies are worked out from the routine's part of
+  the map and from the whole map, and whatever differs is listed (exit code 1).
+  It also says how many addresses a part could answer and how many needed the
+  whole map. Minutes and about 1.5 GB on a large image with `n` = 4: each
+  address analyses its routine once per way.
 - **`-line <file>:<n>`**: every line record of the line, the routine and (x64)
   the piece of it each is in — `body` or `FUNCLET` — the verdict of the
   routine analysis, and which of them get a breakpoint: `BP` for the address a
@@ -1003,8 +1019,8 @@ process, so the answers and the timings are the session's.
   "something else": the line number is the old file's last line. `-listlast`
   adds, per record taken, the distance to the routine below it and whose unit
   that routine is.
-- `-map` must name a file that exists: a `TMapFile` over a missing file reports
-  its index as pending for ever, and the tool would only wait.
+- `-map` must name a file that exists: the tool refuses one that does not,
+  since the measurement would be of a run without a MAP.
 
 `-zydis` defaults to the DLL beside the tool, else the repository's
 `ThirdParty\Zydis\bin\x64` copy.

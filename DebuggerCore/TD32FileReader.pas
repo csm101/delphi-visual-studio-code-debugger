@@ -215,7 +215,8 @@ type
                           ITypeSizeProvider, IClassHierarchyProvider,
                           ITypePointeeKindProvider,
                           IMethodSignatureProvider, ISourceFileListProvider,
-                          ILineRecordProvider, IRoutineRangeProvider)
+                          ILineRecordProvider, IRoutineRangeProvider,
+                          ICodeMapWindowProvider)
   private
     FFileHandle:    THandle;
     FMappingHandle: THandle;
@@ -638,6 +639,34 @@ type
     /// <param name="Complete">Always True.</param>
     /// <returns>The ranges; a fresh copy on every call.</returns>
     function    RoutineRanges(out Complete: Boolean): TArray<TRoutineRange>;
+    /// <summary>ICodeMapWindowProvider: the procedure record with the nearest
+    /// start at or below an address -- of several sharing that start the last,
+    /// the one <c>RoutineRanges</c> reports -- and the start of the next one.
+    /// Two bisections of the frozen procedure table.</summary>
+    /// <param name="Rva">Any address, in the reader's RVA space.</param>
+    /// <param name="Routine">The routine; its range may end below <c>Rva</c>.</param>
+    /// <param name="HasNext">Whether a procedure record starts above it.</param>
+    /// <param name="NextStart">That record's start.</param>
+    /// <returns>False when every procedure record starts above the address.</returns>
+    function    RoutineAtOrBelow(Rva: UInt64; out Routine: TRoutineRange;
+      out HasNext: Boolean; out NextStart: UInt64): Boolean;
+    /// <summary>ICodeMapWindowProvider: the line records of an address range,
+    /// as <c>LineRecordTable</c> has them, without the unit of each (the walk
+    /// that recovers it is the cost of the whole table).</summary>
+    /// <param name="LoRva">First address of the range.</param>
+    /// <param name="HiRva">One past its last address.</param>
+    /// <returns>The records, ascending; <c>UnitIndex</c> is -1.</returns>
+    function    LineRecordsIn(LoRva, HiRva: UInt64): TArray<TLineRecord>;
+    /// <summary>ICodeMapWindowProvider: number of source files a record's
+    /// <c>FileIndex</c> can name.</summary>
+    /// <returns>The length of <c>LineRecordTable.Files</c>.</returns>
+    function    LineRecordFileCount: Integer;
+    /// <summary>ICodeMapWindowProvider: the procedure records whose name
+    /// contains a text, one per distinct start, as <c>RoutineRanges</c> has
+    /// them.</summary>
+    /// <param name="Fragment">Text to look for, case-sensitive.</param>
+    /// <returns>The ranges, sorted by start.</returns>
+    function    RoutinesNamedLike(const Fragment: string): TArray<TRoutineRange>;
     // Diagnostic: returns the raw bytes (payload only, after cb+leaf) of
     // a type record. Used by probes when reverse-engineering new leaf
     // kinds. Returns nil + Len=0 if TypeId is out of range or below the
@@ -3418,6 +3447,90 @@ begin
     Inc(Count);
   end;
   SetLength(Result, Count);
+end;
+
+// ICodeMapWindowProvider. The three methods below answer for a part of the
+// tables what LineRecordTable and RoutineRanges answer for the whole, from the
+// same frozen arrays and by the same rules (the last row of those sharing a
+// start; one line record per address), so that a code map built for one
+// routine holds exactly what the whole map holds about it.
+function TTD32FileReader.RoutineAtOrBelow(Rva: UInt64; out Routine: TRoutineRange;
+  out HasNext: Boolean; out NextStart: UInt64): Boolean;
+begin
+  Routine   := Default(TRoutineRange);
+  HasNext   := False;
+  NextStart := 0;
+  // The LAST row whose start is at or below the address: FProcs is sorted by
+  // start, so among rows sharing a start that is the one RoutineRanges keeps.
+  var Lo := 0;
+  var Hi := High(FProcs);
+  while Lo <= Hi do begin
+    var Mid := (Lo + Hi) shr 1;
+    if FProcs[Mid].StartRva <= Rva then
+      Lo := Mid + 1
+    else
+      Hi := Mid - 1;
+  end;
+  if Hi < 0 then
+    Exit(False);
+  Routine.StartRva := FProcs[Hi].StartRva;
+  Routine.EndRva   := FProcs[Hi].EndRva;
+  Routine.Name     := FProcs[Hi].Name;
+  HasNext := Hi < High(FProcs);
+  if HasNext then
+    NextStart := FProcs[Hi + 1].StartRva;
+  Result := True;
+end;
+
+function TTD32FileReader.LineRecordsIn(LoRva, HiRva: UInt64): TArray<TLineRecord>;
+begin
+  Result := nil;
+  if HiRva <= LoRva then
+    Exit;
+  // First row at or above LoRva.
+  var Lo := 0;
+  var Hi := Length(FLineRows);
+  while Lo < Hi do begin
+    var Mid := (Lo + Hi) shr 1;
+    if FLineRows[Mid].Rva < LoRva then
+      Lo := Mid + 1
+    else
+      Hi := Mid;
+  end;
+  var Count := 0;
+  while (Lo + Count < Length(FLineRows)) and (FLineRows[Lo + Count].Rva < HiRva) do
+    Inc(Count);
+  SetLength(Result, Count);
+  for var I := 0 to Count - 1 do begin
+    Result[I].Rva       := FLineRows[Lo + I].Rva;
+    Result[I].FileIndex := FLineRows[Lo + I].FileId;
+    Result[I].Line      := FLineRows[Lo + I].Line;
+    Result[I].UnitIndex := -1;
+  end;
+end;
+
+function TTD32FileReader.LineRecordFileCount: Integer;
+begin
+  Result := Length(FSourceFiles);
+end;
+
+function TTD32FileReader.RoutinesNamedLike(const Fragment: string): TArray<TRoutineRange>;
+begin
+  Result := nil;
+  if Fragment = '' then
+    Exit;
+  for var I := 0 to High(FProcs) do begin
+    // One per distinct start, the last row of each: as RoutineRanges.
+    if (I < High(FProcs)) and (FProcs[I + 1].StartRva = FProcs[I].StartRva) then
+      Continue;
+    if Pos(Fragment, FProcs[I].Name) = 0 then
+      Continue;
+    var Range := Default(TRoutineRange);
+    Range.StartRva := FProcs[I].StartRva;
+    Range.EndRva   := FProcs[I].EndRva;
+    Range.Name     := FProcs[I].Name;
+    Result := Result + [Range];
+  end;
 end;
 
 function TTD32FileReader.GetSourceFiles: TArray<string>;

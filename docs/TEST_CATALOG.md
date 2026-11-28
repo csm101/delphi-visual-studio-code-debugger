@@ -2802,6 +2802,109 @@ in the stack walk's read routine (no large-address-aware fixture);
 `HoldEveryThread`'s `GetThreadContext` after each `SuspendThread` (the window it
 closes is far below anything a test can arrange).
 
+## AG. Engine defects fixed for 0.9.4
+
+Each was open in `KNOWN_UNKNOWNS.md`; each test fails with its fix taken out
+(the negative control is named with the test). Fixtures: `ProfilerSample`
+(`-raisecaught`, `-pkgloadeval`, `-pkgtake`), `BreakpointSample` (`-recurse`,
+`-locals`), the new `LowModuleSample` with `BreakpointSampleLib.dll`.
+
+- [x] **A detach at a first-chance exception stop leaves the exception to the
+      program** (`Detach_AtAFirstChanceExceptionStop_LeavesTheExceptionToTheProgram`,
+      `CodePatchTests.pas`, attach with the Delphi filter on, both bitnesses):
+      the program raises once and catches it; detached from at the stop, it
+      must end with code 0. Control (the held event released with
+      `DBG_CONTINUE`): exit code 3 on x64, 1 on x86 -- the `raise` returned
+      like a call.
+- [x] **The first question about a routine does not build the module's whole
+      code map** (`FirstQuestionAboutARoutine_BuildsItsPartOfTheMap_NotTheWholeMap`,
+      `BreakpointPlacementTests.pas`, a counting provider in front of the TD32
+      reader, both bitnesses): two verdicts and the copies of a line with no
+      call to `LineRecordTable` / `RoutineRanges`; a whole-module request then
+      builds the whole map. Control (the part switched off): two whole-table
+      calls for the first verdict.
+- [x] **The part of the map answers what the whole map answers**
+      (`PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures`):
+      for every line record of twelve fixture binaries (both bitnesses, a DLL,
+      a package) and of three 32-bit ones with their MAP as second routine
+      provider, and for the byte behind each record: the verdict with its
+      reason and block end, the plant decision with its reason, and the copies
+      of the line, from the part and from the whole map. Not vacuous: more
+      than 5 000 addresses, nearly all answered from a part, some only by the
+      whole map. Control (the part built without its first line record): the
+      block end of that record differs. The same comparison over a large image
+      is `DevTools\BreakpointPlanProbe -compare`.
+- [x] **A memory write over a planted breakpoint goes under it**
+      (`MemoryWrittenOverABreakpoint_GoesUnderIt_AndIsWhatTheBreakpointGivesBack`,
+      `CodePatchTests.pas`, both write entry points, both bitnesses): the `$CC`
+      stays in the target, readers of code see the byte written, the breakpoint
+      still stops on all five passes, and with the breakpoint removed the byte
+      is the one written. Control (the write not told to the breakpoint list):
+      the `$CC` is gone, no stop, and the removed breakpoint puts back the byte
+      it had saved.
+- [x] **A module loaded by an evaluation is reported to the session**
+      (`Package_LoadedByAnEvaluation_IsReportedToTheSession`, `-pkgloadeval`,
+      both bitnesses): after `LoadPackageForEval()` and one turn of the main
+      loop the package is in the module list once, and the breakpoint set in
+      its source before it existed stops when the program calls it. Control
+      (loads seen in a call not delivered): not listed, no stop.
+- [x] **Nothing is written at an unload**
+      (`Package_UnloadedByAnEvaluationThatTakesItsAddress_GetsNoByteOfTheOldMapping`,
+      `-pkgtake`, both bitnesses): with a breakpoint planted in the package, an
+      evaluation unloads it and puts zero-filled memory at its address; the
+      memory is still zero after the main loop has dealt with the unload, and
+      the program's own check passes. Control (the record removed by giving
+      its byte back): `$48` / `$68` written into the program's memory, exit
+      code 3.
+- [x] **A stop in a module mapped below the executable has its line**
+      (`StopInAModuleMappedBelowTheExecutable_HasItsSourceLine`,
+      `LowModuleSample` at `$60000000` with the DLL at `$3A000000`, both
+      bitnesses): every stop in the DLL has its line and routine name, a step
+      over lands on a line of the routine, the `finally` block stops on both
+      paths, exit code 0. Control (the old conversion): every stop "at line 0".
+      Not covered: the adapter's own build (overflow checking on), where the
+      forward conversion raised `EIntOverflow` for such a module.
+- [x] **A routine without a frame pointer shows its own parameter in every
+      activation** (`RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation`,
+      `-recurse`, both bitnesses): `Depth` is 3, 2, 1, 0 at the four stops and
+      0, 1, 2, 3 in the four frames of the innermost one. Control (the frame
+      base left at `rbp`): 5495392 everywhere, x64 only.
+- [x] **Stops in funclets and in routines without a frame pointer show the
+      routine's own locals** (`StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals`,
+      `-locals`, eleven stops, both bitnesses): parameters and locals at the
+      first line of a `finally` block run as a funclet (frame in `rdx`), behind
+      a call inside the block (frame kept in `rbx`), in the funclet as the
+      caller of a routine stopped in, and in the funclets of three activations
+      of one routine. Control (funclets left at `rbp`): fourteen wrong values
+      on x64.
+- [x] **A MAP reader with nothing to index is not "still indexing"**
+      (`IndexingPending_WithNoFileToIndex_IsFalse`,
+      `IndexingPending_WhileTheIndexIsBuilt_ThenFalseOnceItIsReady`,
+      `MapReaderTests.pas`): never loaded, a file that does not exist, an empty
+      file; and the real MAP is "not pending" only once its tables are there.
+      Control (the old answer): "a reader nothing was loaded into reports
+      indexing".
+- [x] **`WinDebuggerBase.pas` restores overflow checking to what it was**
+      (`WinDebuggerBase_RestoresOverflowCheckingToWhatItWas`,
+      `BugRegressionTests.pas`, `TCompilerSwitchTests`): read from the source,
+      since a compiled unit does not say which switches a statement was
+      compiled with -- every line that switches `Q` is one of the two forms
+      that save and restore it, and they pair up. Control (one pair written as
+      `{$Q-}` / `{$Q+}`): both lines named.
+
+- [x] **The `end;` of a routine with an implicit finally stops on the plain
+      path only, on both bitnesses**
+      (`EndOfARoutineWithAnImplicitFinally_StopsWhereTheCompilerPutItsLine`,
+      `BreakpointPlacementTests.pas`): one stop for two calls of
+      `ImplicitFinally`, one of them left by an exception. A decision, not a
+      fix (`DAP_DEBUGGER_ARCHITECTURE.md`, "Breakpoints"): the test pins what
+      is, and found that x86 behaves the same -- two stops had been expected
+      there.
+
+Not covered: a leaf routine with no unwind data still shows no locals; a
+funclet whose prologue is not the one dcc64 gives a finally block is left as
+before.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence
