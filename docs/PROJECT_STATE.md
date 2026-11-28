@@ -801,8 +801,13 @@ a `$CC` on every confirmed line that records the line's first execution and
 lets the program run on without a stop; every reader of code sees the
 program's bytes through the map. Not reachable from MCP yet. The test fixtures
 no longer open dialogs: they write their failures instead (`CLAUDE.md`).
-Suite on the branch: 1577 found / 1573 pass / 0 fail / 4 ignored. Next:
-increment 6, the results store and the session registry.
+Increment 6 is done: the results store (`ProfileStore.pas`, SQLite through
+`winsqlite3.dll`, schema shared with the reference profiler), the session
+registry, accumulation of several runs and processes into one session, and
+the reference project read from its binaries. Suite on the branch: 1593 found
+/ 1589 pass / 0 fail / 4 ignored. Next: increment 7, coverage stage 1 over
+MCP. In parallel: the sampling walkers (increment 12) and the open defects of
+the released engine for 0.9.4.
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

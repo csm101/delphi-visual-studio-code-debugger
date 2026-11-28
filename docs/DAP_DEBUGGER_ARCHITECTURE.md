@@ -156,6 +156,14 @@ The debugger engine is exposed through two frontends:
   profiling or coverage collection, parsed once and applied to code maps.
   Depends on `CodeMap.pas` only. See "Scope" below. Nothing in the adapter or
   the MCP server uses it yet.
+- `SqliteApi.pas` — the binding to the SQLite that ships with Windows
+  (`winsqlite3.dll`), loaded dynamically from the system directory, and
+  `TSqliteDatabase` / `TSqliteStatement` over it. RTL and Windows API only.
+- `ProfileStore.pas`, `ProfileSessions.pas`, `ProfileReference.pas` — the
+  results store of a collection (`TProfileStore`), the sessions root and the
+  session registry (`TProfileSessionRegistry`), and the coverage reference read
+  from built binaries (`TReferenceBinary`, `AddReferenceToStore`). See "Results
+  store" below. Used by the tests and a DevTool; no front end uses them yet.
 - `PackageInfoReader.pas` — `ReadPackageInfo` / `ParsePackageInfo`: the unit
   list and the requires list of a binary's `PACKAGEINFO` resource, read from
   the file mapped as data. RTL and Windows API only. The DAP front end's
@@ -2024,6 +2032,287 @@ change, within the noise between two rounds of one build.
   installed. The notice about a foreign breakpoint
   instruction says what happened; the remedy is to leave such routines (or the
   units that hook them) out of the request.
+
+## Results store
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 6. Where the results of a collection
+live: one SQLite database per session, in a session directory. It is the
+interchange format between front ends (a finished collection is read from the
+file, never from the process that produced it), and several runs of several
+executables, written by different server processes, append to one database.
+
+| unit | what |
+|---|---|
+| `SqliteApi.pas` | the binding to `winsqlite3.dll`; `TSqliteDatabase`, `TSqliteStatement` |
+| `ProfileStore.pas` | `TProfileStore`: schema, runs, module registration, hits, the reference, summaries, queries |
+| `ProfileSessions.pas` | `TProfileSessionRegistry`: the sessions root, ids, names, the default session, archives, delete |
+| `ProfileReference.pas` | `TReferenceBinary`, `AddReferenceToStore`: the coverage reference read from built binaries |
+
+Nothing above the core uses it yet: no MCP tool, no collector. The tests
+(`TEST_CATALOG.md`, "AG") and `DevTools\ProfileStoreProbe` are its users.
+
+### SQLite from Windows
+
+- `winsqlite3.dll` is loaded at first use, once per process, from the system
+  directory only (`LOAD_LIBRARY_SEARCH_SYSTEM32`). A missing library, a missing
+  export or a version older than 3.8.2 makes `SqliteAvailable` answer False with
+  the reason; opening a database then raises `ESqliteUnavailable` carrying it.
+  Nothing is raised at load time and nothing else of the engine depends on it.
+  `SqliteProbeLibrary` checks another DLL without touching the binding.
+- **x86: `stdcall`.** Measured on the SysWOW64 copy (3.53.4): `sqlite3_close`,
+  `sqlite3_close_v2`, `sqlite3_finalize`, `sqlite3_reset` and `sqlite3_errcode`
+  return with their one pushed argument removed by the callee. The
+  `sqlite3.dll` that sqlite.org ships is `cdecl` on x86, so shipping it beside
+  the server (assumption 11's fallback) means changing every declaration. On x64
+  there is one convention. The binding is only exercised on x64: the runner,
+  the adapter and the MCP server are 64-bit programs.
+- Text crosses as UTF-8, integers as 64-bit; blobs and NULL are bound; named
+  parameters are looked up once per statement. The SQL avoids what an old
+  library refuses: no UPSERT (3.24), window functions, row values, `RETURNING`,
+  `VACUUM INTO`. The tests use `pragma_table_info` (3.16), the store does not.
+
+### The schema
+
+`schema_info.version` is the version of the schema **shared** with the reference
+profiler (`net-android-debugger-profiler`, `ResultSchema.cs`): 4. The native
+tables have their own version in `native_schema_info` (same three columns): 1.
+A database with either version newer than the build is refused, naming both
+versions; a database without `native_schema_info` (one the reference profiler
+wrote) is refused as "not written by this debugger". An older native version is
+to be upgraded in place by migration steps when opened for writing; version 1
+is the first, so none exist, and such a file is refused for writing.
+
+Shared, created with the reference's DDL character for character (columns,
+types, defaults, indexes; pinned by
+`SharedTables_MatchTheReferenceProfilersDdl_ColumnByColumn`): `schema_info`,
+`session`, `segment`, `method`, `thread`, `sample_stat`, `sample_tree`,
+`sample_edge`, `timing_stat`, `timing_tree`. Not created: `type`,
+`alloc_by_type`, `alloc_by_site`, `heap_snapshot`, `heap_by_type` (a managed
+heap). Native:
+
+| table | rows |
+|---|---|
+| `native_schema_info` | the native version |
+| `run` | one per execution that added results: program, arguments, start, end, state, exit code, server pid, machine, stops, synthetic calls |
+| `module` | one per module identity: name, path, file size, image size, time stamp, bitness, formats, `is_reference`, `is_measured`, records, unmatched hits |
+| `run_module` | which modules each run measured |
+| `source_file` | one per source identity: name, recorded and resolved path, SHA-256, line count, modification time, `in_scope`, `conflict_of` |
+| `routine_lines` | the lines of each routine of each file as first recorded: what tells two files of one key apart |
+| `method_identity` | what makes code-map routines one `method` row, and its `source_file` id |
+| `module_line` | per module and (file, line, method): records, records that ran |
+| `coverage_hit` | per (module, RVA): hits, exact, and the run's last write (idempotence) |
+| `coverage_line` | per (file, line, method): records, records that ran, hits, exact, `from_reference`, `from_measured` |
+| `coverage_method`, `coverage_file` | lines, lines covered; calls (routine); routines, routines covered (file) |
+| `reference` | the binaries that fix the total: path, module, size, time stamp, format, when read, lines, stale files |
+| `notice` | what was noticed instead of used silently, one per kind, module and file |
+| `sample_line`, `line_stat` | per (file, line, method), for sampling and line-level time; empty until their increments |
+
+What sharing forced:
+
+- **Two version numbers.** The shared `version` must say 4 for the viewer to
+  read `method.source_file` (it checks `>= 4`), so the native schema cannot use
+  it.
+- **`method` is one row per routine by SOURCE identity** (unit, name, source
+  file, first line), so that the same routine in a package and in an executable
+  is one routine. Its `module` and `runtime_method_id` (module-relative RVA)
+  name the module it was first seen in, the reference first when there is one;
+  the other instances are in `module_line`. `method.source_file` is text (the
+  resolved path, else the name): the link to `source_file` is native
+  (`method_identity`). `signature` is empty (TD32 names carry no signature on
+  x64 and a mangled one inside the name on x86); `token` and `is_wait_frame` are 0.
+- **`session`** holds one row for a session that may span many runs:
+  `package` is the program's file name at creation, `mode` is `Coverage`,
+  `spec_json` the collection's specification; `device_serial`, `trace_file`,
+  `total_samples`, `samples_with_stack` and `duration_ms` stay NULL. The runs are
+  the native `run` table.
+- **The viewer knows no `Coverage` mode**: it opens a store database, reads the
+  session, segments, methods and their sources, and lists the sessions root and
+  archives (`ReferenceViewer_ReadsAStoreDatabase_WithItsOwnCode`), and has no
+  report for it.
+
+**The rollback journal, not WAL.** The reference viewer's SQLite (FireDAC,
+`OpenMode=ReadOnly`) fails with "disk I/O error" on a WAL database whose `-shm`
+file is gone, which it is as soon as the last writer closes it; the same file in
+rollback mode opens. The reference profiler's own databases are rollback-journal
+too: its `PRAGMA journal_mode = WAL` runs inside a transaction, where SQLite
+ignores it (`docs/TRAPS.md`). A connection has a busy timeout of 60 s and 32 MB
+of page cache; every write is one `BEGIN IMMEDIATE` transaction.
+
+### Source identity
+
+The plan's key ("the path the debug information recorded, otherwise unit and
+file name, plus a hash") does not separate two files of one name in practice:
+TD32 and JDBG record names only, two `Unit1.pas` are both unit `Unit1`, and a
+resolver that finds the first file of a name gives both the same path and so the
+same hash. Built instead:
+
+1. The **key** is the resolved path, normalised (`TProfileScope.NormalizedAbsolutePath`),
+   when the file was found; the recorded path when it is absolute; otherwise
+   the file name alone (`name:unit1.pas`). The unit is not in it: a generic's
+   file is referenced from every instantiating unit.
+2. A file registered under a key the session has is **checked by its line
+   tables**. A routine name (unit and routine) the two have in common AGREES
+   when one of the session's line lists of that routine equals one of the new
+   module's (lists, so that overloads and linker-dropped routines do not
+   contradict), and DISAGREES otherwise. More agreements than disagreements is
+   the same file; the routines that differ are named in a
+   `routine-lines-differ` notice and each module's hits stay on the lines it
+   recorded. Otherwise it is another file, or the source changed above the
+   routines between the builds: the new file gets a row of its own, `key#2`,
+   `conflict_of` pointing at the first, and an `identity-conflict` notice names
+   the routines and both line lists. A file known by name only must in
+   addition share at least one routine. Each candidate row of the key is tried
+   in order. The majority, rather than "any disagreement splits", is measured:
+   `TestSubject.bpl` for x64 and for x86 disagree on one routine of
+   `TestTargetCore.pas` (`RunDeepNestedRaise`, a record on line 971 only on
+   x86) and one of `TestTargetConflict1.pas` (`TouchSharedAmbiguous1`, a
+   record on line 75 only on x64) and agree on all the others; the strict rule
+   split both files (negative control of
+   `SameUnitsCompiledForBothBitnesses_AreOneFileEach_TheRoutinesThatDifferReported`).
+3. The **SHA-256** of the resolved file is kept from the first registration; a
+   later module that reads other content on disk, while its line tables agree,
+   is merged and noticed (`content-changed`).
+
+Measured: `TestTargetCore.pas` and the thirteen other subject units in
+`TestTarget.exe` and `TestSubject.bpl` merge without a conflict or a differing
+routine on each bitness (assumption 18), and the x86 and x64 builds merge with
+two routines reported. A file whose only common routine differs cannot be
+decided by a majority: `TestTarget.dpr`'s main block has a record on line 52
+on x86 only, so the x86 and x64 `TestTarget.dpr` are two files of a session
+that holds both executables (reported).
+
+### Modules, runs and hits
+
+- **Module identity** = file name, PE `TimeDateStamp`, `SizeOfImage`, file size
+  (`TStoreModuleIdentity.Key`; the Delphi linker writes the real build time).
+  The path is not part of it: a copied binary is the same module. A **rebuilt**
+  module is another module row; its hits are kept by (module, RVA) apart from
+  the old build's and meet them only at source lines. If the rebuild moved
+  lines, rule 2 above splits the file.
+- **Registration** (`RegisterModule`) takes the code map and the records a
+  collector armed (module-relative RVAs). It creates the source files, routines
+  and lines, records per (module, file, line, method) how many records the line
+  has, and returns a `TStoreModule` that maps an RVA to its line row. A second
+  registration of the same identity and origin writes only what is new (1.4 s
+  for the largest image, against 3.8 s the first time).
+- **Hits** (`AddHits`) are written by (module, RVA). Nil counts mean one-shots:
+  each record that ran adds 1 per run (a lower bound, "1+"; `hits_exact` 0).
+  Counts mean exact counters, cumulative over the run. Either way a write is
+  idempotent within a run (`last_run_id`, `last_run_hits`): a collector writes
+  everything it has at a snapshot and again at the end, and only the difference
+  is added. A counter that went backwards counts as restarted.
+- `records` of a line = the most records it has in one module; `records_ran` =
+  the most that ran in one module. So a `finally` line's funclet copy counts in
+  its own module, and the same line in a package and an executable is not two
+  records.
+- `calls` of a routine = the hits of its first record.
+- An address that is no registered record is counted on the module
+  (`unmatched_hits`) and noticed, never attributed.
+- `ClearHits` forgets every hit and keeps lines, routines and the reference.
+- Two processes: every write reads what it needs (the module's known hits)
+  inside its `BEGIN IMMEDIATE`, so a second writer waits and then sees the first
+  one's rows. `TwoProcessesAppendingToOneSession_LoseNothing` and its negative
+  control: without the transaction 1 333 of 1 866 records lost updates.
+
+### Aggregation and queries
+
+`coverage_line`, `coverage_method` and `coverage_file` are maintained at every
+write, for the rows the write touched (set-based statements over temporary id
+tables; line rows written in primary-key order -- in hash order the same 700 000
+updates took 14 s instead of 2.4 s). A line is covered when any of its rows has
+hits. Queries: `Totals`, `Summary` (by module, unit, file, class, routine; most
+uncovered lines first), `LinesOfFile`, `SourceFiles` / `FindSourceFiles`,
+`Runs`, `Notices`, `ReferenceFiles`, `CountOf`; `Database` for a front end's own
+read-only SQL. `LastTimings` says where the last write spent its time.
+
+### The reference
+
+`TReferenceBinary.Read` loads a binary's debug information the way a session
+loads a module's (embedded TD32, else a fresh `.tds`; a fresh MAP, waited for
+until its publics are indexed; JCL data linked in or in a fresh `.jdbg`), runs
+`TLiveCodeAnalysis.ConfirmedLineRecords` over the file (the call a collector arms
+with), and builds the code map with the resolver. `Select` keeps the confirmed
+records in the reference's scope: an include list or a source root as for a
+collection; with neither, records whose file is the own source of their unit
+(file name = unit name) and, when the binary has `PACKAGEINFO`, a unit it
+contains. `AddReferenceToStore` does it for each binary and calls
+`TProfileStore.AddReference`, which registers the binary as a module with
+`is_reference` and the lines as `from_reference`, and reports:
+
+- a resolved source file newer than the binary (`source-newer-than-binary`);
+- a line record of a unit's own file past the end of that file
+  (`line-beyond-end-of-file`; own file only, because generic code carries line
+  numbers past the end of the instantiating unit's file);
+- a source file not found (`source-not-found`).
+
+They count as stale files in the `reference` row and in the result; the lines
+are added anyway. `ReferenceFiles` is the reference set a collection's scope
+takes (`TProfileScopeOptions.HasReferenceFiles`). A measured module's line in a
+reference file that the reference lacks (a generic only a test instantiates)
+joins the total, whether or not it ran (the plan names only the case where it
+ran). The reference binary measured itself (a package the tests load) is the
+same module identity: its lines become `from_measured` as well.
+
+### The registry
+
+- Root: `DELPHI_DEBUGGER_SESSIONS_ROOT`, else
+  `%LOCALAPPDATA%\DelphiWin64Debugger\sessions`, or one passed to the
+  constructor. `CreateSessionAt` / `SessionAt` use a directory of their own.
+- Layout, that of the reference profiler (its viewer's `ListSessions` and
+  `ListArchives` read it): `<root>\<id>\session.db`, `session.json` (`Id`,
+  `Name`, `Mode`, `Package`, `CreatedUtc`, `Product`; written beside and moved
+  over), `archives\<name>.db` + `<name>.json`.
+- Id: `yyyyMMdd-HHmmss-<name or program>-<mode>`, local time, characters
+  outside `[A-Za-z0-9._]` as `_`; creating the directory reserves it, so a
+  second process in the same second gets `-2`. The name lives in
+  `session.json`; `Rename` changes it, never the id. `Find` takes an id or a
+  name only one session has.
+- Default session: the one this process created last under that root, else
+  the newest directory (ids sort by time).
+- Archive: SQLite's backup API, safe while the session is written; it opens
+  like a session. Delete: the database first, refused while any process has it
+  open, so a session is never left half deleted.
+
+### How the next increments call it
+
+| caller | calls |
+|---|---|
+| `TCoverageCollector` (increment 7) | `Registry.CreateSession` (or `Find` for `appendTo`) and `OpenStore`; `BeginRun`; at each module's arming `TStoreModuleIdentity.FromFile(path)` and `RegisterModule(run, identity, map, armed RVAs)` -- the map from `TLiveCodeAnalysis`, the RVAs from `TLineProbeHost`; at a snapshot and at the end `AddHits(run, module, LineProbes.Hits(name), nil)` and `AddSegment`; `EndRun` with the exit code, stops and synthetic calls; `SetSessionState` |
+| `coverage_summary`, `coverage_uncovered`, `profile_annotate_source`, `profile_report` (7) | `Summary`, `FindSourceFiles` + `LinesOfFile`, `Totals`, `Notices`, `Runs`, read-only stores |
+| `profile_sessions`, `profile_rename_session`, `profile_delete_session` (7, 8) | `Sessions`, `DefaultSession`, `Rename`, `Delete` |
+| `appendTo` (8) | the same store, a new `BeginRun`: accumulation is not a separate operation |
+| `coverage_reference` (8) | `AddReferenceToStore(store, binaries, scope, resolver)`; the next collection takes `ReferenceFiles` as its scope |
+| `coverage_diff` (8) | two read-only stores, `FindSourceFiles` + `LinesOfFile` per file, matched by `TStoreSourceFile.Identity` |
+| `profile_archive`, `profile_archives` (8) | `Archive`, `Archives` |
+| the command-line tool (step 2) | `CreateSessionAt(dir)` / `SessionAt(dir)` for an explicit directory, the same writes per test executable, `Totals` for the threshold, the queries for the exporters |
+
+### Cost
+
+Measured with `DevTools\ProfileStoreProbe` (`DevTools\README.md`) on the 591 MB
+x64 image, scope = its own source tree (5 907 files), database on disk:
+
+| | |
+|---|---|
+| debug information (TD32 + MAP) / routine analysis / code map | 7.4 s / 4.1 s / 0.5 s |
+| records confirmed / in scope | 2 876 724 / 739 631 |
+| reference into the store | 6.9 s: 702 473 lines, 101 062 routines, 4 329 files, 45 notices |
+| the same module registered as measured, first time / next run | 3.8 s / 1.4 s |
+| every record hit, one write / again in the same run / a second run, half | 4.8 s (154 000 records/s) / 0.4 s / 2.2 s |
+| database file after all that | 119 MB |
+
+Fixtures: a reference of `TestSubject.bpl` (1 826 records) in 16 ms, its hits
+in 8 ms.
+
+### Limits
+
+- No front end uses it; no collector writes it (increment 7).
+- A file not resolved and sharing no routine with a file of its name is kept
+  apart even when it is the same file: nothing shows that it is.
+- A file with one routine in common whose lines differ (a `.dpr` main block
+  across bitnesses) is split; a source edited below most of its routines is
+  merged, with the routines that moved reported.
+- The binding was not run in a 32-bit process.
+- The reference viewer has no report for a coverage session.
 
 ## Main loop
 

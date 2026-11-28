@@ -47,6 +47,7 @@ type
     FView:          PByte;
     FFileSize:      Int64;
     FMachine:       Word;
+    FTimeDateStamp: Cardinal;
     FIs64:          Boolean;
     FImageBase:     UInt64;
     FSizeOfImage:   Cardinal;
@@ -84,6 +85,12 @@ type
     property SizeOfImage: Cardinal read FSizeOfImage;
     /// <summary>The section headers, in file order. Read-only.</summary>
     property Sections: TArray<TPeFileSection> read FSections;
+    /// <summary>The <c>TimeDateStamp</c> of the file header: when the linker
+    /// wrote the image (seconds since 1970, UTC). The Delphi linker writes the
+    /// real time of the build.</summary>
+    property TimeDateStamp: Cardinal read FTimeDateStamp;
+    /// <summary>Size of the file on disk, in bytes.</summary>
+    property FileSize: Int64 read FFileSize;
   end;
 
 implementation
@@ -139,6 +146,7 @@ begin
   if (PeOffset + 24 + 96 > FFileSize) or (PCardinal(FView + PeOffset)^ <> PE_SIGNATURE) then
     NotAnImage;
   FMachine := PWord(FView + PeOffset + 4)^;
+  FTimeDateStamp := PCardinal(FView + PeOffset + 8)^;
   var SectionCount: Integer := PWord(FView + PeOffset + 6)^;
   var OptionalSize: Integer := PWord(FView + PeOffset + 20)^;
   var Optional := FView + PeOffset + 24;

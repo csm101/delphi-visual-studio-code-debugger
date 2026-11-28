@@ -1015,6 +1015,32 @@ absurdly.
   `MachineWideRuleFile_IsNotRead` (`McpE2ETests.pas`). Project KNOWLEDGE from a
   launch.json or DDK (program, symbols, sources, modules, arguments) is fine.
 
+## The results store (SQLite)
+
+- **Never switch the store to the WAL journal without trying the reference
+  viewer on a CLOSED database.** The viewer's SQLite (FireDAC, `OpenMode=ReadOnly`)
+  cannot open a WAL database whose `-shm` file is gone -- which it is as soon as
+  the last writer closed it: "[FireDAC][Phys][SQLite] ERROR: disk I/O error".
+  The same file switched to the rollback journal opens. `winsqlite3.dll` opens
+  either. The reference profiler's own databases are rollback-journal too, its
+  `PRAGMA journal_mode = WAL` notwithstanding: the script runs inside a
+  transaction, where SQLite ignores that pragma (header bytes 18/19 of a real
+  session file are 1/1). Measured 2026-11-27; `ProfileStore.CreateNew` sets
+  `journal_mode = DELETE` on purpose.
+- **A concurrency test whose writers touch different rows proves nothing about
+  the lock.** `TwoProcessesAppendingToOneSession_LoseNothing` passed with the
+  write lock removed, because in the same run the two writers hit disjoint
+  records and a read-modify-write could not lose anything; once both update the
+  same rows the same negative control loses thousands of hits. And without a
+  pause between runs the writer that holds the lock takes it again before the
+  other one's busy handler wakes up: the two take turns in long stretches (the
+  run order switched process twice in 24 runs), which is not the interleaving
+  the test claims. Make concurrent writers share rows, assert that they
+  interleaved, and run the control.
+- **A function that returns a `reference to function` type is assigned, not
+  called, by `X := F;`** when `X` has that type: `E2010 Incompatible types:
+  'TCodeMapPathResolver' and 'Procedure'`. Write `X := F();`.
+
 ## Already evaluated and rejected — do not re-walk
 
 - Container-aware `ParseUserTypeTable`; pointer-cursor sidecar decoder;

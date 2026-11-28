@@ -54,6 +54,12 @@ call "%~dp0build_runner.bat"
 if errorlevel 1 ( echo FAILED: RunTests & exit /b 1 )
 
 echo.
+echo === Build ViewerCheck (the reference profiler's viewer; skipped if absent) ===
+rem Not fatal: when it fails to build, ProfileStoreTests says so by name.
+call "%~dp0build_viewer_check.bat"
+if errorlevel 1 echo WARNING: ViewerCheck did not build
+
+echo.
 echo === Build RunTestsParallel ===
 call "%~dp0build_parallel_runner.bat"
 if errorlevel 1 ( echo FAILED: RunTestsParallel & exit /b 1 )

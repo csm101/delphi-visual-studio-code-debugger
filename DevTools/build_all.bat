@@ -19,7 +19,7 @@ set FLAGS=-E.\Win64\Debug -NU.\Win64\Debug -NSSystem;Winapi;System.Win -U..\Debu
 if "%HAVE_JCL%"=="1" set FLAGS=%FLAGS% %JCL_FLAGS%
 
 rem Tools that do not compile without the upstream JCL sources.
-set JCL_ONLY=TdsProbe JclProbe
+set JCL_ONLY=TdsProbe JclProbe ProfileStoreProbe
 
 rem Probes that contain x86 asm and cannot build under dcc64 at all - build those
 rem with build_one32.bat. (Win32FloatAbiProbe is NOT one of them: it guards its

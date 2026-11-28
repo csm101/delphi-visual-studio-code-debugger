@@ -202,8 +202,14 @@ type
     class function RoutineMatches(const Entries: TArray<TProfileScopeEntry>;
       const LoweredName, LoweredClassPart, LoweredRoutinePart: string): Boolean; static;
     class function MatchesLowered(const Pattern, Text: string): Boolean; static;
-    class function NormalizedAbsolutePath(const Path: string): string; static;
   public
+    /// <summary>A path in the one form two spellings of the same path share:
+    /// lowercase, backslashes, <c>.</c> and <c>..</c> folded, no trailing
+    /// separator.</summary>
+    /// <remarks>Short (8.3) names, links and substituted drives are not resolved.</remarks>
+    /// <param name="Path">The path.</param>
+    /// <returns>The normalised path; empty when the path is not absolute.</returns>
+    class function NormalizedAbsolutePath(const Path: string): string; static;
     /// <summary>Parses the lists and fixes the rule that decides the scope.</summary>
     /// <param name="Options">Include and exclude lists, source root, reference set.</param>
     /// <exception cref="EProfileScopeError">An entry is malformed, the source

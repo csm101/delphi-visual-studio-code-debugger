@@ -47,8 +47,9 @@ DevTools\devtool.bat TestRsmParser samples\Debugme\Win64\Debug\Debugme.rsm
 
 ### Third-party sources
 
-`TdsProbe` and `JclProbe` compile against the upstream JCL sources. When those
-sources are absent, `build_all.bat` skips those two tools and builds the rest.
+`TdsProbe`, `JclProbe` and `ProfileStoreProbe` compile against the upstream JCL
+sources. When those sources are absent, `build_all.bat` skips those tools and
+builds the rest.
 The source roots are resolved by `..\scripts\setpaths.bat` and can be overridden from
 the environment:
 
@@ -1814,6 +1815,52 @@ the ones that are easy to get wrong:
 without a manifest whose file name contains `patch`, `setup`, `install` or
 `update` is taken for an installer: `CreateProcess` fails with error 740 and
 nothing is launched. This fixture hit it; the 64-bit build is not affected.
+
+### Results store
+
+#### ProfileStoreProbe
+
+```bat
+DevTools\Win64\Debug\ProfileStoreProbe.exe <binary>... [-src <dir>]... [-db <file>] [-hits] [-zydis <Zydis.dll>]
+
+rem the measurement of docs\PROFILER_COVERAGE_PLAN.md, increment 6
+DevTools\Win64\Debug\ProfileStoreProbe.exe c:\Athens\hydra_2\Win64\Debug\Hydra2SingleEXE.exe ^
+  -src c:\Athens\hydra_2 -db c:\Athens\__ClaudeTools\hydra2.db -hits
+```
+
+The results store (`DebuggerCore\ProfileStore.pas`, `ProfileReference.pas`) on
+real binaries read as files; nothing is launched. Each binary becomes part of a
+coverage reference: its debug information is loaded, the routine analysis
+confirms the records a probe could take, the code map is built with the
+sources resolved by name against the `-src` trees (first file of a name wins),
+the records in scope are selected (the first `-src` is the source root; without
+`-src`, the binary's own units) and written with `TProfileStore.AddReference`.
+Each step is timed, and the store's own phases are printed from
+`TProfileStore.LastTimings`. Then the rows of every table, the notices by kind
+(each `identity-conflict` in full: a source file split in two) and the size of
+the database (`-db`; the default is an in-memory database). With `-hits` the
+first binary is also registered as a measured module of a run, every record is
+hit in one write, the write is repeated in the same run (it must add nothing),
+and a second run registers it again and hits every other record: the
+throughput a collector sees. Needs the JCL sources (the reference loads JCL
+debug data). Writes nothing beside the binaries.
+
+Measured on 2026-11-28 (16C/32T), `Hydra2SingleEXE.exe` (591 MB, x64), its own
+source tree as the scope, database on disk:
+
+| | |
+|---|---|
+| debug information (TD32 + MAP) / routine analysis / code map with sources | 7.4 s / 4.1 s / 0.5 s |
+| records confirmed / in scope | 2 876 724 / 739 631 |
+| the reference into the store | 6.9 s: 702 473 lines, 101 062 routines, 4 329 source files, 45 notices (40 sources newer than the binary, 5 line records past the end of their file) |
+| registered as measured, first time / next run | 3.8 s / 1.4 s |
+| every record hit, one write / the same write again / a second run, half the records | 4.8 s (154 000 records/s) / 0.4 s / 2.2 s |
+| database file | 119 MB |
+
+`TestSubject.bpl` x64 and x86 with `TestTarget.exe` x64 and x86 in one session
+(`-src DebuggerTests\TestTarget`): 2 `routine-lines-differ` notices and 1
+`identity-conflict`, `TestTarget.dpr`, whose only routine has a record on line
+52 on x86 only.
 
 ## Source layout
 

@@ -79,7 +79,12 @@ uses
   FixtureQuietTests in 'FixtureQuietTests.pas',
   CodePatchMap    in '..\DebuggerCore\CodePatchMap.pas',
   LineProbes      in '..\DebuggerCore\LineProbes.pas',
-  CodePatchTests  in 'CodePatchTests.pas';
+  CodePatchTests  in 'CodePatchTests.pas',
+  SqliteApi       in '..\DebuggerCore\SqliteApi.pas',
+  ProfileStore    in '..\DebuggerCore\ProfileStore.pas',
+  ProfileSessions in '..\DebuggerCore\ProfileSessions.pas',
+  ProfileReference in '..\DebuggerCore\ProfileReference.pas',
+  ProfileStoreTests in 'ProfileStoreTests.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because
@@ -242,6 +247,10 @@ begin
   // Inherited by every adapter and target this runner or the engine starts: no
   // Windows error box and no Error Reporting dialog from a test (docs/TRAPS.md).
   SetErrorMode(GetErrorMode or SEM_FAILCRITICALERRORS or SEM_NOGPFAULTERRORBOX or SEM_NOOPENFILEERRORBOX);
+  // Started hidden by ProfileStoreTests as the second process that appends to
+  // one session database: do that and nothing else.
+  if RunStoreWriterIfAsked then
+    Exit;
   try
     TDUnitX.CheckCommandLine;
     Runner  := TDUnitX.CreateRunner;

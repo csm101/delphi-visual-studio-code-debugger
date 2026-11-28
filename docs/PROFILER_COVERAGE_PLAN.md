@@ -1622,6 +1622,64 @@ Limits: a line run by another thread while the debugger's own call is running
 on a thread that suspended that line's probe is not recorded; lines that run
 before a module's debug information is ready are not recorded.
 
+## Verified in increment 6: the results store
+
+2026-11-28. `SqliteApi.pas` (`winsqlite3.dll`), `ProfileStore.pas`
+(`TProfileStore`), `ProfileSessions.pas` (`TProfileSessionRegistry`),
+`ProfileReference.pas` (a reference read from binaries with no process),
+DevTool `ProfileStoreProbe`. Mechanism and schema in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Results store"; tests in `TEST_CATALOG.md`,
+"AG". Suite: 1593 found / 1589 pass / 0 fail / 4 ignored (16 new).
+
+**The schema is shared with the reference profiler, verbatim.** Its ten
+shared tables are created from the reference's own schema text, version 4,
+and a test compares them column by column with that repository's live file.
+The reference viewer's own store unit, compiled unchanged into a test
+program, opens a database written here, reads its session, segments and
+methods, and lists its sessions and archives. It shows the mode as "Unknown"
+and no report: the viewer has no coverage mode yet. What that repository would
+need is listed in `DAP_DEBUGGER_ARCHITECTURE.md`, "Results store".
+
+**Accumulation.** One database per session, any number of runs in it (a
+native `run` table), by any number of server processes: every write is one
+`BEGIN IMMEDIATE` transaction, and two processes writing 20 runs each into the
+same rows lose nothing. A one-shot adds 1 per run, so a stored count reads
+"ran in at least N runs"; exact counts add their difference since the run's
+last write, so a snapshot followed by the final write counts once.
+
+**Identity.** A module is its file name, PE time stamp, image size and file
+size; a rebuild is another module, whose hits meet the old build's only at
+source lines. A source file is its resolved path, else its recorded path,
+else its name; two files that come out with the same key are told apart by
+their line tables (a majority of shared routines with the same lines makes
+them one file, with a notice naming the routines that differ). Strict
+equality was refuted: the 32- and 64-bit builds of one unit differ in two
+routines on the fixtures.
+
+**The reference** reads each binary's debug information from the file, keeps
+the confirmed records in scope (the include list or source root; otherwise
+the binary's own units), stores them as lines with zero hits, and reports
+sources newer than the binary or shorter than its line records. On the
+largest x64 image with its whole source tree as scope: 739 631 records in
+scope, 702 473 lines, 19.6 s end to end (7.4 s of it loading the debug
+information), a 108 MB database. Hits for every record of that image: 4.8 s
+for the first write, 0.4 s for the same write again.
+
+What was built differently from the sections above:
+
+- Two schema versions: the shared one stays 4 (the viewer reads source
+  columns only from 4 on) and the native tables carry their own.
+- Rollback journal, not WAL: the viewer's read-only open of a closed WAL
+  database fails, and the reference's own databases turn out to be
+  rollback-journal too (its WAL pragma runs inside a transaction, where SQLite
+  ignores it).
+- "Every hit count reads 1+" became "1 per run"; `coverage_file` counts
+  routines, not calls; only confirmed records count, on both sides of a
+  percentage; lines that a measured module has in a reference file join the
+  total whether or not they ran.
+- Assumption 11's fallback is not a drop-in: `sqlite3.dll` is `cdecl` on x86
+  where `winsqlite3.dll` is `stdcall` (measured).
+
 ## Assumptions to measure
 
 After increment 0: 1, 2, 8, 15, 17 and 18 are settled as stated under

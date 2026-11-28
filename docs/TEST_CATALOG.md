@@ -2802,6 +2802,147 @@ in the stack walk's read routine (no large-address-aware fixture);
 `HoldEveryThread`'s `GetThreadContext` after each `SuspendThread` (the window it
 closes is far below anything a test can arrange).
 
+## AG. The results store and the session registry (PROFILER_COVERAGE_PLAN.md increment 6)
+
+`DebuggerTests\ProfileStoreTests.pas`, fixture `TProfileStoreTests`. No MCP, no
+DAP. Databases on disk live in a scratch directory under `%TEMP%` that each test
+deletes; the user's sessions root is never touched. Binaries read as files:
+`TestTarget.exe`, `TestSubject.bpl`, `TestPackage.bpl` (both bitnesses where
+noted); the one live test drives `TDebugSession` on `ProfilerSample.exe`.
+Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Results store". Tests that cover
+both bitnesses collect their failures.
+
+The binding and the schema:
+
+- [x] **winsqlite3.dll round-trips text, integers, blobs and NULL; a missing
+      library is reported** (`Sqlite_BindsTextIntegersBlobsAndNull_AndAMissingLibraryIsReported`):
+      non-ASCII text, `Low(Int64)` to `High(Int64)`, a blob with zero bytes,
+      named parameters, a statement re-bound after a step, an SQL error that
+      names the problem; `SqliteProbeLibrary` on a missing DLL and on one
+      without the functions says which, and leaves the process binding alone.
+      The runner is 64-bit: the x86 `stdcall` convention is measured, not tested
+      (see "Results store").
+- [x] **In memory: every shared and native table, the session row**
+      (`InMemory_HasTheSharedAndNativeSchema_AndTheSessionRow`).
+- [x] **On disk: written, closed, reopened read-only, the same; rollback journal**
+      (`OnDisk_WrittenClosedReopened_ReadsTheSame_AndUsesTheRollbackJournal`):
+      totals, the run (exit code, stops, calls, server pid), the segment; the
+      file header says rollback journal and no `-wal` is left; a write to a
+      read-only store is refused.
+- [x] **The shared tables equal the reference profiler's DDL, column by column**
+      (`SharedTables_MatchTheReferenceProfilersDdl_ColumnByColumn`): reads
+      `ResultSchema.cs` from the reference repository when it is checked out
+      beside this one (or at `NAP_PROFILER_ROOT`), else a snapshot of version 4
+      in the test; names, declared types, NOT NULL, defaults, primary keys and
+      indexes of every shared table; the version number; the reference's
+      tables not created here are named (`type`, `alloc_by_type`,
+      `alloc_by_site`, `heap_snapshot`, `heap_by_type`), so a table the
+      reference adds fails the test.
+- [x] **The reference viewer reads a store database with its own code**
+      (`ReferenceViewer_ReadsAStoreDatabase_WithItsOwnCode`):
+      `DebuggerTests\ViewerCheck\ViewerCheck.exe` is the viewer's
+      `gui\src\uSessionStore.pas` compiled in place (`build_viewer_check.bat`,
+      called by `build_and_run.bat`); it opens the database, reads the schema
+      version, the session row, the segments, a method and its source, and
+      lists the sessions root. Pinned as well: it reports mode "Unknown" and no
+      report for a coverage session (the change it needs is in its own
+      repository). Passes with a message when the reference repository is not
+      there; fails when it is and the checker was not built.
+- [x] **A newer schema is refused; so is a database of the reference profiler**
+      (`NewerSchema_IsRefused_AndADatabaseOfTheReferenceProfilerToo`): shared
+      and native version each raised by one, read-only and read-write; the
+      refusal names both versions.
+
+Source identity:
+
+- [x] **Two different files of one name are kept apart**
+      (`SameNameDifferentFiles_AreKeptApart_ByPathByLinesAndByName`): two
+      modules with a `Unit1.pas` of unit `Unit1` whose `TForm1.FormCreate` has
+      other lines -- resolved to two paths, to ONE path, and not resolved: two
+      files each time, hits never cross, one conflict noticed where the path
+      cannot tell them apart; a third module with the first one's file merges
+      into it; a fourth, known by name only and sharing no routine, is kept
+      apart. Negative control (the line check answers "same file" always): 6
+      problems, "resolved to ONE path: 1 source files named Unit1.pas, expected 2".
+- [x] **A rebuilt module is another module and meets the old build at source
+      lines** (`RebuiltModule_IsAnotherModule_AndMeetsTheOldBuildAtSourceLines`):
+      two builds of one source (two time stamps), one file, hits summed per
+      line; a third build from an edited source is kept apart and noticed.
+- [x] **The same units compiled for both bitnesses are one file each**
+      (`SameUnitsCompiledForBothBitnesses_AreOneFileEach_TheRoutinesThatDifferReported`):
+      `TestSubject.bpl` x64 and x86 in one session; no conflict, one row per
+      file name, every `routine-lines-differ` notice names its routines.
+      Negative control (any disagreement splits the file): "a unit of the two
+      bitnesses was split in two | testtargetconflict1.pas is 2 files of the
+      session | testtargetcore.pas is 2 files of the session".
+
+Hits and accumulation:
+
+- [x] **Once per run; exact counts are deltas; stray addresses apart**
+      (`Hits_CountOncePerRun_ExactCountsAreDeltas_StrayAddressesApart`): a
+      one-shot written at a snapshot and again at the end counts once, a second
+      run counts again, `1+` lines are not exact; cumulative exact counts of a
+      run add their difference; the entry line's count is the routine's calls;
+      a clear empties every hit; addresses that are no record are counted on
+      the module and noticed. Negative control (no per-run memory): "a one-shot
+      written twice in a run counted twice" and five more.
+- [x] **Two fixture binaries sharing units, one session**
+      (`TwoFixtureBinariesSharingUnits_AccumulateIntoOneSession`, both
+      bitnesses): run 1 runs half of the routines of `TestTargetCore.pas` in
+      `TestTarget.exe`, run 2 the other half in `TestSubject.bpl`; one
+      `TestTargetCore.pas`, no conflict (assumption 18), lines covered = the
+      union computed from the two code maps.
+- [x] **Two processes appending to one session at the same time lose nothing**
+      (`TwoProcessesAppendingToOneSession_LoseNothing`): this runner and a second
+      one started hidden (`RunTests.exe --profile-store-writer`) each append 20
+      runs of `TestTarget.exe` (x64), registering the module in every run and
+      hitting mostly the same records; both start at a file barrier; the run
+      order must switch process at least three times; every record's count,
+      the sum over the lines and `PRAGMA integrity_check` are checked. Negative
+      control (the hit write without its `BEGIN IMMEDIATE` transaction): "1333
+      records of 1866 have a wrong hit count: an update was lost | 50476 hits
+      stored, 53320 written"; with the writers updating disjoint rows the same
+      control passed, which is why they share rows now.
+
+The reference:
+
+- [x] **A unit no measured module contains is lines with zero hits**
+      (`ReferenceUnitNoMeasuredModuleContains_IsLinesWithZeroHits`, both
+      bitnesses): reference `TestSubject.bpl` + `TestPackage.bpl`, measured
+      `TestTarget.exe` scoped by the reference's files with every line run;
+      the total does not move, every line of `TestPkgUnit.pas` has zero hits and
+      comes from the reference only, and the uncovered lines are exactly the
+      lines no measured module has (the routines the linker dropped).
+- [x] **A reference built from changed sources is reported**
+      (`ReferenceBuiltFromChangedSources_IsReported`): `TestPackage.bpl` with a
+      copy of its source older than the binary (nothing), newer (one stale file,
+      a "newer" notice), cut to five lines (one stale file, a "past the end"
+      notice); the reference row records it and the lines are used anyway.
+
+The registry:
+
+- [x] **Ids, names, the default session, archives, delete**
+      (`Registry_IdsNamesDefaultSessionArchivesAndDelete`): the root follows
+      `DELPHI_DEBUGGER_SESSIONS_ROOT`; ids `yyyyMMdd-HHmmss-<name>-coverage`, a
+      second in the same second gets a suffix, an unnamed session is named after
+      its program; the default is the session this process created last, also
+      for another registry object; find by id and by a unique name, rename keeps
+      the id; an archive taken while the session is open opens like a session
+      and holds its results; an archive name is not taken twice; a delete is
+      refused while a store is open and leaves the session whole; a session in
+      a directory of its own.
+
+Live:
+
+- [x] **Probes armed through `TDebugSession.LineProbes`, hits written through the
+      store, agree with the program's own record**
+      (`LiveProbes_HitsWrittenThroughTheStore_MatchTheProgramsOwnRecord`, both
+      bitnesses): `ProfilerSample` with every record armed at the entry stop and
+      run to its end; the armed records and the hits are registered with the
+      code map of the FILE; no address unmatched; for every marked line the
+      store's hits say what the program's record says (more than 20 lines
+      compared).
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence
