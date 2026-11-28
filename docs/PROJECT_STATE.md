@@ -825,9 +825,13 @@ answering `running` after 30 s. Three more released-engine defects are fixed:
 removing a breakpoint while other threads' traps on it were queued killed the
 debuggee (tombstones for breakpoint addresses, as the probes have); a debug
 event whose handler raised was never continued; a symbol reader's index thread
-that raised left its index pending for ever. Suite on the branch: 1702 found /
-1698 pass / 0 fail / 4 ignored. Next: the release with coverage stage 1 and the 0.9.4
-debugger fixes (owner decision 1), then increment 9 (relocation).
+that raised left its index pending for ever. Increment 9 is done: the
+instruction relocator that counting probes will need (0 failures over 251
+million relocated copies of both large images, checked by the decoder).
+Suite on the branch: 1728 found / 1724 pass / 0 fail / 4 ignored. Next: increment 10, trampolines in the
+engine. The release with coverage stage 1 and the debugger fixes (0.10.0)
+waits until the owner has used the branch on real projects; there is no
+deadline (owner, 2026-11-28).
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

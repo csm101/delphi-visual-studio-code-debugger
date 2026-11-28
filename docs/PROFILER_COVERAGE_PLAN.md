@@ -1,6 +1,6 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-28): increments 0 to 8 and 12; each
+Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 9 and 12; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1782,6 +1782,50 @@ the defect and is unchanged.
 Seen on the way, documented: on x86 a unit's final `end.` can be a line of the
 routine that follows it in the image (one line per unit at most); the entry
 stop fires the entry line's probe.
+
+## Verified in increment 9: relocation
+
+2026-11-29. `InsnRelocator.pas`, `InsnRelocatorCheck.pas` (the decoder as
+oracle), DevTool `RelocationSweep`. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Instruction relocation"; tests in `TEST_CATALOG.md`, "AO" (26, 0.7 s).
+
+**The differential.** Every instruction, and every run a jump patch would
+displace at every confirmed line record, relocated to several addresses
+(near, far, half the address space away, low memory) and decoded again at
+its new place: it must be the same instruction with the same absolute
+operands and targets.
+
+| image | copies checked | failures | time |
+|---|---|---|---|
+| largest x64, every instruction and line run | 145 068 426 | 0 | 339 s |
+| largest x86, every instruction and line run | 106 419 050 | 0 | 236 s |
+
+Of 21.6 million x64 instructions 18.8 million are relocated and 2.8 million
+refused, all calls; of the 2.87 million line runs 2.61 million are
+relocated, the rest refused because they hold a call (259 849) or a branch
+into the run itself (145). x86 alike, plus four program `int3`s and one
+`67 E3`. One step outside the computed range, every copy forced there fails
+the check. Every re-encoding rule has a mutation the differential catches.
+
+What was built differently from the sections above, or where they were
+silent:
+
+- Short branches are always widened, not only when out of range, so a copy's
+  size is known before its address is chosen. `loop` and `jrcxz` have no long
+  form: they become the same instruction over a short hop, then `jmp rel32`.
+- The relocator appends the continuation jump back to the end of the run
+  itself.
+- "Within 2 GB of the module" is imprecise: the copy must reach every target
+  of the run, the continuation, and be reachable from the patch site. On x86
+  nothing constrains it.
+- A call is refused by default (calls are never displaced). It can be copied
+  as a jump only as the trampoline of a call retargeted in place; the fault
+  redirect must then also pop the return address the call already pushed
+  (`StackAdjust`), which the "send it back to the original address" of the
+  design text leaves out.
+- Refused, and not named above: `int3` / `int n`, `66` or `67` on a branch,
+  `xbegin`, a RIP-relative operand that reaches its address only by wrapping,
+  a memory reference or address-sized immediate pointing into the run.
 
 ## Verified in increment 12: the sampling walkers
 
