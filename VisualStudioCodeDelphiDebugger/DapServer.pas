@@ -1669,7 +1669,9 @@ begin
           Body.AddPair('text',        Info.ExceptionDescription);
         end;
       end;
-      srPause:      Body.AddPair('reason', 'pause');
+      // srAttach is asked for by the MCP front end only (TAttachOptions.
+      // StopAfterAttach); should a DAP session ever ask, it is a pause.
+      srPause, srAttach: Body.AddPair('reason', 'pause');
       srDataBreakpoint: begin
         // DAP's own reason string for a watchpoint hit. Without this case the
         // stop arrived with NO reason at all, which VS Code renders as a plain

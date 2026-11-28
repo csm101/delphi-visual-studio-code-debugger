@@ -1,6 +1,8 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. **Nothing described here is built yet.**
+Decided 2026-11-26. Built so far (2026-11-28): increments 0 to 8 and 12; each
+has its "Verified in increment N" section below, which says what was built
+differently from the design text.
 
 Two kinds of statement appear below and they are not interchangeable.
 
@@ -1729,6 +1731,57 @@ Defects of the released MCP server met on the way: at the end of its input it
 spun a core for ever and kept its debuggee (fixed); the attach tools answer
 only after 30 s on a running program (not fixed, `KNOWN_UNKNOWNS.md`); the
 README said 46 tools where the server had 50.
+
+## Verified in increment 8: the collection lifecycle
+
+2026-11-28. Tools 58 -> 70: `profile_run`, `profile_wait`, `profile_pause`,
+`profile_resume`, `profile_clear`, `profile_snapshot`, `profile_archive`,
+`profile_archives`, `profile_rename_session`, `profile_delete_session`,
+`coverage_reference`, `coverage_diff`; `appendTo`, `reference` and
+`startPaused` on every `profile`. Fixtures `CoverageAccumA`, `CoverageAccumB`
+(two test programs sharing a unit, each linking one the other does not) and
+`CoverageAccumApp` (all of them plus a unit neither links, read only as a
+file). Tests in `TEST_CATALOG.md`, "AL" (26). Suite: 1687 found / 1683 pass /
+0 fail / 4 ignored.
+
+**The plan's three tests hold.** Two executables accumulate into one session,
+the second run by another server process (`runs=2`, the shared line `2+`).
+With the reference the total grows by exactly the lines of the unit neither
+program links (9 on x64, 8 on x86) and nothing else changes. A run longer than
+`waitSeconds` answers `running`, then `profile_wait` sees it to its end.
+
+**Semantics as built.**
+
+- Wait: one deferred reply, now with a kind; a second wait-class call while
+  one is pending is refused, naming the waiting tool, its request id and the
+  seconds left (`pause_execution` is carried out, and its stop answers the
+  waiting call). `profile_run` turns exception stops off unless the call
+  passes filters or rules; a stop answers `run: stopped` with the snapshot.
+- Pause: arm but ignore. Probes stay; a hit while paused restores the byte and
+  records nothing, the probe is parked, and `profile_resume` writes the parked
+  ones back. Cheaper than disarming and re-arming, which would hold every
+  thread twice for writes over the whole scope.
+- Clear: forgets this run only; earlier runs of an appended session stay.
+- Reference: the include list, else the files under the source root, else the
+  binary's own units; all or nothing (a binary that cannot be read refuses the
+  whole request). Runs added to a session with a reference measure its files.
+  The reference now takes the records outside routine ranges that the
+  collector measures, or anonymous-method bodies counted as "found only in
+  the measured modules". On the largest x64 image: 20.6 s, 708 617 lines.
+- `coverage_diff` matches by source-file identity and line, both directions.
+- An archive is read by giving its database path as `sessionId`.
+
+**The attach stops (owner decision).** After `DebugActiveProcess` Windows
+raises a breakpoint on a thread of its own; the engine consumed it as the
+start-up break and reported nothing, so the attach tools waited out a 30 s
+timer. That break is now kept as a stop (`srAttach`) when the front end asks
+for it: the MCP attach tools answer in 60-100 ms with the program stopped. A
+32-bit target has exactly one attach break, the native one. DAP did not have
+the defect and is unchanged.
+
+Seen on the way, documented: on x86 a unit's final `end.` can be a line of the
+routine that follows it in the image (one line per unit at most); the entry
+stop fires the entry line's probe.
 
 ## Verified in increment 12: the sampling walkers
 

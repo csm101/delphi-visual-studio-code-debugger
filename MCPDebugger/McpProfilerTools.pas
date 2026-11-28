@@ -9,12 +9,17 @@
 // (ProfilerHost, CoverageCollector, ProfileStore, CoverageReport). A front end
 // that is not this server needs no code from here.
 //
-// Control tools (profile_start, profile_stop, profile_status) answer JSON like
-// every other tool of the server. Query tools (profile_sessions,
-// coverage_summary, coverage_uncovered, profile_annotate_source,
-// profile_report) answer text tables. Every query reads the session's
-// database, so it works with no debug session at all and after the program is
-// gone.
+// Control tools (profile_start, profile_stop, profile_status, profile_pause,
+// profile_resume, profile_clear, profile_snapshot, the session tools and
+// coverage_reference) answer JSON like every other tool of the server. Query
+// tools (profile_sessions, profile_archives, coverage_summary,
+// coverage_uncovered, coverage_diff, profile_annotate_source, profile_report)
+// answer text tables. Every query reads the session's database, so it works
+// with no debug session at all and after the program is gone.
+//
+// profile_run and profile_wait hold their answer for a bounded time, which
+// needs the server's one deferred-reply slot: they are in McpServer.pas, and
+// what they answer is built here (RunStateToJson).
 //
 // Nothing here reads a file of the user's VS Code configuration: what a
 // collection measures comes through the tool's arguments.
@@ -27,23 +32,34 @@ uses
 
 const
   /// <summary>What the server tells a client about itself in `initialize`:
-  /// the two workflows, in the order an agent runs them.</summary>
+  /// the workflows, in the order an agent runs them.</summary>
   SERVER_INSTRUCTIONS =
     'Delphi debugger and line coverage for Windows programs (64- and 32-bit; executables and ' +
     'runtime packages). ' +
-    'Debugging: launch_project (or launch_debuggee / launch_from_config; attach_* for a running ' +
-    'process) stops at entry -> set_breakpoint -> continue_and_wait -> get_locals / get_call_stack / ' +
-    'evaluate_expression -> step_over / step_into / step_out -> terminate_debuggee. Every wait-class ' +
-    'tool returns a snapshot of the new state. ' +
-    'Coverage (which lines ran): pass profile: {"mode":"coverage"} to the launch tool to measure from ' +
-    'the first instruction (it still stops at entry), or call profile_start on a live session to ' +
-    'measure from now on -> run the program (continue_and_wait until state is exited, or profile_stop ' +
-    'while it runs) -> coverage_summary -> coverage_uncovered -> profile_annotate_source; ' +
+    'Debugging: launch_project (or launch_debuggee / launch_from_config) stops at entry, attach_* ' +
+    'stops the running process where it is -> set_breakpoint -> continue_and_wait -> get_locals / ' +
+    'get_call_stack / evaluate_expression -> step_over / step_into / step_out -> terminate_debuggee. ' +
+    'Every wait-class tool returns a snapshot of the new state; one waiting call at a time. ' +
+    'Coverage (which lines ran): profile_run launches a program and collects until it ends; it answers ' +
+    'within waitSeconds, and profile_wait waits again while run is "running". While debugging instead: ' +
+    'pass profile: {"mode":"coverage"} to the launch tool, or call profile_start on a live session, ' +
+    'then profile_stop. Read with coverage_summary -> coverage_uncovered -> profile_annotate_source; ' +
     'profile_report gives the overview. The scope defaults to the source files under sourceRoot ' +
-    '(without one: the main module); narrow it with include / exclude. Results are kept in a ' +
-    'database per session and stay readable after the debuggee is gone: profile_sessions lists ' +
-    'them, and every query tool takes sessionId (default: the last session). Hits read "1+": the ' +
-    'line ran, how often is not counted. The debugger stays usable while a collection runs.';
+    '(without one: the main module); narrow it with include / exclude. Several test programs, one ' +
+    'result: give the later runs appendTo: <sessionId>. The percentage is of the lines the measured ' +
+    'programs hold unless a reference fixes the total: coverage_reference (or reference on the ' +
+    'collection) reads the built binaries of the project under test, so code no test links counts ' +
+    'as not run. Results are kept in a database per session and stay readable after the debuggee is ' +
+    'gone: profile_sessions lists them, and every query tool takes sessionId (default: the last ' +
+    'session). Hits read "N+": the line ran in at least N runs, how often is not counted; it is line ' +
+    'coverage, not branch coverage. The debugger stays usable while a collection runs.';
+
+  /// <summary>Default of <c>waitSeconds</c>: how long profile_run and
+  /// profile_wait hold their answer.</summary>
+  DEFAULT_WAIT_SECONDS = 30;
+  /// <summary>The longest wait one call may ask for. A client is entitled to
+  /// give up on a silent request, and the server reports no progress.</summary>
+  MAX_WAIT_SECONDS = 600;
 
 type
   /// <summary>What a profiler tool answers.</summary>
@@ -66,6 +82,21 @@ type
 /// have, a mode that is not built or a scope entry that does not parse.</returns>
 function TryParseProfileArg(Args: TJSONObject; out Spec: TProfileSpec; out Error: string): Boolean;
 
+/// <summary>Reads the collection of profile_run, whose fields are arguments of
+/// the tool itself, beside the arguments of the launch.</summary>
+/// <param name="Args">The tool's arguments; may be nil.</param>
+/// <param name="Spec">The collection; always requested.</param>
+/// <param name="Error">Why the arguments are refused, an argument the tool
+/// does not have included.</param>
+function TryParseRunSpec(Args: TJSONObject; out Spec: TProfileSpec; out Error: string): Boolean;
+
+/// <summary>Reads <c>waitSeconds</c>.</summary>
+/// <param name="Args">The tool's arguments; may be nil.</param>
+/// <param name="Seconds">The wait; <c>DEFAULT_WAIT_SECONDS</c> when absent.</param>
+/// <param name="Error">Why the value is refused.</param>
+/// <returns>False for a value outside 0..<c>MAX_WAIT_SECONDS</c>.</returns>
+function TryReadWaitSeconds(Args: TJSONObject; out Seconds: Integer; out Error: string): Boolean;
+
 /// <summary>Whether a tool name is one this unit answers.</summary>
 /// <param name="Name">The tool's name.</param>
 function IsProfilerTool(const Name: string): Boolean;
@@ -74,8 +105,11 @@ function IsProfilerTool(const Name: string): Boolean;
 /// <param name="Session">The server's debug session; it owns the profiler.</param>
 /// <param name="Name">The tool.</param>
 /// <param name="Args">Its arguments; may be nil.</param>
+/// <param name="DdkExe">Where ddk.exe is when it is on neither PATH nor
+/// DDK_EXE; for coverage_reference with `project`.</param>
 /// <returns>The answer; never raises for a refused request.</returns>
-function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSONObject): TProfilerToolReply;
+function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSONObject;
+  const DdkExe: string = ''): TProfilerToolReply;
 
 /// <summary>The collection of the debug session in three fields, for the
 /// status and the snapshot: an agent that only debugs still learns that one is
@@ -85,21 +119,39 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
 /// collection was started in this debug session.</returns>
 function CollectionToJson(Session: TDebugSession): TJSONObject;
 
+/// <summary>Where a run stands, for profile_run and profile_wait: `run`
+/// (<c>ended</c>, <c>running</c>, <c>stopped</c>, <c>none</c>), the debuggee's
+/// state, the collection in a few fields, and what to call next.</summary>
+/// <param name="Session">The debug session.</param>
+/// <param name="StopSnapshot">The snapshot of the stop the debuggee is at;
+/// taken over, and added only when the run is <c>stopped</c>. May be nil.</param>
+/// <returns>The answer, owned by the caller.</returns>
+function RunStateToJson(Session: TDebugSession; StopSnapshot: TJSONObject): TJSONObject;
+
 implementation
 
 uses
-  ProfilerHost, CoverageCollector, CoverageReport, ProfileStore, ProfileSessions;
+  ProfilerHost, CoverageCollector, CoverageReport, ProfileStore, ProfileSessions, ProfileReference,
+  McpJson, DdkTarget;
 
 const
   DEFAULT_SUMMARY_ROWS   = 40;
   DEFAULT_UNCOVERED_ROWS = 50;
   DEFAULT_CONTEXT_LINES  = 2;
+  DEFAULT_DIFF_FILES     = 20;
   // The fields of a collection this version reads, and the ones the plan
   // names for later: asking for one of those is refused by name rather than
-  // ignored, so that nobody believes a reference or a pause is in force.
-  KNOWN_FIELDS: array[0..4] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind');
-  LATER_FIELDS: array[0..5] of string = ('level', 'reference', 'exactCounts', 'intervalMs', 'appendTo',
-    'startPaused');
+  // ignored, so that nobody believes exact counts or a sampler are in force.
+  KNOWN_FIELDS: array[0..7] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
+    'appendTo', 'reference', 'startPaused');
+  LATER_FIELDS: array[0..2] of string = ('level', 'exactCounts', 'intervalMs');
+  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference and startPaused';
+  // What profile_run takes beside the fields of the collection.
+  RUN_ARGUMENTS: array[0..18] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
+    'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
+    'delphiExceptionClasses', 'exceptionRules', 'exceptionRulesFile', 'stepIsolation', 'stepIsolationReleaseMs',
+    'waitSeconds', 'durationSeconds');
+  RUN_ARGUMENT_KEEP = 'keepRunning';
 
 function IsOneOf(const Text: string; const Items: array of string): Boolean;
 begin
@@ -117,7 +169,7 @@ begin
 end;
 
 // A list given as an array of strings, or as one string.
-function TryReadList(Value: TJSONValue; const FieldName: string; out Items: TArray<string>;
+function TryReadList(Value: TJSONValue; const FieldName, Example: string; out Items: TArray<string>;
   out Error: string): Boolean;
 begin
   Items := nil;
@@ -129,7 +181,7 @@ begin
     Exit(True);
   end;
   if not (Value is TJSONArray) then begin
-    Error := Format('%s must be an array of strings such as ["unit:MyUnit*", "file:*.inc"].', [FieldName]);
+    Error := Format('%s must be an array of strings such as %s.', [FieldName, Example]);
     Exit(False);
   end;
   for var Item in TJSONArray(Value) do begin
@@ -142,11 +194,30 @@ begin
   Result := True;
 end;
 
-// The fields of a collection, read from Source: the `profile` object of a
-// launch tool, or the arguments of profile_start themselves. Where names the
-// object in a message ("profile." or "").
-function TryReadSpec(Source: TJSONObject; const Where: string; out Spec: TProfileSpec;
+const
+  SCOPE_EXAMPLE  = '["unit:MyUnit*", "file:*.inc"]';
+  BINARY_EXAMPLE = '["C:\\proj\\Win64\\Debug\\MyLib.bpl"]';
+
+// The binaries of a reference, as full paths.
+function TryReadBinaries(Value: TJSONValue; const FieldName: string; out Paths: TArray<string>;
   out Error: string): Boolean;
+begin
+  var Items: TArray<string>;
+  Paths := nil;
+  if not TryReadList(Value, FieldName, BINARY_EXAMPLE, Items, Error) then
+    Exit(False);
+  for var Item in Items do
+    if Item.Trim <> '' then
+      Paths := Paths + [ExpandFileName(Item.Trim)];
+  Result := True;
+end;
+
+// The fields of a collection, read from Source: the `profile` object of a
+// launch tool, or the arguments of profile_start / profile_run themselves.
+// Where names the object in a message ("profile." or ""). OtherArguments are
+// names the tool takes beside the collection's fields.
+function TryReadSpec(Source: TJSONObject; const Where: string; const OtherArguments: array of string;
+  out Spec: TProfileSpec; out Error: string): Boolean;
 begin
   Spec  := Default(TProfileSpec);
   Error := '';
@@ -156,12 +227,11 @@ begin
   for var Pair in Source do begin
     var Key := Pair.JsonString.Value;
     if IsOneOf(Key, LATER_FIELDS) then begin
-      Error := Format('%s%s is not available in this version: a collection takes mode, include, exclude ' +
-        'and name.', [Where, Key]);
+      Error := Format('%s%s is not available in this version: %s.', [Where, Key, FIELDS_TEXT]);
       Exit(False);
     end;
-    if not IsOneOf(Key, KNOWN_FIELDS) then begin
-      Error := Format('Unknown field %s%s; a collection takes mode, include, exclude and name.', [Where, Key]);
+    if not (IsOneOf(Key, KNOWN_FIELDS) or IsOneOf(Key, OtherArguments)) then begin
+      Error := Format('Unknown field %s%s; %s.', [Where, Key, FIELDS_TEXT]);
       Exit(False);
     end;
   end;
@@ -169,10 +239,14 @@ begin
   if Spec.Mode.Trim = '' then
     Spec.Mode := PROFILE_SPEC_COVERAGE;
   Spec.Name := Source.GetValue<string>('name', '');
+  Spec.AppendTo := Source.GetValue<string>('appendTo', '');
+  Spec.StartPaused := Source.GetValue<Boolean>('startPaused', False);
   Spec.AcceptBreakpointBytesLeftBehind := Source.GetValue<Boolean>('acceptBreakpointBytesLeftBehind', False);
-  if not TryReadList(Source.FindValue('include'), Where + 'include', Spec.Include, Error) then
+  if not TryReadList(Source.FindValue('include'), Where + 'include', SCOPE_EXAMPLE, Spec.Include, Error) then
     Exit(False);
-  if not TryReadList(Source.FindValue('exclude'), Where + 'exclude', Spec.Exclude, Error) then
+  if not TryReadList(Source.FindValue('exclude'), Where + 'exclude', SCOPE_EXAMPLE, Spec.Exclude, Error) then
+    Exit(False);
+  if not TryReadBinaries(Source.FindValue('reference'), Where + 'reference', Spec.Reference, Error) then
     Exit(False);
   Result := TProfilerHost.ValidateSpec(Spec, '', Error);
 end;
@@ -190,9 +264,50 @@ begin
     Error := 'profile must be an object such as {"mode":"coverage"}.';
     Exit(False);
   end;
-  Result := TryReadSpec(TJSONObject(Value), 'profile.', Spec, Error);
+  Result := TryReadSpec(TJSONObject(Value), 'profile.', [], Spec, Error);
   if not Result then
     Spec := Default(TProfileSpec);
+end;
+
+function TryParseRunSpec(Args: TJSONObject; out Spec: TProfileSpec; out Error: string): Boolean;
+const
+  RUN_TAKES = 'profile_run takes program / project / configFile, the launch arguments of launch_debuggee, the ' +
+    'fields of a collection (include, exclude, name, appendTo, reference, startPaused), waitSeconds, ' +
+    'durationSeconds and keepRunning';
+begin
+  Spec := Default(TProfileSpec);
+  // The fields of the collection are arguments of the tool itself here.
+  if (Args <> nil) and (Args.FindValue('profile') <> nil) then begin
+    Error := 'profile is the option of the launch and attach tools. ' + RUN_TAKES + ': pass the fields of the ' +
+      'collection as arguments.';
+    Exit(False);
+  end;
+  var Others: TArray<string> := [RUN_ARGUMENT_KEEP];
+  for var Name in RUN_ARGUMENTS do
+    Others := Others + [Name];
+  Result := TryReadSpec(Args, '', Others, Spec, Error);
+  if (not Result) and Error.StartsWith('Unknown field ') then
+    Error := Format('Unknown argument %s. %s.', [Error.Substring(14, Error.IndexOf(';') - 14), RUN_TAKES]);
+end;
+
+function TryReadWaitSeconds(Args: TJSONObject; out Seconds: Integer; out Error: string): Boolean;
+begin
+  Seconds := DEFAULT_WAIT_SECONDS;
+  Error := '';
+  var Value: TJSONValue := nil;
+  if Args <> nil then
+    Value := Args.FindValue('waitSeconds');
+  if (Value = nil) or (Value is TJSONNull) then
+    Exit(True);
+  var Given: Int64;
+  if (not (Value is TJSONNumber)) or (not TryStrToInt64(Value.Value, Given)) or (Given < 0) or
+     (Given > MAX_WAIT_SECONDS) then begin
+    Error := Format('waitSeconds must be an integer in 0..%d (got %s): a call answers within that time and ' +
+      'profile_wait waits again.', [MAX_WAIT_SECONDS, Value.ToJSON]);
+    Exit(False);
+  end;
+  Seconds := Integer(Given);
+  Result := True;
 end;
 
 function IsProfilerTool(const Name: string): Boolean;
@@ -217,6 +332,36 @@ begin
   Result := TJSONNumber.Create(Round(Value * 10) / 10);
 end;
 
+procedure AddTotals(Json: TJSONObject; const Totals: TCoverageTotals);
+begin
+  Json.AddPair('lines', TJSONNumber.Create(Totals.Lines));
+  Json.AddPair('linesCovered', TJSONNumber.Create(Totals.LinesCovered));
+  if Totals.Lines > 0 then
+    Json.AddPair('percent', Rounded(100.0 * Totals.LinesCovered / Totals.Lines));
+end;
+
+// What every answer about the collection of this debug session starts with:
+// where it stands, how it ended, and the totals once they were read.
+procedure AddCollectionFacts(Json: TJSONObject; Session: TDebugSession; const Status: TProfilerStatus);
+begin
+  var Collection := Status.Collection;
+  Json.AddPair('state', TCoverageCollector.StateName(Collection.State));
+  Json.AddPair('sessionId', Status.Session.Id);
+  if Collection.Error <> '' then
+    Json.AddPair('error', Collection.Error);
+  if Collection.State in [TCollectionState.Ready, TCollectionState.Failed] then
+    Json.AddPair('endedBy', TCoverageCollector.EndText(Collection.EndedBy));
+  if Collection.HasExitCode then
+    Json.AddPair('exitCode', TJSONNumber.Create(Collection.ExitCode));
+  var SecondsLeft := Session.ProfileRunSecondsLeft;
+  if SecondsLeft >= 0 then
+    Json.AddPair('runEndsInSeconds', TJSONNumber.Create(SecondsLeft));
+  Json.AddPair('probes', TJSONNumber.Create(Collection.Probes));
+  Json.AddPair('hits', TJSONNumber.Create(Collection.Hits));
+  if Collection.HasTotals then
+    AddTotals(Json, Collection.Totals);
+end;
+
 function StatusToJson(Session: TDebugSession): TJSONObject;
 begin
   Result := TJSONObject.Create;
@@ -230,26 +375,16 @@ begin
     Exit;
   end;
   var Collection := Status.Collection;
-  Result.AddPair('state', TCoverageCollector.StateName(Collection.State));
-  Result.AddPair('sessionId', Status.Session.Id);
+  AddCollectionFacts(Result, Session, Status);
   Result.AddPair('mode', Status.Mode);
   Result.AddPair('armedAtLaunch', TJSONBool.Create(Status.StartedAtLaunch));
   Result.AddPair('scope', Collection.ScopeBasis);
   Result.AddPair('database', Status.Session.DatabasePath);
-  if Collection.Error <> '' then
-    Result.AddPair('error', Collection.Error);
-  Result.AddPair('probes', TJSONNumber.Create(Collection.Probes));
-  Result.AddPair('hits', TJSONNumber.Create(Collection.Hits));
   Result.AddPair('armed', TJSONNumber.Create(Collection.ArmedNow));
+  if (Collection.State = TCollectionState.Paused) or (Collection.Parked > 0) then
+    Result.AddPair('parked', TJSONNumber.Create(Collection.Parked));
   Result.AddPair('pending', TJSONNumber.Create(Collection.Pending));
   Result.AddPair('stops', TJSONNumber.Create(Collection.Stops));
-  if Collection.State = TCollectionState.Ready then begin
-    Result.AddPair('endedBy', TCoverageCollector.EndText(Collection.EndedBy));
-    Result.AddPair('lines', TJSONNumber.Create(Collection.Totals.Lines));
-    Result.AddPair('linesCovered', TJSONNumber.Create(Collection.Totals.LinesCovered));
-    if Collection.Totals.Lines > 0 then
-      Result.AddPair('percent', Rounded(100.0 * Collection.Totals.LinesCovered / Collection.Totals.Lines));
-  end;
 
   // Only what is measured or still to be decided: a process maps dozens of
   // system libraries, none of which has anything to say here.
@@ -287,6 +422,37 @@ begin
   Result.AddPair('modulesWithNothingInScope', TJSONNumber.Create(Others));
 end;
 
+function RunStateToJson(Session: TDebugSession; StopSnapshot: TJSONObject): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  var Status := Session.Profiler.Status;
+  var Run := 'none';
+  var Next := 'no collection was started in this debug session: profile_run starts one';
+  if Status.HasCollection and Session.Profiler.Active then begin
+    Run := 'running';
+    Next := 'profile_wait waits again; profile_stop ends the collection now';
+    if Session.State = dsStopped then begin
+      Run := 'stopped';
+      Next := 'the debuggee is stopped (see stop): continue_and_wait resumes it, then profile_wait';
+    end;
+  end
+  else if Status.HasCollection then begin
+    Run := 'ended';
+    Next := 'coverage_summary, coverage_uncovered and profile_report read the results';
+  end;
+  Result.AddPair('run', Run);
+  Result.AddPair('debuggee', McpJson.StateName(Session.State));
+  if Status.HasCollection then begin
+    AddCollectionFacts(Result, Session, Status);
+    Result.AddPair('pending', TJSONNumber.Create(Status.Collection.Pending));
+  end;
+  if (Run = 'stopped') and (StopSnapshot <> nil) then
+    Result.AddPair('stop', StopSnapshot)
+  else
+    StopSnapshot.Free;
+  Result.AddPair('next', Next);
+end;
+
 function ErrorReply(const Text: string): TProfilerToolReply;
 begin
   Result := Default(TProfilerToolReply);
@@ -306,7 +472,67 @@ begin
   Result.Text := Text;
 end;
 
-function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSONObject): TProfilerToolReply;
+// The binaries of a DDK project, and where its sources are: the program, or
+// the modules of the project that are built.
+function TryReferenceOfProject(const DdkExe, ProjectRef, Compiler: string; var Request: TReferenceRequest;
+  out Error: string): Boolean;
+begin
+  var Target: TDdkDebugTarget;
+  if not DdkTarget.FetchDebugTarget(DdkExe, ProjectRef.Trim, Compiler.Trim, Target, Error) then
+    Exit(False);
+  for var Module in Target.Modules do
+    if Module.Binary <> '' then
+      Request.Binaries := Request.Binaries + [Module.Binary];
+  if SameText(Target.Kind, 'program') and (Target.Executable <> '') then begin
+    var Listed := False;
+    for var Binary in Request.Binaries do
+      Listed := Listed or SameText(Binary, Target.Executable);
+    if not Listed then
+      Request.Binaries := Request.Binaries + [Target.Executable];
+  end;
+  if Length(Request.Binaries) = 0 then begin
+    Error := Format('DDK reports no built binary for project %s: build it first.', [Target.Project]);
+    Exit(False);
+  end;
+  if Request.SourceRoot.Trim = '' then
+    Request.SourceRoot := Target.SourceRoot;
+  if Length(Request.ExtraSourcePaths) = 0 then
+    Request.ExtraSourcePaths := Target.SourceSearchPaths;
+  Result := True;
+end;
+
+function ReferenceOutcomeToJson(const Outcome: TReferenceOutcome): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.AddPair('sessionId', Outcome.Session.Id);
+  Result.AddPair('created', TJSONBool.Create(Outcome.Created));
+  var Binaries := TJSONArray.Create;
+  for var Report in Outcome.Binaries do begin
+    var Item := TJSONObject.Create;
+    Item.AddPair('path', Report.Path);
+    Item.AddPair('formats', Report.Formats);
+    // Line records a probe could take, and how many of them the scope keeps.
+    Item.AddPair('records', TJSONNumber.Create(Report.Confirmed));
+    Item.AddPair('recordsInScope', TJSONNumber.Create(Report.Selected));
+    Item.AddPair('lines', TJSONNumber.Create(Report.Stored.Lines));
+    Item.AddPair('staleFiles', TJSONNumber.Create(Report.Stored.StaleFiles));
+    Item.AddPair('ms', Rounded(Report.ReadMs + Report.StoreMs));
+    Binaries.Add(Item);
+  end;
+  Result.AddPair('binaries', Binaries);
+  AddTotals(Result, Outcome.Totals);
+  Result.AddPair('referenceLines', TJSONNumber.Create(Outcome.Totals.ReferenceLines));
+  Result.AddPair('measuredOnlyLines', TJSONNumber.Create(Outcome.Totals.MeasuredOnlyLines));
+  Result.AddPair('ms', Rounded(Outcome.Milliseconds));
+  if Outcome.Created then
+    Result.AddPair('next', 'run the tests into this session: profile_run (or a launch profile) with appendTo')
+  else
+    Result.AddPair('next', 'coverage_summary now states its percentage of the reference; profile_report ' +
+      'lists stale source files under notices');
+end;
+
+function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSONObject;
+  const DdkExe: string): TProfilerToolReply;
 
   function ArgStr(const Key: string): string;
   begin
@@ -327,6 +553,13 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
     Result := (Args <> nil) and Args.GetValue<Boolean>(Key, False);
   end;
 
+  function ArgValue(const Key: string): TJSONValue;
+  begin
+    Result := nil;
+    if Args <> nil then
+      Result := Args.FindValue(Key);
+  end;
+
   // A query tool: the session's database, opened for the length of the call.
   function Query(const Render: TFunc<TProfileStore, TProfileSessionInfo, string, string>): TProfilerToolReply;
   begin
@@ -342,12 +575,81 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
     end;
   end;
 
+  // A control tool of the running collection: done, then the status.
+  function Control(Done: Boolean; const Error: string): TProfilerToolReply;
+  begin
+    if not Done then
+      Exit(ErrorReply(Error));
+    Result := JsonReply(StatusToJson(Session));
+  end;
+
+  function Diff: TProfilerToolReply;
+  begin
+    var Options := Default(TCoverageDiffOptions);
+    Options.Top    := ArgInt('top', DEFAULT_DIFF_FILES);
+    Options.Filter := ArgStr('filter');
+    if ArgStr('other').Trim = '' then
+      Exit(ErrorReply('other is required: the session to compare with (an id, a name, or the database path of ' +
+        'an archive). sessionId names the first one and defaults to the last session.'));
+    var InfoA, InfoB: TProfileSessionInfo;
+    var Error: string;
+    var StoreA := Session.Profiler.OpenResults(ArgStr('sessionId'), InfoA, Error);
+    if StoreA = nil then
+      Exit(ErrorReply(Error));
+    try
+      var StoreB := Session.Profiler.OpenResults(ArgStr('other'), InfoB, Error);
+      if StoreB = nil then
+        Exit(ErrorReply(Error));
+      try
+        if SameText(InfoA.DatabasePath, InfoB.DatabasePath) then
+          Exit(ErrorReply(Format('sessionId and other both name session %s: nothing to compare.', [InfoA.Id])));
+        Result := TextReply(CoverageDiffText(StoreA, InfoA, Session.Profiler.SessionState(InfoA, StoreA), StoreB,
+          InfoB, Session.Profiler.SessionState(InfoB, StoreB), Options));
+      finally
+        StoreB.Free;
+      end;
+    finally
+      StoreA.Free;
+    end;
+  end;
+
+  function Reference: TProfilerToolReply;
+  begin
+    var Request := Default(TReferenceRequest);
+    var Error: string;
+    Request.SessionIdOrName := ArgStr('sessionId');
+    Request.NewSessionName  := ArgStr('name');
+    Request.SourceRoot      := ArgStr('sourceRoot');
+    if not TryReadBinaries(ArgValue('binaries'), 'binaries', Request.Binaries, Error) then
+      Exit(ErrorReply(Error));
+    if not TryReadList(ArgValue('include'), 'include', SCOPE_EXAMPLE, Request.Include, Error) then
+      Exit(ErrorReply(Error));
+    if not TryReadList(ArgValue('exclude'), 'exclude', SCOPE_EXAMPLE, Request.Exclude, Error) then
+      Exit(ErrorReply(Error));
+    if not TryReadList(ArgValue('sourceSearchPaths'), 'sourceSearchPaths', '["C:\\proj\\lib"]',
+         Request.ExtraSourcePaths, Error) then
+      Exit(ErrorReply(Error));
+    var ProjectRef := ArgStr('project');
+    if (ProjectRef.Trim <> '') and (Length(Request.Binaries) > 0) then
+      Exit(ErrorReply('Pass binaries (paths) or project (a DDK project), not both.'));
+    if (ProjectRef.Trim = '') and (Length(Request.Binaries) = 0) then
+      Exit(ErrorReply('Pass binaries (the built executables, DLLs or packages of the project under test, by ' +
+        'path) or project (a DDK project id, name or .dproj path).'));
+    if (ProjectRef.Trim <> '') and
+       not TryReferenceOfProject(DdkExe, ProjectRef, ArgStr('compiler'), Request, Error) then
+      Exit(ErrorReply(Error));
+    var Outcome: TReferenceOutcome;
+    if not Session.Profiler.AddReference(Request, Outcome, Error) then
+      Exit(ErrorReply(Error));
+    Result := JsonReply(ReferenceOutcomeToJson(Outcome));
+  end;
+
 begin
   try
     if Name = 'profile_start' then begin
       var Spec: TProfileSpec;
       var Error: string;
-      if not TryReadSpec(Args, '', Spec, Error) then
+      if not TryReadSpec(Args, '', [], Spec, Error) then
         Exit(ErrorReply(Error));
       if not Session.StartProfile(Spec, Error) then
         Exit(ErrorReply(Error));
@@ -356,24 +658,98 @@ begin
 
     if Name = 'profile_stop' then begin
       var Error: string;
-      if not Session.StopProfile(Error) then
-        Exit(ErrorReply(Error));
-      Exit(JsonReply(StatusToJson(Session)));
+      Exit(Control(Session.StopProfile(Error), Error));
     end;
 
     if Name = 'profile_status' then
       Exit(JsonReply(StatusToJson(Session)));
 
+    if Name = 'profile_pause' then begin
+      var Error: string;
+      Exit(Control(Session.Profiler.Pause(Error), Error));
+    end;
+
+    if Name = 'profile_resume' then begin
+      var Error: string;
+      Exit(Control(Session.Profiler.Resume(Error), Error));
+    end;
+
+    if Name = 'profile_clear' then begin
+      var Error: string;
+      Exit(Control(Session.Profiler.Clear(Error), Error));
+    end;
+
+    if Name = 'profile_snapshot' then begin
+      var Error: string;
+      var NewlyRan: Int64;
+      if not Session.Profiler.Snapshot(NewlyRan, Error) then
+        Exit(ErrorReply(Error));
+      var Json := StatusToJson(Session);
+      Json.AddPair('newlyRan', TJSONNumber.Create(NewlyRan));
+      Exit(JsonReply(Json));
+    end;
+
     if Name = 'profile_sessions' then begin
       var Status := Session.Profiler.Status;
       var LiveId := '';
       var LiveState := '';
-      if Status.HasCollection then begin
+      if Status.HasCollection and Session.Profiler.Active then begin
         LiveId    := Status.Session.Id;
         LiveState := TCoverageCollector.StateName(Status.Collection.State);
       end;
       Exit(TextReply(ProfileSessionsText(Session.Profiler.Registry, ArgInt('max', 0), LiveId, LiveState)));
     end;
+
+    if Name = 'profile_archive' then begin
+      var Archive: TProfileArchiveInfo;
+      var Info: TProfileSessionInfo;
+      var Error: string;
+      if not Session.Profiler.ArchiveSession(ArgStr('sessionId'), ArgStr('name'), Archive, Info, Error) then
+        Exit(ErrorReply(Error));
+      var Json := TJSONObject.Create;
+      Json.AddPair('sessionId', Info.Id);
+      Json.AddPair('archive', Archive.Name);
+      Json.AddPair('database', Archive.DatabasePath);
+      Json.AddPair('createdUtc', Archive.CreatedUtc);
+      Exit(JsonReply(Json));
+    end;
+
+    if Name = 'profile_archives' then begin
+      var Info: TProfileSessionInfo;
+      var Error: string;
+      if not Session.Profiler.FindSession(ArgStr('sessionId'), Info, Error) then
+        Exit(ErrorReply(Error));
+      if Info.Id.Contains('@') then
+        Exit(ErrorReply('That is an archive; name the session it was taken from.'));
+      Exit(TextReply(ProfileArchivesText(Info, Session.Profiler.Registry.Archives(Info.Id))));
+    end;
+
+    if Name = 'profile_rename_session' then begin
+      var Info: TProfileSessionInfo;
+      var Error: string;
+      if not Session.Profiler.RenameSession(ArgStr('sessionId'), ArgStr('name'), Info, Error) then
+        Exit(ErrorReply(Error));
+      var Json := TJSONObject.Create;
+      Json.AddPair('sessionId', Info.Id);
+      Json.AddPair('name', Info.Name);
+      Exit(JsonReply(Json));
+    end;
+
+    if Name = 'profile_delete_session' then begin
+      var Info: TProfileSessionInfo;
+      var Error: string;
+      if not Session.Profiler.DeleteSession(ArgStr('sessionId'), Info, Error) then
+        Exit(ErrorReply(Error));
+      var Json := TJSONObject.Create;
+      Json.AddPair('deleted', Info.Id);
+      Exit(JsonReply(Json));
+    end;
+
+    if Name = 'coverage_reference' then
+      Exit(Reference);
+
+    if Name = 'coverage_diff' then
+      Exit(Diff);
 
     if Name = 'coverage_summary' then begin
       var Options := Default(TCoverageSummaryOptions);
@@ -428,6 +804,8 @@ begin
     // What the person asked for cannot be answered: said in the report's own
     // words, without a class name in front.
     on E: ECoverageReportError do
+      Result := ErrorReply(E.Message);
+    on E: EProfileStoreError do
       Result := ErrorReply(E.Message);
     on E: Exception do
       Result := ErrorReply(E.ClassName + ': ' + E.Message);

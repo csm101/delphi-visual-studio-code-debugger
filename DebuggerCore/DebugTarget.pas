@@ -17,8 +17,10 @@ uses
   Disassembler;
 
 type
+  // srAttach: the break that ends an attach, kept as a stop on request
+  // (IAttachStopTarget). Last on purpose: the ordinals of the others stay.
   TStopReason = (srEntry, srBreakpoint, srStep, srException, srPause,
-    srDataBreakpoint);
+    srDataBreakpoint, srAttach);
 
   // Instruction-granularity stepping (docs/ASSEMBLY_LEVEL_DEBUGGING.md increment 1).
   // Deliberately NOT the same as the source-level TStepMode: "advance until the
@@ -502,6 +504,22 @@ type
     /// <returns>Virtual addresses, without repeats. Empty when the line
     /// resolves nowhere, and before the image base is known.</returns>
     function SourceBreakpointAddresses(const SourceFile: string; Line: Integer): TArray<UInt64>;
+  end;
+
+  /// <summary>What the break that ends an attach does. Windows raises a
+  /// breakpoint on a thread of its own inside the target once every thread and
+  /// module of the process has been reported; the engine consumes it and lets
+  /// the program run on unless it is asked, through this interface and before
+  /// <c>Attach</c>, to report it as a stop (<c>srAttach</c>). An interface of
+  /// its own because <c>IDebugTarget</c> has a second implementer in the
+  /// tests.</summary>
+  IAttachStopTarget = interface
+    ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7316}']
+    /// <summary>Chooses what the attach break does.</summary>
+    /// <param name="Value">True: the program is left stopped at the break and
+    /// a stop is reported for it, on the program's main thread. False (the
+    /// default): the break is consumed and the program runs on.</param>
+    procedure SetStopAfterAttach(Value: Boolean);
   end;
 
   IDebugTarget = interface

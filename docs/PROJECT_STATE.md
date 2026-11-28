@@ -817,10 +817,13 @@ and locals in frameless routines and funclets on x64). The debugger's own x86
 call stack, which lost the caller of every frameless routine, is rebuilt on
 the sampling walker's x86 unwind (for 0.9.4); with it step-out, step into a
 system call and frame-scoped data breakpoints from frameless routines are
-fixed. Suite on the branch: 1661 found / 1657 pass / 0 fail / 4 ignored.
-Next: increment 8, the collection lifecycle (`profile_run`, `appendTo`,
-reference), with the MCP attach tools stopping after the attach (owner
-decision); a release with coverage stage 1 follows it (owner decision 1).
+fixed. Increment 8 is done: the whole collection lifecycle over MCP
+(`profile_run` / `profile_wait`, `appendTo`, pause, resume, clear, snapshot,
+archives, `coverage_reference`, `coverage_diff`; 70 tools), and the MCP attach
+tools now stop the program and answer at once (owner decision) instead of
+answering `running` after 30 s. Suite on the branch: 1687 found / 1683 pass /
+0 fail / 4 ignored. Next: the release with coverage stage 1 and the 0.9.4
+debugger fixes (owner decision 1), then increment 9 (relocation).
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

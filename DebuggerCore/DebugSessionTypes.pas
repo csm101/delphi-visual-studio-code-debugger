@@ -436,6 +436,17 @@ type
     /// killOnDetach false: a debugger that dies cannot take its breakpoint
     /// bytes back, and Windows has been told to let that process live.</summary>
     AcceptBreakpointBytesLeftBehind: Boolean;
+    /// <summary>A stored session to add this run to (an id, or a name only one
+    /// session has) instead of creating one: several executables accumulated
+    /// into one result. Empty creates a session.</summary>
+    AppendTo: string;
+    /// <summary>The built binaries of the project under test (paths): read as
+    /// files into the session before the run, they fix the total and, without
+    /// an include list, the scope. Empty leaves the session as it is.</summary>
+    Reference: TArray<string>;
+    /// <summary>Start paused: the probes go in and nothing is recorded until
+    /// the collection is resumed.</summary>
+    StartPaused: Boolean;
     /// <summary>Whether a collection is asked for.</summary>
     function Requested: Boolean;
   end;
@@ -477,6 +488,10 @@ type
     // A collection armed at the attach (Profile.Requested): every module
     // present is armed at its synthesized load event.
     Profile:                TProfileSpec;
+    // The program is left stopped at the break that ends the attach, and that
+    // stop is reported (srAttach), instead of running on. False keeps what an
+    // attach always did; the MCP front end asks for the stop, DAP does not.
+    StopAfterAttach:        Boolean;
   end;
 
 const

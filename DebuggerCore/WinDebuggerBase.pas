@@ -146,7 +146,7 @@ type
   end;
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
-    IStackSampleTarget)
+    IStackSampleTarget, IAttachStopTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -305,6 +305,9 @@ type
     FFirstBreak:      Boolean; // OS startup breakpoint not yet seen
     FStopAtEntry:     Boolean;
     FKillOnDetach:    Boolean; // attach mode: true -> TerminateProcess on disconnect; false -> DebugActiveProcessStop (leave running)
+    // Attach mode: the break that ends the attach is reported as a stop
+    // (srAttach) instead of being consumed. Set before Attach (IAttachStopTarget).
+    FStopAfterAttach: Boolean;
     FExceptionFilters: TExceptionFilters;
     FDelphiClassFilter: string;  // comma-separated class names; empty = match all Delphi raises
     FExceptionRules: TArray<TExceptionRule>; // per-exception rule table; empty = filters alone
@@ -967,6 +970,9 @@ type
     // Called from debug thread
     procedure Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
     procedure Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
+    /// <summary>IAttachStopTarget: whether the break that ends an attach is
+    /// reported as a stop. To be called before <c>Attach</c>.</summary>
+    procedure SetStopAfterAttach(Value: Boolean);
     procedure SetExceptionFilters(Filters: TExceptionFilters);
     procedure SetStepIsolation(ReleaseMs: Integer);
     procedure SetStepIsolationAutoRelease(Enabled: Boolean; ReleaseMs: Integer = 0);
@@ -1174,6 +1180,20 @@ type
     function  ModuleIsArmed(ModuleBase: UInt64): Boolean;
     /// <summary>ICodePatchTarget: forgets every recorded hit.</summary>
     procedure ClearProbeHits;
+    /// <summary>ICodePatchTarget: forgets every recorded hit and writes the
+    /// probes that had fired back (threads held unless stopped).</summary>
+    function  RearmFiredProbes: Integer;
+    /// <summary>ICodePatchTarget: from now on a probe that is hit is taken
+    /// away without being recorded.</summary>
+    procedure PauseProbes;
+    /// <summary>ICodePatchTarget: ends a pause; with <c>Rearm</c> the probes
+    /// hit meanwhile are written back (threads held unless stopped).</summary>
+    function  ResumeProbes(Rearm: Boolean): Integer;
+    /// <summary>ICodePatchTarget: whether probe hits are being ignored.</summary>
+    function  ProbesPaused: Boolean;
+    /// <summary>ICodePatchTarget: module-relative addresses whose probe was
+    /// hit during a pause and waits to be written back.</summary>
+    function  ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
     /// <summary>ICodePatchTarget: the map's counters.</summary>
     function  CodePatchStats: TCodePatchStats;
     // IStackSampleTarget (SampleWalk.pas). All of it runs on the thread that
@@ -5909,6 +5929,7 @@ procedure TWinDebugger.ReportStopped(Reason: TStopReason; VA: UInt64);
       srException:      Result := 'exception';
       srPause:          Result := 'pause';
       srDataBreakpoint: Result := 'data breakpoint';
+      srAttach:         Result := 'attach';
     else                  Result := '?';
     end;
   end;
@@ -6643,6 +6664,23 @@ begin
         FFirstBreak := True;
         ApplyAllBreakpoints;
         DapLog(Format('Startup break: planted %d breakpoints', [FBreakpoints.Count]));
+        // The break that ends an attach. Windows raises it on a thread of its
+        // own (DbgUiRemoteBreakin, as for DebugBreakProcess) once every thread
+        // and module of the process has been reported, so everything the
+        // session set up at those events -- breakpoints, the probes of a
+        // collection armed with the attach -- is in, and no thread of the
+        // program has run since the attach. Kept as a stop on request: the
+        // event is held, and released under the break-in thread's id like a
+        // pause's. The thread reported is the program's main thread: the
+        // break-in thread has no stack of the program's.
+        if FAttached and FStopAfterAttach then begin
+          FStopEventTid := Ev.dwThreadId;
+          FStoppedTid   := PickPauseReportTid(Ev.dwThreadId);
+          DapLog(Format('Attach break at $%x eventTid=%d reportTid=%d: reported as a stop',
+            [ExcAddr, Ev.dwThreadId, FStoppedTid]));
+          ReportStopped(srAttach, CurrentRIP(FStoppedTid));
+          Exit;
+        end;
         ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
@@ -7541,13 +7579,18 @@ begin
   end;
 end;
 
+procedure TWinDebugger.SetStopAfterAttach(Value: Boolean);
+begin
+  FStopAfterAttach := Value;
+end;
+
 procedure TWinDebugger.Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
 begin
   // StopAtEntry is meaningless for an existing process -- it's already past
   // entry. The kernel injects an initial INT3 right after attach completes;
   // the regular `not FFirstBreak` path treats it as a benign synchronous
-  // breakpoint (ApplyAllBreakpoints + continue) so we don't surface a stop
-  // for it.
+  // breakpoint (ApplyAllBreakpoints + continue) and surfaces no stop for it,
+  // unless FStopAfterAttach asks for one (srAttach).
   FStopAtEntry  := False;
   FFirstBreak   := False;
   FAttached     := True;
@@ -10173,6 +10216,59 @@ end;
 procedure TWinDebugger.ClearProbeHits;
 begin
   FPatchMap.ClearHits;
+end;
+
+function TWinDebugger.RearmFiredProbes: Integer;
+begin
+  if (FProcess = 0) or FHasExited then begin
+    FPatchMap.ClearHits;
+    Exit(0);
+  end;
+  // As for arming: while the program runs its threads are held for the writes.
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    Result := FPatchMap.RearmFired(PlantedBreakpointBytes);
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('RearmFiredProbes: every hit forgotten, %d probe(s) written back', [Result]));
+end;
+
+procedure TWinDebugger.PauseProbes;
+begin
+  FPatchMap.Pause;
+  DapLog('PauseProbes: probe hits are parked, not recorded, from now on');
+end;
+
+function TWinDebugger.ResumeProbes(Rearm: Boolean): Integer;
+begin
+  if (not Rearm) or (FProcess = 0) or FHasExited then begin
+    Result := 0;
+    var GivenUp := FPatchMap.EndPause;
+    DapLog(Format('ResumeProbes: pause ended, %d parked probe(s) given up', [GivenUp]));
+    Exit;
+  end;
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    Result := FPatchMap.Resume(PlantedBreakpointBytes);
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('ResumeProbes: pause ended, %d parked probe(s) written back', [Result]));
+end;
+
+function TWinDebugger.ProbesPaused: Boolean;
+begin
+  Result := FPatchMap.Paused;
+end;
+
+function TWinDebugger.ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
+begin
+  Result := FPatchMap.ParkedRvas(ModuleBase);
 end;
 
 function TWinDebugger.CodePatchStats: TCodePatchStats;

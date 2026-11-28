@@ -39,6 +39,7 @@ Configurations:
 | `DebugSessionTests.TWin32RunControlTests` (~54 tests; many run BOTH bitnesses in one test) | B, and one test in D | fixture, every run |
 | `Win32_Bpl_BreakpointInPackage_FiresWithLocals` | D | fixture, every run |
 | `McpE2ETests.TMcpCoverageTests` (coverage through the MCP server: `ProfilerSample.exe`, `CoverageStartSample.exe`, `TestHost.exe` + `TestSubject.bpl`), `CoverageCollectorTests` | A, B, C, D | fixture, every run |
+| `McpE2ETests.TMcpAttachTests` (the attach stops), `McpE2ETests.TMcpCollectionLifecycleTests` (a run that outlasts its call, several programs in one session, the reference, pause / clear, archives, diff: `CoverageAccumA/B/App.exe`, `ProfilerSample.exe`) | A, B | fixture, every run |
 | Hydra2 (real ERP client, multi-BPL) — 64-bit run 2026-07-17, 32-bit run 2026-08-03 | C, D | live, one-off |
 | `AppContainer` (real 32-bit VCL application) | B | live, one-off |
 | `Hydra2SingleEXE` (real single-exe build, 497 MB x86 / x64) | A, B | live (x64) + static analysis |
@@ -58,6 +59,7 @@ same holds for B: `dcc32` builds the identical sources.
 |---|---|---|---|---|
 | Launch, stop at a source breakpoint | yes | yes | yes | yes |
 | Attach to a running process | yes | yes | — | — |
+| Attach over MCP stops the program and answers at once | yes | yes | — | — |
 | Deferred binding into a not-yet-loaded package | n/a | n/a | yes | yes |
 | Call stack: names + source lines | yes | yes\* | yes | yes\* |
 | Stack continues through the OS frames | yes | yes | yes | yes |
@@ -86,6 +88,11 @@ same holds for B: `dcc32` builds the identical sources.
 | Coverage of a package unloaded and loaded again | n/a | n/a | yes | yes |
 | Coverage in an attached process | yes | — | — | — |
 | Coverage of an anonymous method's body | yes | yes\* | — | — |
+| Coverage of a run that outlasts its call (`profile_run`, `profile_wait`) | yes | yes | — | — |
+| Coverage of several programs in one session (`appendTo`), also from two server processes | yes | yes | — | — |
+| Coverage against a reference (`coverage_reference`, `reference`): the total is the project's | yes | yes\* | — | — |
+| Coverage paused, resumed and cleared in the middle of a run | yes | yes | — | — |
+| Coverage of two sessions compared (`coverage_diff`), archives, rename, delete | yes | — | — | — |
 
 Notes on the starred cells:
 
@@ -125,10 +132,18 @@ Notes on the starred cells:
   32-bit module without a MAP leaves it unmeasured: nothing in TD32 proves its
   entry. On x64 `.pdata` does, and the body is listed under
   `(outside routines)`.
-* **Coverage, everywhere.** Stage 1: a line ran or did not (`1+`), by line, not
-  by branch; the total is the lines the measured modules hold. The rows above
-  say where it was run, not that the figures are complete: see
-  `MCP_SERVER.md`, "Coverage: which lines ran", for what is not measured.
+* **Coverage against a reference, x86.** The arithmetic holds on both
+  bitnesses (`Reference_TheTotalGrowsByExactlyTheLinesOfTheUnitNoProgramLinks`
+  counts by source file). What differs is one line per unit: dcc32 gives a
+  unit's final `end.` a line record that can land on the first byte of the
+  next routine, where it reads as a line of that routine.
+* **Coverage, everywhere.** Stage 1: a line ran or did not (`N+`: in at least
+  N runs), by line, not by branch; without a reference the total is the lines
+  the measured modules hold. The rows above say where it was run, not that the
+  figures are complete: see `MCP_SERVER.md`, "Coverage: which lines ran", for
+  what is not measured. The lifecycle rows are untested with runtime packages
+  (C, D): the mechanism below them (module events, the store) is the one the
+  package rows above exercise.
 * **`threadvar`.** Not resolved on any configuration — but it refuses with a
   reason instead of answering. It used to read the PE headers and report `0` for
   a variable holding `$5A5A5A5A`, on both bitnesses, with nothing marking the

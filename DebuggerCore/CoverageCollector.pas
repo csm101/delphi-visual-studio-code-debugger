@@ -51,6 +51,9 @@ type
     Idle,
     /// <summary>Probes are armed and hits are recorded.</summary>
     Collecting,
+    /// <summary>Probes are armed and hits are NOT recorded: a probe that is
+    /// hit is taken away and written back when the collection is resumed.</summary>
+    Paused,
     /// <summary>The last hits are being written.</summary>
     Finalizing,
     /// <summary>Ended; the results are in the store.</summary>
@@ -71,7 +74,9 @@ type
     /// <summary>The debug session went away.</summary>
     SessionEnded,
     /// <summary>The program could not be started.</summary>
-    LaunchFailed);
+    LaunchFailed,
+    /// <summary>The duration given to an unattended run elapsed.</summary>
+    DurationElapsed);
 
   /// <summary>Where one module stands in a collection.</summary>
   TCollectedModuleState = (
@@ -151,8 +156,18 @@ type
     Stops: Integer;
     /// <summary>The run's row in the store.</summary>
     RunId: Int64;
-    /// <summary>Totals of the session; valid once the state is Ready.</summary>
+    /// <summary>Totals of the session as last read from the store: at the
+    /// end, and at every explicit snapshot or clear before it. Valid when
+    /// <c>HasTotals</c>.</summary>
     Totals: TCoverageTotals;
+    /// <summary><c>Totals</c> was read.</summary>
+    HasTotals: Boolean;
+    /// <summary>The program ended by itself with <c>ExitCode</c>.</summary>
+    HasExitCode: Boolean;
+    /// <summary>The program's exit code; valid when <c>HasExitCode</c>.</summary>
+    ExitCode: Integer;
+    /// <summary>Probes hit while paused that wait to be written back.</summary>
+    Parked: Integer;
   end;
 
   /// <summary>Describes a loaded module.</summary>
@@ -227,7 +242,13 @@ type
     FStops:    Integer;
     FLastTick: UInt64;
     FTotals:   TCoverageTotals;
+    FHasTotals:   Boolean;
+    FHasExitCode: Boolean;
+    FExitCode:    Integer;
+    FStartPaused: Boolean;
     procedure Log(const Text: string);
+    function  Live: Boolean;
+    function  OtherRunIsCollecting: Boolean;
     function  EntryFor(const ModuleName: string): TModuleEntry;
     function  FindEntry(const ModuleName: string): TModuleEntry;
     function  IsPending(Entry: TModuleEntry): Boolean;
@@ -247,9 +268,11 @@ type
     /// <param name="Run">The program and its arguments, for the run's row.</param>
     /// <param name="AcceptBreakpointBytesLeftBehind">Passed to the engine with
     /// every request (see <c>TProfileSpec</c>).</param>
+    /// <param name="StartPaused">Start paused: the probes go in, and nothing
+    /// is recorded until <c>Resume</c>.</param>
     /// <exception cref="EArgumentNilException">An argument is missing.</exception>
     constructor Create(const Environment: TCollectorEnvironment; Scope: TProfileScope; Store: TProfileStore;
-      const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean);
+      const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean; StartPaused: Boolean = False);
     /// <summary>Ends the collection if it is still going, and releases it.</summary>
     destructor Destroy; override;
     /// <summary>Starts collecting: a run in the store, and every module
@@ -282,8 +305,25 @@ type
     /// <summary>Writes the hits recorded so far into the store, so that a
     /// front end reading the database sees them. Nothing is written when
     /// nothing is new.</summary>
+    /// <param name="Requested">Asked for by name (a "get results"): a segment
+    /// is recorded even when nothing is new, and the session's totals are
+    /// read for <c>Status</c>.</param>
     /// <returns>Records that ran for the first time since the last write.</returns>
-    function Snapshot: Int64;
+    function Snapshot(Requested: Boolean = False): Int64;
+    /// <summary>Stops recording without taking a probe away. From now on a
+    /// probe that is hit is restored and NOT recorded; it is written back at
+    /// <c>Resume</c>. What was recorded so far is written to the store.</summary>
+    /// <param name="Error">Why it could not pause.</param>
+    function Pause(out Error: string): Boolean;
+    /// <summary>Records again: the probes hit while paused are written back,
+    /// so a line that ran only while paused reads as not run.</summary>
+    /// <param name="Error">Why it could not resume.</param>
+    function Resume(out Error: string): Boolean;
+    /// <summary>Forgets what THIS run recorded so far, in the program and in
+    /// the store, and writes the probes that had fired back: the collection
+    /// measures from now on. The hits of earlier runs of the session stay.</summary>
+    /// <param name="Error">Why it could not clear.</param>
+    function Clear(out Error: string): Boolean;
     /// <summary>Ends the collection: the last hits are written, the run and
     /// the session are closed, the database is released. For <c>Stopped</c> the
     /// probes are taken away first. Does nothing when it has ended already.</summary>
@@ -295,6 +335,8 @@ type
     function Status: TCollectionStatus;
     /// <summary>Where it stands.</summary>
     property State: TCollectionState read FState;
+    /// <summary>Collecting or paused: it has not ended.</summary>
+    function IsLive: Boolean;
     /// <summary>Text of a state, lowercase.</summary>
     class function StateName(State: TCollectionState): string; static;
     /// <summary>Text of a module state, lowercase.</summary>
@@ -364,7 +406,8 @@ end;
 { TCoverageCollector }
 
 constructor TCoverageCollector.Create(const Environment: TCollectorEnvironment; Scope: TProfileScope;
-  Store: TProfileStore; const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean);
+  Store: TProfileStore; const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean;
+  StartPaused: Boolean);
 begin
   inherited Create;
   if (Environment.LineProbes = nil) or (Environment.Analysis = nil) or (not Assigned(Environment.Engine)) or
@@ -376,6 +419,7 @@ begin
   FStore   := Store;
   FRun     := Run;
   FAccept  := AcceptBreakpointBytesLeftBehind;
+  FStartPaused := StartPaused;
   FState   := TCollectionState.Idle;
   FModules := TObjectList<TModuleEntry>.Create(True);
 end;
@@ -383,7 +427,7 @@ end;
 destructor TCoverageCollector.Destroy;
 begin
   // The store must not be left saying "Collecting" by a collector that is gone.
-  if FState = TCollectionState.Collecting then
+  if Live then
     Finish(TCollectionEnd.SessionEnded);
   FModules.Free;
   FStore.Free;
@@ -393,7 +437,7 @@ end;
 
 class function TCoverageCollector.StateName(State: TCollectionState): string;
 const
-  NAMES: array[TCollectionState] of string = ('idle', 'collecting', 'finalizing', 'ready', 'failed');
+  NAMES: array[TCollectionState] of string = ('idle', 'collecting', 'paused', 'finalizing', 'ready', 'failed');
 begin
   Result := NAMES[State];
 end;
@@ -414,9 +458,30 @@ const
     'the debugger detached',
     'the debugger ended the program',
     'the debug session ended',
-    'the program could not be started');
+    'the program could not be started',
+    'the duration of the run elapsed');
 begin
   Result := TEXTS[How];
+end;
+
+function TCoverageCollector.IsLive: Boolean;
+begin
+  Result := Live;
+end;
+
+function TCoverageCollector.Live: Boolean;
+begin
+  Result := FState in [TCollectionState.Collecting, TCollectionState.Paused];
+end;
+
+// Another run of the session that is still being collected, by a server
+// process that exists: the session is not ready while there is one.
+function TCoverageCollector.OtherRunIsCollecting: Boolean;
+begin
+  for var Run in FStore.Runs do
+    if (Run.Id <> FRunId) and SameText(Run.State, 'Collecting') and ProfileProcessIsAlive(Run.ServerPid) then
+      Exit(True);
+  Result := False;
 end;
 
 procedure TCoverageCollector.Log(const Text: string);
@@ -489,7 +554,10 @@ begin
   var Target := FEnv.Engine();
   if Target = nil then
     Exit;
-  var Probes := SortedUnion(Target.ArmedProbes(Module.Base), FEnv.LineProbes.Hits(Entry.Name));
+  // A probe hit during a pause is neither armed nor a hit at this moment, and
+  // it is a probe of the module all the same: it goes back at the resume.
+  var Probes := SortedUnion(SortedUnion(Target.ArmedProbes(Module.Base), Target.ParkedProbes(Module.Base)),
+    FEnv.LineProbes.Hits(Entry.Name));
   if (Entry.StoreModule <> nil) and (Length(Entry.StoreModule.Rvas) = Length(Probes)) then
     Exit;   // this build is registered with exactly these records
   if Length(Probes) = 0 then begin
@@ -595,7 +663,7 @@ end;
 
 procedure TCoverageCollector.Consider(const ModuleName: string; Base: UInt64);
 begin
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   var Entry := EntryFor(ModuleName);
   var Module: TSessionModule;
@@ -657,7 +725,21 @@ begin
   try
     if FRunId <> 0 then
       FStore.EndRun(FRunId, 0, 'Failed', FStops, 0, False);
-    FStore.SetSessionState('Failed', Error);
+    // A session that holds the results of other runs is not failed by one
+    // that is: the run says what happened to it (and the note why), and the
+    // session stays what its other runs make it.
+    var OtherRuns := 0;
+    for var Run in FStore.Runs do
+      if Run.Id <> FRunId then
+        Inc(OtherRuns);
+    if OtherRuns = 0 then
+      FStore.SetSessionState('Failed', Error)
+    else begin
+      if FRunId <> 0 then
+        FStore.SetRunNote(FRunId, Error);
+      if not OtherRunIsCollecting then
+        FStore.SetSessionState('Ready');
+    end;
   except
     on E: Exception do
       Log('the failure could not be recorded: ' + E.Message);
@@ -685,11 +767,25 @@ begin
     end;
   end;
   // What an earlier collection of this process recorded is not this one's: its
-  // hits go, and the probes that fired for it can be armed again.
+  // hits go, and the probes that fired for it can be armed again. A pause it
+  // ended in is not this one's either.
   var Target := FEnv.Engine();
-  if Target <> nil then
+  if Target <> nil then begin
     Target.ClearProbeHits;
+    Target.ResumeProbes(False);
+  end;
   FState := TCollectionState.Collecting;
+  if FStartPaused then begin
+    if Target = nil then begin
+      Fail('a collection cannot start paused without a debug engine');
+      Error := FError;
+      Exit(False);
+    end;
+    // Before the first module is considered: every probe that goes in is
+    // ignored from its first hit on.
+    Target.PauseProbes;
+    FState := TCollectionState.Paused;
+  end;
   try
     for var Module in FEnv.Modules() do begin
       Consider(Module.Name, Module.Base);
@@ -714,7 +810,7 @@ end;
 
 procedure TCoverageCollector.ModuleLoaded(const ModuleName: string; Base: UInt64);
 begin
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   try
     // The main executable has no load event: the first module event of the
@@ -738,7 +834,7 @@ end;
 
 procedure TCoverageCollector.ModuleRelocated;
 begin
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   try
     for var I := 0 to FModules.Count - 1 do
@@ -761,7 +857,7 @@ begin
   if Entry.State in [TCollectedModuleState.Armed, TCollectedModuleState.Partial, TCollectedModuleState.Waiting] then
     Entry.Note := 'unloaded; armed again at its next load';
   Entry.State := TCollectedModuleState.NotLoaded;
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   // The name may have another mapping that is still there (the one the loader
   // mapped in passing took the entry over, or the program holds two): it is
@@ -778,7 +874,7 @@ end;
 
 procedure TCoverageCollector.Tick;
 begin
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   var Now64 := GetTickCount64;
   if Now64 - FLastTick < RETRY_EVERY_MS then
@@ -803,7 +899,7 @@ end;
 
 procedure TCoverageCollector.StopReported;
 begin
-  if FState = TCollectionState.Collecting then
+  if Live then
     Inc(FStops);
 end;
 
@@ -826,24 +922,115 @@ begin
     FStore.AddSegment(Kind, Result, Note);
 end;
 
-function TCoverageCollector.Snapshot: Int64;
+function TCoverageCollector.Snapshot(Requested: Boolean): Int64;
 begin
   Result := 0;
-  if (FState <> TCollectionState.Collecting) or (FStore = nil) then
+  if (not Live) or (FStore = nil) then
     Exit;
   try
     Result := WriteHits('snapshot', '');
+    if not Requested then
+      Exit;
+    // WriteHits records a segment only when something is new; a snapshot
+    // somebody asked for is recorded either way.
+    if Result = 0 then
+      FStore.AddSegment('snapshot', 0, 'requested; nothing new');
+    FTotals := FStore.Totals;
+    FHasTotals := True;
   except
     on E: Exception do
       Log(Format('the snapshot raised %s: %s', [E.ClassName, E.Message]));
   end;
 end;
 
+function TCoverageCollector.Pause(out Error: string): Boolean;
+begin
+  Error := '';
+  if FState = TCollectionState.Paused then begin
+    Error := 'The collection is already paused; profile_resume records again.';
+    Exit(False);
+  end;
+  if FState <> TCollectionState.Collecting then begin
+    Error := 'No collection is running.';
+    Exit(False);
+  end;
+  var Target := FEnv.Engine();
+  if Target = nil then begin
+    Error := 'There is no live debuggee to pause the collection in.';
+    Exit(False);
+  end;
+  Target.PauseProbes;
+  FState := TCollectionState.Paused;
+  // What was recorded up to here is in the store before anything else happens.
+  Snapshot;
+  Log('paused: probes stay armed, hits are not recorded');
+  Result := True;
+end;
+
+function TCoverageCollector.Resume(out Error: string): Boolean;
+begin
+  Error := '';
+  if FState <> TCollectionState.Paused then begin
+    Error := 'The collection is not paused.';
+    if FState <> TCollectionState.Collecting then
+      Error := 'No collection is running.';
+    Exit(False);
+  end;
+  var Target := FEnv.Engine();
+  var Rearmed := 0;
+  if Target <> nil then
+    Rearmed := Target.ResumeProbes(True);
+  FState := TCollectionState.Collecting;
+  Log(Format('resumed: %d probe(s) hit while paused were written back', [Rearmed]));
+  Result := True;
+end;
+
+function TCoverageCollector.Clear(out Error: string): Boolean;
+begin
+  Error := '';
+  if (not Live) or (FStore = nil) then begin
+    Error := 'No collection is running.';
+    Exit(False);
+  end;
+  try
+    var Target := FEnv.Engine();
+    var Rearmed := 0;
+    if Target <> nil then
+      Rearmed := Target.RearmFiredProbes;
+    var Registered: TArray<TStoreModule> := nil;
+    for var Entry in FModules do begin
+      if Entry.StoreModule <> nil then
+        Registered := Registered + [Entry.StoreModule];
+      Entry.HitsWritten := 0;
+    end;
+    FStore.ClearRunHits(FRunId, Registered);
+    FStore.AddSegment('clear', 0, Format('%d probe(s) written back', [Rearmed]));
+    FTotals := FStore.Totals;
+    FHasTotals := True;
+    Log(Format('cleared: the hits of this run forgotten, %d probe(s) written back', [Rearmed]));
+    Result := True;
+  except
+    on E: Exception do begin
+      Error := 'the results could not be cleared: ' + E.ClassName + ': ' + E.Message;
+      Result := False;
+    end;
+  end;
+end;
+
 procedure TCoverageCollector.Finish(How: TCollectionEnd; ExitCode: Integer; const Detail: string);
 begin
-  if FState <> TCollectionState.Collecting then
+  if not Live then
     Exit;
   FEndedBy := How;
+  FHasExitCode := How = TCollectionEnd.ProcessExited;
+  FExitCode    := ExitCode;
+  // A collection that ends while it is paused gives its parked probes up:
+  // their bytes are the program's already, and nothing is written for them.
+  if FState = TCollectionState.Paused then begin
+    var Target := FEnv.Engine();
+    if Target <> nil then
+      Target.ResumeProbes(False);
+  end;
   if How = TCollectionEnd.LaunchFailed then begin
     Fail('the program could not be started: ' + Detail);
     Exit;
@@ -861,8 +1048,12 @@ begin
     WriteHits('final', EndText(How));
     FStore.SetRunNote(FRunId, EndText(How));
     FStore.EndRun(FRunId, ExitCode, 'Ready', FStops, 0, How = TCollectionEnd.ProcessExited);
-    FStore.SetSessionState('Ready');
+    // Another server process may be appending a run of its own to this
+    // session right now: the session is ready when the last of them ends.
+    if not OtherRunIsCollecting then
+      FStore.SetSessionState('Ready');
     FTotals := FStore.Totals;
+    FHasTotals := True;
     FState := TCollectionState.Ready;
     Log(Format('ended (%s): %d of %d line(s) ran', [EndText(How), FTotals.LinesCovered, FTotals.Lines]));
   except
@@ -890,6 +1081,10 @@ begin
   Result.ArmedNow   := FEnv.LineProbes.Stats.Armed;
   Result.RunId      := FRunId;
   Result.Totals     := FTotals;
+  Result.HasTotals  := FHasTotals;
+  Result.HasExitCode := FHasExitCode;
+  Result.ExitCode   := FExitCode;
+  Result.Parked     := FEnv.LineProbes.Stats.Parked;
   SetLength(Result.Modules, FModules.Count);
   var Count := 0;
   // The main executable first, then in the order the modules were met.

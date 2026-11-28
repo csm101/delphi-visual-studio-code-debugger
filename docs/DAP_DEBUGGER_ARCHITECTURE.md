@@ -1868,7 +1868,8 @@ after the second step.
 
 Per mapped module a table of entries sorted by RVA: `Rva`, `State`, `Kind`,
 `Len`, `Saved` (eight bytes). The states are armed, fired, suspended (for a
-synthetic call), withdrawn and lost (the byte was no longer ours when it was to
+synthetic call), parked (hit during a pause: "A pause" below), withdrawn and
+lost (the byte was no longer ours when it was to
 be restored). Hits of a mapping that went are kept by result key, so a module
 unloaded and loaded again is patched afresh -- minus what already ran, which a
 one-shot has nothing more to say about -- and keeps what it had recorded.
@@ -1957,6 +1958,57 @@ Shaped for the forms still to come: an entry has a length, and the overlay,
 the restore and the purge work on spans. What a five-byte patch adds is storage
 for more saved bytes and a table that maps a trampoline address back to its
 entry.
+
+### A pause, and a clear
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 8 (`profile_pause`,
+`profile_resume`, `profile_clear`).
+
+**A paused map arms but ignores.** `TCodePatchMap.Pause` sets a flag and
+writes nothing. From then on `Fire` does everything a hit does -- the thread
+has to run its instruction, so the program's byte goes back, compared first --
+except recording: the entry becomes **parked** (`cpsParked`) and its address
+goes on a list. `Resume` writes the listed entries back the way the end of a
+synthetic call writes the suspended ones back (`RearmListed`: a byte a
+breakpoint holds is taken over without a write, a `$CC` nobody owns is given
+up as lost), with the threads held when the process runs. `EndPause` gives
+them up instead (withdrawn, nothing written): a collection that ends while
+paused.
+
+| | disarm at the pause, arm again at the resume | arm but ignore (built) |
+|---|---|---|
+| the pause itself | every thread held, every armed byte written back: the writes of a whole scope (288 ms in the map for 2.9 million probes, 123 MB of pages) | a flag |
+| while paused | the program runs at full speed | one debug event (54 to 62 µs) at the first pass over each line that had not run yet |
+| a module that loads while paused | must be remembered and analysed at the resume | armed at its load event as always; its hits are parked |
+| the resume | the analysis of every module again, or its results kept; the same writes again | the parked entries only |
+| a trap queued across the boundary | two more windows in which a byte goes while its trap is in flight | none: a parked entry is a tombstone like a fired one (`TrapAt` answers `cptSpent`) |
+
+The cost of the built form is bounded by the number of lines, once each; the
+other form pays for the whole scope twice at every pause, and its failure mode
+is the one "The detach" below was hard to get right.
+
+What follows from "parked is neither armed nor fired":
+
+- the invariant "the byte is `$CC` iff a breakpoint is planted or a probe is
+  armed" holds: a parked probe does not hold the byte, so `PlantInt3`,
+  `SuspendInt3At` and `DeleteBreakpointRecord` treat the address as any other;
+- a second request for the same addresses leaves a parked entry alone (`Arm`
+  re-arms only what was withdrawn);
+- `ICodePatchTarget.ParkedProbes` lists them per module, because "the probes of
+  a module" -- what the collector registers in the store as the module's lines
+  -- is armed + parked + hit (`docs/TRAPS.md`);
+- inside a synthetic call nothing changes for the calling thread (suspended,
+  re-armed when the call ends); a suspended probe another thread reaches while
+  paused stays suspended instead of becoming a hit;
+- a module unloaded while paused drops its parked entries with the rest.
+
+**A clear** (`TCodePatchMap.RearmFired`): the addresses of every fired entry
+are collected per module, `ClearHits` forgets every hit (fired becomes
+withdrawn, the hits kept from unloaded mappings go), and `Arm` writes those
+addresses back in runs. A patch that was withdrawn for another reason is not
+brought back. `Map_AHitWhilePaused_IsParkedNotRecorded_AndWrittenBackAtTheResume`,
+`Map_RearmFired_ForgetsTheHits_AndWritesTheFiredPatchesBack`; end to end in
+`TEST_CATALOG.md`, "AL".
 
 ### One byte, two owners
 
@@ -2340,6 +2392,15 @@ that holds both executables (reported).
 - An address that is no registered record is counted on the module
   (`unmatched_hits`) and noticed, never attributed.
 - `ClearHits` forgets every hit and keeps lines, routines and the reference.
+  `ClearRunHits(run, modules)` forgets what ONE run added and lets it add it
+  again: for each module the run wrote through, the rows of `coverage_hit`
+  whose `last_run_id` is the run give back `last_run_hits` (a row left with
+  nothing goes), `module_line.records_ran` is recounted for the lines they
+  touch, `coverage_line` loses the same amounts and takes the largest
+  `records_ran` of its modules, `coverage_method.calls` loses what the entry
+  records added, and the summaries of the routines and files concerned are
+  recomputed. With one run in the session it is `ClearHits`. `hits_exact` is
+  not restored: a line that was counted inexactly once stays "at least".
 - Two processes: every write reads what it needs (the module's known hits)
   inside its `BEGIN IMMEDIATE`, so a second writer waits and then sees the first
   one's rows. `TwoProcessesAppendingToOneSession_LoseNothing` and its negative
@@ -2364,9 +2425,17 @@ until its publics are indexed; JCL data linked in or in a fresh `.jdbg`), runs
 `TLiveCodeAnalysis.ConfirmedLineRecords` over the file (the call a collector arms
 with), and builds the code map with the resolver. `Select` keeps the confirmed
 records in the reference's scope: an include list or a source root as for a
-collection; with neither, records whose file is the own source of their unit
+collection -- the records the scope selects inside a routine range AND the
+ones it selects outside every range, as the collector asks for them (on x64
+the bodies of anonymous methods; left out until increment 8, they were lines
+"found only in measured modules" of a session with a scoped reference: 4 of
+`ProfilerSample`, 6 769 records of the large image) -- and with neither,
+records whose file is the own source of their unit
 (file name = unit name) and, when the binary has `PACKAGEINFO`, a unit it
-contains. `AddReferenceToStore` does it for each binary and calls
+contains. `AddReferenceToStore` reads every binary first and writes afterwards
+(`TReferenceOptions.AllOrNothing`: one binary that cannot be measured and
+nothing is written, which is what the front ends ask for -- a total that
+silently lacks one of its binaries would be read as the project's); for each it calls
 `TProfileStore.AddReference`, which registers the binary as a module with
 `is_reference` and the lines as `from_reference`, and reports:
 
@@ -2382,7 +2451,17 @@ takes (`TProfileScopeOptions.HasReferenceFiles`). A measured module's line in a
 reference file that the reference lacks (a generic only a test instantiates)
 joins the total, whether or not it ran (the plan names only the case where it
 ran). The reference binary measured itself (a package the tests load) is the
-same module identity: its lines become `from_measured` as well.
+same module identity: its lines become `from_measured` as well. `References`
+lists the binaries (one row per path, as read last): what the report header
+names the total by (`CoverageReport.CoverageTotalLine`).
+
+A front end reaches it through `TProfilerHost.AddReference` (a stored session,
+or a new one created to hold it; needs no debug session) and through
+`TProfileSpec.Reference` (read into the session of a run before the run
+starts). Either way the scope is the request's include list, else its source
+root, else the binary's own units, and the next collection that opens the
+session takes `ReferenceFiles` as its scope unless it has an include list
+(`TProfilerHost.ScopeOptions`).
 
 ### The registry
 
@@ -2410,11 +2489,12 @@ same module identity: its lines become `from_measured` as well.
 |---|---|
 | `TCoverageCollector` (increment 7, built) | as planned: `TProfilerHost` does `Registry.CreateSession` and `OpenStore`; the collector `BeginRun`; at each module's arming `TStoreModuleIdentity.FromFile(path)` and `RegisterModule(run, identity, map, RVAs)` -- the map from `TLiveCodeAnalysis.TryGetCodeMap`, the RVAs from `ICodePatchTarget.ArmedProbes` and the hits; at a snapshot and at the end `AddHits(run, module, LineProbes.Hits(name), nil)` and `AddSegment`; `SetRunNote`, `EndRun` with the exit code (none unless the program ended by itself) and the stops; `SetSessionState`. Synthetic calls are not counted: a one-shot they meet is not recorded at all |
 | `coverage_summary`, `coverage_uncovered`, `profile_annotate_source`, `profile_report` (7, built: `CoverageReport.pas`) | `Summary`, `FindSourceFiles` + `LinesOfFile`, `RoutineLines` (added: the lines routine by routine, with the state of the LINE), `Totals`, `Notices`, `Runs`, read-only stores |
-| `profile_sessions` (7, built), `profile_rename_session`, `profile_delete_session` (8) | `Sessions`, `DefaultSession`, `Rename`, `Delete` |
-| `appendTo` (8) | the same store, a new `BeginRun`: accumulation is not a separate operation |
-| `coverage_reference` (8) | `AddReferenceToStore(store, binaries, scope, resolver)`; the next collection takes `ReferenceFiles` as its scope |
-| `coverage_diff` (8) | two read-only stores, `FindSourceFiles` + `LinesOfFile` per file, matched by `TStoreSourceFile.Identity` |
-| `profile_archive`, `profile_archives` (8) | `Archive`, `Archives` |
+| `profile_sessions` (7, built), `profile_rename_session`, `profile_delete_session` (8, built: `TProfilerHost.RenameSession` / `DeleteSession`) | `Sessions`, `DefaultSession`, `Find`, `Rename`, `Delete`; a delete is refused for the session of the running collection |
+| `appendTo` (8, built: `TProfilerHost.OpenSessionOfTheRun`) | `Find`, `OpenStore`, then the collector's own `BeginRun`: accumulation is not a separate operation. At the end the session row becomes `Ready` only when no other run is `Collecting` under a live server (`TCoverageCollector.OtherRunIsCollecting`) |
+| `coverage_reference`, `reference` (8, built: `TProfilerHost.AddReference`, `ReferenceIntoStore`) | `AddReferenceToStore(store, options)` with `AllOrNothing`; `Totals`, `References`; the next collection takes `ReferenceFiles` as its scope |
+| `coverage_diff` (8, built: `CoverageReport.CoverageDiffText`) | two read-only stores, `SourceFiles` + `LinesOfFile` per file, matched by `TStoreSourceFile.Identity` |
+| `profile_archive`, `profile_archives` (8, built: `TProfilerHost.ArchiveSession`, `CoverageReport.ProfileArchivesText`) | `Archive` (after a snapshot of the running collection), `Archives`; an archive is opened by its path (`TProfilerHost.FindArchive`: its id reads `session@archive`) |
+| `profile_clear` (8, built) | `ClearRunHits(run, the run's module registrations)`, `AddSegment('clear')` |
 | the command-line tool (step 2) | `CreateSessionAt(dir)` / `SessionAt(dir)` for an explicit directory, the same writes per test executable, `Totals` for the threshold, the queries for the exporters |
 
 ### Cost
@@ -2434,9 +2514,15 @@ x64 image, scope = its own source tree (5 907 files), database on disk:
 Fixtures: a reference of `TestSubject.bpl` (1 826 records) in 16 ms, its hits
 in 8 ms.
 
+Through the MCP server, 2026-11-28 (`coverage_reference` with `name` and the
+source tree as `sourceRoot`, the same image; one call): 20.6 s; 2 876 724
+records confirmed, 746 400 in scope (the anonymous-method bodies now among
+them), 708 617 lines, 40 stale files, a 113 MB database; `coverage_summary` on
+that session, 0.9 s. The fixtures' `CoverageAccumApp.exe` (43 records): 45 ms.
+
 ### Limits
 
-- One run per session so far: `appendTo` is increment 8.
+- `hits_exact` of a line is not restored by a per-run clear.
 - A file not resolved and sharing no routine with a file of its name is kept
   apart even when it is the same file: nothing shows that it is.
 - A file with one routine in common whose lines differ (a `.dpr` main block
@@ -2447,9 +2533,10 @@ in 8 ms.
 
 ## Coverage collector
 
-`docs/PROFILER_COVERAGE_PLAN.md`, increment 7: coverage, stage 1 — which lines
-ran. The first user of the code map, the scope, the line probes and the store
-together, and the first thing above the session that a front end can call.
+`docs/PROFILER_COVERAGE_PLAN.md`, increments 7 and 8: coverage, stage 1 — which
+lines ran — and the whole lifecycle of a collection. The first user of the code
+map, the scope, the line probes and the store together, and the first thing
+above the session that a front end can call.
 
 | unit | what |
 |---|---|
@@ -2463,9 +2550,9 @@ Nothing in `DebuggerCore` speaks JSON to a client, and a front end that is not
 the MCP server needs no code from `MCPDebugger\`: the specification of a
 collection is a plain record (`TProfileSpec`, `DebugSessionTypes.pas`), a
 collection is armed with a launch through `TLaunchOptions.Profile` /
-`TAttachOptions.Profile` or started on a live session with
-`TDebugSession.StartProfile`, and every report is a function of a
-`TProfileStore`.
+`TAttachOptions.Profile`, started on a live session with
+`TDebugSession.StartProfile`, or run unattended with `TDebugSession.RunProfile`,
+and every report is a function of a `TProfileStore`.
 
 ### One collection per debug session
 
@@ -2481,12 +2568,17 @@ disk. `TDebugSession.Launch` and `Attach` call `ValidateSpec` (and
 `AttachRefusal`) before the process exists: a launch whose measurement cannot
 be collected is refused whole.
 
-Then: the scope (`TProfileScope`: the include and exclude lists, the session's
-source root), a stored session (`TProfileSessionRegistry.CreateSession`,
-`session.spec_json` holds the specification), its store opened for writing, and
-a collector. States: `Idle -> Collecting -> Finalizing -> Ready`, or `Failed`.
-The finished collection stays readable through the host (`Status`) until the
-next one starts; its results are in its database either way.
+Then: the stored session of the run (`OpenSessionOfTheRun`: created by
+`TProfileSessionRegistry.CreateSession`, `session.spec_json` holding the
+specification, or an existing one found for `AppendTo`), its store opened for
+writing, the reference read into it when the specification names one, the
+scope (`TProfileScope`: the include and exclude lists, else the reference's
+files when the session has a reference, else the session's source root), and a
+collector. States: `Idle -> Collecting <-> Paused -> Finalizing -> Ready`, or
+`Failed`. The finished collection stays readable through the host (`Status`)
+until the next one starts -- and a request that is refused leaves it readable:
+it is replaced only once the session of the new run is open. Its results are
+in its database either way.
 
 **Inert when unused.** The host is created with the session and holds nothing
 until a collection starts: no registry, no index, no database. Every hook of
@@ -2609,6 +2701,28 @@ A second collection in the same process starts with
 the probes that fired for the first can be armed again
 (`ProfileStop_EndsTheCollection_AndASecondOneMeasuresFromThenOn`).
 
+### The lifecycle
+
+| what | where | how |
+|---|---|---|
+| a run that nobody attends | `TDebugSession.RunProfile(Opts, DurationSeconds, KeepRunning)` | `Launch` without the entry stop, with the collection of `Opts.Profile`; a deadline that `Pump` checks (`EndProfileRunAtItsDeadline`): the collection ends first (`TProfilerHost.DurationElapsed`, while the engine can still take its probes out), then the program unless it is to be kept. Nothing waits: the caller pumps and reads `Profiler.Status`. The one driver the plan asks for -- the MCP tools poll it, a command-line tool loops on it |
+| several programs in one session | `TProfileSpec.AppendTo` | the host finds the session and opens its store; the collector begins a run of its own. Two server processes may collect into one session at once: every write is one `BEGIN IMMEDIATE` transaction. The session row reads `Collecting` while any run does under a live server, and `StoredSessionState` reads `abandoned` when every unfinished run was written by a process that is gone |
+| the reference | `TProfileSpec.Reference`, `TProfilerHost.AddReference` | "Results store", "The reference" |
+| pause / resume | `TCoverageCollector.Pause` / `Resume`, `TProfileSpec.StartPaused` | `ICodePatchTarget.PauseProbes` / `ResumeProbes` ("Code patches", "A pause, and a clear"). A pause writes what was recorded so far. Everything else goes on while paused: modules are considered, armed and registered, the collection can end |
+| clear | `TCoverageCollector.Clear` | `RearmFiredProbes`, then `TProfileStore.ClearRunHits` for this run's registrations and a `clear` segment |
+| snapshot | `TCoverageCollector.Snapshot(Requested)` | the write every query triggers; asked for by name it records a segment even with nothing new and reads the totals for `Status` |
+| exit code | `TCollectionStatus.HasExitCode` / `ExitCode` | set when the program ended by itself |
+
+**What a module's probes are.** `Register` hands the store the records that
+are armed, parked or hit. Until the pause existed that was "armed or hit"; a
+probe hit during a pause is neither, and a module registered again meanwhile
+(a 32-bit module whose MAP finished indexing) lost a line.
+
+**What ends a pause.** A collection that ends while paused gives its parked
+probes up before anything else (`ResumeProbes(False)`); a collection that
+starts in a process where an earlier one ended paused does the same, with
+`ClearProbeHits`.
+
 ### The MCP server
 
 `TMcpServer.DispatchToolsCall` delegates every `profile_*` / `coverage_*` name
@@ -2616,6 +2730,25 @@ to `McpProfilerTools.CallProfilerTool`; the launch and attach handlers parse
 `profile` with `TryParseProfileArg`. Control tools answer JSON, query tools
 text (`SendToolText`). `initialize` answers `instructions`. The status and the
 snapshots carry `profile` (`CollectionToJson`).
+
+**The deferred reply has a kind.** The server answers a wait-class tool later,
+from its loop, and has one slot for that (`TPendingWait`). `wkStop` waits for
+the next stop of the debuggee or its end and answers the snapshot; `wkProfile`
+(`profile_run`, `profile_wait`) also ends when the collection does and when
+the debuggee is already stopped, and answers where the run stands
+(`McpProfilerTools.RunStateToJson`). Both answer at their deadline with the
+state as it is. `ArmWait` used to overwrite a pending wait without answering
+it; now a wait-class call that arrives while the slot is taken is refused
+before it does anything (`AnsweredBecauseACallIsWaiting`, the first statement
+of `DispatchToolsCall`), naming the tool that waits and its request id.
+`pause_execution` is carried out instead and answered at once: the stop
+belongs to the call that was waiting. A wait also ends when the session is
+detached under it.
+
+`profile_run` builds its launch from the same three builders the launch tools
+use (`TryLaunchOptionsFromProgram` / `FromConfig` / `FromProject`), switches
+the exception stops off unless the call asks for some, and calls
+`TDebugSession.RunProfile`.
 
 Found on the way, in the released server: the end of the input was never
 recognised. `TThreadedQueue<T>.PopItem` on a queue that was shut down and is
@@ -2653,10 +2786,10 @@ events; the numbers of "Code patches", "Cost" say what a large module costs.
   leaves the session `collecting` with what the last query wrote; the reports
   show it as `abandoned` once the process that wrote it is gone
   (`CoverageReport.StoredSessionState`).
-- The reference (`ProfileReference.Select`) does not take the records outside
-  every routine range that the collector now measures: with a scoped reference
-  an anonymous method's lines on x64 are lines "found only in measured
-  modules". To be aligned when the reference is wired (increment 8).
+- A pause costs one debug event for each line that runs for the first time
+  while it lasts.
+- On a 32-bit build a unit's final `end.` can be recorded as a line of the
+  routine that follows it in the image (`docs/TRAPS.md`).
 - The source directories are listed once per debug session: a file created
   later is not found by a later collection of the same session.
 
@@ -2674,6 +2807,47 @@ while not exited do
 Each iteration handles at most one debug event followed by every
 queued DAP request. The 10 ms timeout caps latency when both ends are
 quiet.
+
+### The attach stop
+
+`DebugActiveProcess` makes Windows report the process as if it were starting:
+`CREATE_PROCESS_DEBUG_EVENT`, a `CREATE_THREAD_DEBUG_EVENT` for every thread
+that exists, a `LOAD_DLL_DEBUG_EVENT` for every module that is mapped. It then
+starts a thread of its own inside the target (`DbgUiRemoteBreakin`, the
+mechanism `DebugBreakProcess` uses for a pause) that executes a breakpoint
+instruction: the **attach break**, the first breakpoint event of the session.
+
+`TWinDebugger.HandleException` takes that event in its "first break" branch
+(`not FFirstBreak`): the breakpoints registered so far are planted, and the
+event is continued. No stop is reported, and the program runs on. That is what
+an attach always did, what the DAP adapter relies on (`TDapServer.HandleAttach`
+answers the `attach` request as soon as `TDebugSession.Attach` returns and
+expects no `stopped` event), and what made the MCP attach tools slow: they
+answer with the next stop, the engine reported none, and they answered
+`{"state":"running"}` when their 30 s wait ran out (measured 30 047 ms).
+
+On request the break is kept as a stop (`IAttachStopTarget.SetStopAfterAttach`,
+set by `TDebugSession.Attach` from `TAttachOptions.StopAfterAttach` before the
+engine attaches): the event is held, `FStopEventTid` is the break-in thread
+(the id the event is released under, as for a pause stop), the thread reported
+is the program's main thread (`PickPauseReportTid`: the break-in thread has no
+stack of the program's), and the reason is `srAttach` (`attach` over MCP).
+Everything set up at the synthesized events is in place at that stop, and no
+thread of the program has run since the attach: breakpoints are planted, and
+the probes of a collection armed with the attach are in ("When a module's
+probes go in"). Continuing, detaching and ending from there are the paths of a
+pause stop.
+
+| | x64 | x86 (WOW64) |
+|---|---|---|
+| the attach break | `$80000003` in `ntdll!DbgBreakPoint` | the same: the break-in thread is a native thread, the event carries the native code and an address in the 64-bit `ntdll` |
+| a second break | none | none. (At a LAUNCH a WOW64 process raises two, the native loader break and a `$4000001F` from the 32-bit loader; an attach has only the one) |
+| `attach_to_process` to its answer | 84 to 99 ms | 62 to 63 ms |
+
+The MCP server asks for the stop (owner decision 2026-11-28); DAP does not and
+is unchanged. If the break cannot be raised -- every thread of the target is
+suspended -- no stop comes and the MCP tool answers `running` after 30 s, as
+before. Tests in `TEST_CATALOG.md`, "AL".
 
 ### Run loop / disconnect robustness
 

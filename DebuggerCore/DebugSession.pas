@@ -119,6 +119,10 @@ type
     // never consulted beyond a count, until a caller asks for probes.
     FLineProbes: TLineProbeHost;
     FLastProbeRetry: UInt64;      // GetTickCount64 of the last RetryWaitingLineProbes
+    // An unattended run (RunProfile): the tick at which its duration elapses
+    // (0: none), and whether the program is left running then.
+    FRunDeadline:    UInt64;
+    FRunKeepRunning: Boolean;
     // The profiler of this session (ProfilerHost.pas): one collection at a
     // time, on top of the line probes above. While none runs, every hook the
     // session gives it is one test of FProfiler.Active and nothing else.
@@ -419,6 +423,7 @@ type
     procedure TellProfilerAboutTheProcess(const ProgramArgs, SourceRoot: string;
                 const ExtraSourcePaths: TArray<string>);
     procedure StartProfileOfTheLaunch(const Spec: TProfileSpec);
+    procedure EndProfileRunAtItsDeadline;
     // The engine is gone (detach or kill): a running collection ends.
     procedure EndProfileWithTheEngine;
     // Address breakpoints (docs/DISASSEMBLY_PLAN.md increment 5). Identity is
@@ -783,6 +788,25 @@ type
     /// debug session goes on.</summary>
     /// <param name="Error">Why there was nothing to stop.</param>
     function StopProfile(out Error: string): Boolean;
+    /// <summary>Launches a program for a collection that runs unattended: the
+    /// collection of <c>Opts.Profile</c> is armed with the launch, the program
+    /// is NOT stopped at its entry point, and the collection ends when the
+    /// program does or when the duration elapses. The one driver behind a
+    /// front end's "run and collect": the caller pumps the session and reads
+    /// <c>Profiler.Status</c>; nothing here waits.</summary>
+    /// <param name="Opts">As for <c>Launch</c>; <c>Profile</c> must ask for a
+    /// collection and <c>StopAtEntry</c> is ignored.</param>
+    /// <param name="DurationSeconds">After this long the collection is ended
+    /// (its probes taken out, its results written). 0: until the program ends.</param>
+    /// <param name="KeepRunning">What becomes of the program when the duration
+    /// elapses: True leaves it running under the debugger, False ends it.</param>
+    /// <returns>True when the program was started.</returns>
+    /// <exception cref="Exception">As for <c>Launch</c>, and when no
+    /// collection is asked for.</exception>
+    function RunProfile(const Opts: TLaunchOptions; DurationSeconds: Integer; KeepRunning: Boolean): Boolean;
+    /// <summary>Seconds until the duration of an unattended run elapses.</summary>
+    /// <returns>-1 when no run with a duration is in progress.</returns>
+    function ProfileRunSecondsLeft: Integer;
     property Rtti:           TDelphiRtti      read FRtti;
     property SourceResolver: TSourceResolver  read FResolver;
     // Lazily create (if the process handle is available) and return the RTTI
@@ -1284,6 +1308,9 @@ begin
   FKillOnDetach := KillOnDetach;
   TellProfilerAboutTheProcess('', Opts.SourceRoot, Opts.ExtraSourcePaths);
   StartProfileOfTheLaunch(Opts.Profile);
+  var AttachStop: IAttachStopTarget;
+  if Opts.StopAfterAttach and Supports(FDebugger, IAttachStopTarget, AttachStop) then
+    AttachStop.SetStopAfterAttach(True);
   try
     FDebugger.Attach(Pid, KillOnDetach);
   except
@@ -1306,6 +1333,7 @@ begin
   // Terminate() on the engine honours the KillOnDetach flag captured at Attach.
   // For a detach request the caller must have attached with KillOnDetach=False,
   // so the engine's Terminate performs a clean DebugActiveProcessStop.
+  FRunDeadline := 0;
   FDebugger.Terminate;
   KeepLineProbeResults;
   FDebugger := nil;
@@ -1316,6 +1344,7 @@ end;
 
 procedure TDebugSession.Terminate;
 begin
+  FRunDeadline := 0;
   if FDebugger <> nil then
     FDebugger.Terminate;
   KeepLineProbeResults;
@@ -1359,6 +1388,46 @@ begin
   RetryWaitingLineProbes;
   if FProfiler.Active then
     FProfiler.Pump;
+  if FRunDeadline <> 0 then
+    EndProfileRunAtItsDeadline;
+end;
+
+procedure TDebugSession.EndProfileRunAtItsDeadline;
+begin
+  if GetTickCount64 < FRunDeadline then
+    Exit;
+  FRunDeadline := 0;
+  // The collection first, while the engine can still take its probes out.
+  if FProfiler.Active then
+    FProfiler.DurationElapsed;
+  if FRunKeepRunning or (FDebugger = nil) then
+    Exit;
+  // The run started the program; it ends with the run.
+  Terminate;
+end;
+
+function TDebugSession.RunProfile(const Opts: TLaunchOptions; DurationSeconds: Integer;
+  KeepRunning: Boolean): Boolean;
+begin
+  if not Opts.Profile.Requested then
+    raise Exception.Create('A profile run needs a collection: Opts.Profile names none');
+  var RunOpts := Opts;
+  RunOpts.StopAtEntry := False;
+  Result := Launch(RunOpts);
+  FRunKeepRunning := KeepRunning;
+  FRunDeadline := 0;
+  if Result and (DurationSeconds > 0) then
+    FRunDeadline := GetTickCount64 + UInt64(DurationSeconds) * 1000;
+end;
+
+function TDebugSession.ProfileRunSecondsLeft: Integer;
+begin
+  if FRunDeadline = 0 then
+    Exit(-1);
+  var Now64 := GetTickCount64;
+  if Now64 >= FRunDeadline then
+    Exit(0);
+  Result := Integer((FRunDeadline - Now64 + 999) div 1000);
 end;
 
 procedure TDebugSession.RejudgeBreakpointsOfModulesThatBecameReady;
@@ -2701,6 +2770,7 @@ procedure TDebugSession.HandleTargetExited(ExitCode: Integer);
 begin
   SetState(dsExited);
   Inc(FStopGeneration);
+  FRunDeadline := 0;
   // Before anybody is told: a front end that reacts to the exit reads the
   // results of the collection from its database. The engine still answers for
   // the hits it recorded.

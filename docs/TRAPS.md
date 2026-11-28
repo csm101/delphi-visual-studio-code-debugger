@@ -128,7 +128,11 @@ absurdly.
 - **A source file created by an editing tool can arrive with LF line ends.**
   Every Delphi source here is CRLF, and `.gitattributes` only fixes that at a
   checkout. Check a new file with `file <path>` and convert it
-  (`perl -pi -e 's/\r?\n/\r\n/'`) before the first build.
+  (`perl -pi -e 's/\r?\n/\r\n/'`) before the first build. **Run that from
+  Bash, never from PowerShell**: PowerShell hands the argument to Git's perl
+  without its backslashes, the expression becomes `s/r?n/rn/`, and the first
+  `n` of every line turns into `rn` (`urnit McpProfilerToolSchemas;`,
+  `implemerntation`). The file had to be written again.
 - **After any unit move, re-verify all four builds**: DAP (`.cfg` + `.dpr`
   in-clauses + `.dproj`), `scripts/build_mcp.bat`, `RunTests`/`build_runner`, and DevTools
   `build_all.bat` flags.
@@ -1155,14 +1159,45 @@ absurdly.
   the base from the event; a lookup by name alone takes the mapping loaded
   LAST. It does not happen on every run, so a test that passes proves nothing
   about it.
-- **An attach over MCP answers at the next stop, or when its 30 s wait runs
-  out.** `PerformAttach` arms a wait "for the initial attach-break", and the
-  engine consumes that break without reporting a stop
-  (`attach_to_process` on a program that just runs: 30 047 ms, then
-  `{"state":"running"}`). A test that attaches through the server needs a
-  fixture that stops by itself: `ProfilerSample -wait-debugger` raises a Delphi
-  exception a second after it sees the debugger, and under the default
-  exception filters that first-chance stop is what the attach answers with.
+- **An attach over MCP stops; an attach through `TDebugSession` does not unless
+  asked.** The break that ends an attach (Windows raises it on a thread of its
+  own, once every thread and module has been reported) is consumed by the
+  engine and the program runs on -- which is what the DAP adapter relies on --
+  unless `TAttachOptions.StopAfterAttach` is set, as the MCP server sets it:
+  then it is a stop with reason `srAttach`, on the program's main thread, and
+  the attach tools answer with it in 60 to 100 ms. Until 2026-11-28 the MCP tools
+  answered `{"state":"running"}` when their 30 s wait ran out (30 047 ms). A
+  test written for that -- one that counted on the fixture's first raise being
+  the stop the attach answers with -- now gets the attach stop first, with the
+  program still in its wait for the debugger: continue from there. On a WOW64
+  target the break is the native one (`$80000003`, in the 64-bit `ntdll`);
+  no second, 32-bit break follows it at an attach, unlike at a launch.
+- **A probe hit during a pause is neither armed nor a hit.** A paused
+  collection parks it (`cpsParked`): the byte is the program's, nothing is
+  recorded, and it goes back at the resume. Anything that lists "the probes of
+  a module" has to add the parked ones (`ICodePatchTarget.ParkedProbes`): a
+  32-bit module registered again while one probe was parked came out with 624
+  lines instead of 625, in one run of a negative control and not in the others.
+- **The entry stop fires the entry line's probe.** The one-shot of the entry
+  stop and the probe of the program's first line share an address, and a hit
+  belongs to both. A collection armed with the launch has 1 hit at the entry
+  stop (0 when it started paused, and then one parked probe): a test that
+  expects "nothing recorded yet" there has to take the count first.
+- **On a 32-bit build a unit's final `end.` can be a line of the next
+  routine.** dcc32 gives it a line record at the first byte of whatever comes
+  next in the image; when that is a routine the record is confirmed and
+  probed, and reads as run when that routine ran (`CoverageAccumOnlyB.pas`
+  line 20 was a line of `CoverageAccumB.SleepMs`). A unit then has one line
+  more by unit than by file, and the same file can have another line count in
+  another executable. Count by FILE when a test needs exact numbers.
+- **A test that runs once per bitness shares its sessions root between the
+  two.** "One session, newest first" was true for the 64-bit pass and false
+  for the 32-bit one that followed. Compare with what was there before the
+  step, not with a constant.
+- **One waiting call at a time, in a test too.** `TMcpTestClient.Call` waits
+  for its own answer, so a test never has two; to have one pending, send it
+  with `SendTool` and read it later with `ReadToolText`. A wait-class call
+  made meanwhile is refused, and the test reads the refusal, not a snapshot.
 - **`rtl290.bpl` has a `.map`.** The RAD Studio `bin` / `bin64` directories
   hold a MAP beside every Embarcadero package (publics, no line numbers). A
   session that asks about every module — a coverage collection under its

@@ -69,6 +69,13 @@ type
     [Test] procedure Map_TheProgramsOwnBreakpointInstruction_IsRefused;
     [Test] procedure Map_AByteABreakpointHolds_IsSharedNotWritten;
     [Test] procedure Map_AWriteThatFailsPartWay_TracksTheBytesItWrote;
+    // A pause (profile_pause): a hit gives the byte back and records nothing;
+    // the patch is "parked", still a patch of the module, and written back at
+    // the resume -- or given up when the pause ends without one.
+    [Test] procedure Map_AHitWhilePaused_IsParkedNotRecorded_AndWrittenBackAtTheResume;
+    // A clear (profile_clear): every hit is forgotten and the patches that had
+    // fired are written back, in this mapping and for the next one.
+    [Test] procedure Map_RearmFired_ForgetsTheHits_AndWritesTheFiredPatchesBack;
 
     // --- 2. the probes agree with the program ---
     [Test] procedure Probes_AgreeWithTheProgramsOwnRecord_LineForLine;
@@ -895,6 +902,92 @@ begin
     Assert.AreEqual(Cardinal($300), Hits[1], 'second hit');
     Map.ProcessGone;
     Assert.AreEqual(2, Integer(Length(Map.Hits('pkg'))), 'the hits must survive the process');
+  finally
+    Map.Free;
+    Memory.Free;
+  end;
+end;
+
+procedure TCodePatchTests.Map_AHitWhilePaused_IsParkedNotRecorded_AndWrittenBackAtTheResume;
+const
+  BASE = UInt64($50000000);
+begin
+  var Memory := TFakeMemory.Create(BASE, $4000);
+  var Map := TCodePatchMap.Create(Memory.Access);
+  try
+    var Outcome: TCodePatchArmOutcome;
+    Map.Arm('exe', BASE, $4000, [$100, $200, $300], nil, Outcome);
+    var ProgramByte := Byte($10 + ($200 mod 97));
+    Map.Fire(BASE + $100, True);
+    Map.Pause;
+    Assert.IsTrue(Map.Paused, 'not paused');
+    // Paused: the thread gets its instruction back, nothing is recorded.
+    Map.Fire(BASE + $200, True);
+    Assert.AreEqual(Integer(ProgramByte), Integer(Memory.Bytes[$200]), 'a hit while paused did not give the byte back');
+    Assert.AreEqual(1, Integer(Length(Map.Hits('exe'))), 'a hit while paused was recorded');
+    Assert.AreEqual(1, Map.ArmedCount, 'armed while one patch is parked');
+    Assert.AreEqual(1, Map.Stats.Parked, 'parked');
+    // It is still a patch of the module: what a registration made now must count.
+    var Parked := Map.ParkedRvas(BASE);
+    Assert.IsTrue((Length(Parked) = 1) and (Parked[0] = $200), 'the parked patch is not listed for its module');
+    // A second thread that executed the same $CC before the restore is rewound, not handed on.
+    Assert.AreEqual(Ord(cptSpent), Ord(Map.TrapAt(BASE + $200)), 'a late trap on a parked patch');
+    // Arming the same addresses again meanwhile leaves the parked patch alone.
+    Map.Arm('exe', BASE, $4000, [$100, $200, $300], nil, Outcome);
+    Assert.AreEqual(0, Outcome.Armed, 'a parked or fired patch was armed again by a second request');
+    Assert.AreNotEqual(INT3, Integer(Memory.Bytes[$200]), 'the parked patch was written back before the resume');
+
+    // The resume writes it back; from then on a hit is a hit.
+    Assert.AreEqual(1, Map.Resume(nil), 'patches written back at the resume');
+    Assert.IsFalse(Map.Paused, 'still paused');
+    Assert.AreEqual(INT3, Integer(Memory.Bytes[$200]), 'the parked patch is not in the program after the resume');
+    Assert.AreEqual(2, Map.ArmedCount, 'armed after the resume');
+    Assert.AreEqual(0, Map.Stats.Parked, 'parked after the resume');
+    Map.Fire(BASE + $200, True);
+    Assert.AreEqual(2, Integer(Length(Map.Hits('exe'))), 'a hit after the resume was not recorded');
+
+    // A pause that ends without a resume (the collection ended in it): the
+    // parked patch is given up and nothing is written.
+    Map.Pause;
+    Map.Fire(BASE + $300, True);
+    var WritesBefore := Memory.Writes;
+    Assert.AreEqual(1, Map.EndPause, 'patches given up');
+    Assert.AreEqual(WritesBefore, Memory.Writes, 'ending the pause wrote into the program');
+    Assert.IsFalse(Map.Paused, 'still paused after the pause ended');
+    Assert.AreEqual(0, Map.ArmedCount, 'armed at the end');
+    Assert.AreEqual(2, Integer(Length(Map.Hits('exe'))), 'the patch given up was recorded');
+    Assert.AreEqual(0, Integer(Length(Map.ParkedRvas(BASE))), 'parked after the pause ended');
+  finally
+    Map.Free;
+    Memory.Free;
+  end;
+end;
+
+procedure TCodePatchTests.Map_RearmFired_ForgetsTheHits_AndWritesTheFiredPatchesBack;
+const
+  BASE = UInt64($50000000);
+begin
+  var Memory := TFakeMemory.Create(BASE, $4000);
+  var Map := TCodePatchMap.Create(Memory.Access);
+  try
+    var Outcome: TCodePatchArmOutcome;
+    Map.Arm('exe', BASE, $4000, [$100, $200, $300], nil, Outcome);
+    Map.Fire(BASE + $100, True);
+    Map.Fire(BASE + $300, True);
+    Assert.AreNotEqual(INT3, Integer(Memory.Bytes[$100]), 'a fired patch is still in the program');
+    Assert.AreEqual(2, Map.RearmFired(nil), 'patches written back by the clear');
+    Assert.AreEqual(0, Integer(Length(Map.Hits('exe'))), 'hits after the clear');
+    Assert.AreEqual(3, Map.ArmedCount, 'armed after the clear');
+    Assert.AreEqual(INT3, Integer(Memory.Bytes[$100]), 'the first fired patch was not written back');
+    Assert.AreEqual(INT3, Integer(Memory.Bytes[$300]), 'the second fired patch was not written back');
+    // It measures from now on: the same line is a hit again.
+    Map.Fire(BASE + $100, True);
+    var Hits := Map.Hits('exe');
+    Assert.IsTrue((Length(Hits) = 1) and (Hits[0] = $100), 'a hit after the clear');
+    // A patch withdrawn for another reason is not the clear's to bring back.
+    Map.Disarm(BASE, nil);
+    Assert.AreEqual(1, Map.RearmFired(nil), 'the clear armed a patch that had been taken away, not fired');
+    Assert.AreEqual(1, Map.ArmedCount, 'armed after the second clear');
   finally
     Map.Free;
     Memory.Free;
@@ -3048,6 +3141,11 @@ type
     function ArmedProbes(ModuleBase: UInt64): TArray<Cardinal>;
     function ModuleIsArmed(ModuleBase: UInt64): Boolean;
     procedure ClearProbeHits;
+    function RearmFiredProbes: Integer;
+    procedure PauseProbes;
+    function ResumeProbes(Rearm: Boolean): Integer;
+    function ProbesPaused: Boolean;
+    function ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
     function CodePatchStats: TCodePatchStats;
   end;
 
@@ -3121,6 +3219,30 @@ end;
 
 procedure TRecordingPatchTarget.ClearProbeHits;
 begin
+end;
+
+function TRecordingPatchTarget.RearmFiredProbes: Integer;
+begin
+  Result := 0;
+end;
+
+procedure TRecordingPatchTarget.PauseProbes;
+begin
+end;
+
+function TRecordingPatchTarget.ResumeProbes(Rearm: Boolean): Integer;
+begin
+  Result := 0;
+end;
+
+function TRecordingPatchTarget.ProbesPaused: Boolean;
+begin
+  Result := False;
+end;
+
+function TRecordingPatchTarget.ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
+begin
+  Result := nil;
 end;
 
 function TRecordingPatchTarget.CodePatchStats: TCodePatchStats;

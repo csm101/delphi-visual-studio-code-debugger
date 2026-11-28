@@ -91,7 +91,10 @@ type
     cpsWithdrawn,
     /// <summary>The bytes in the target were no longer ours when they were to
     /// be restored: something else wrote there. Left alone.</summary>
-    cpsLost
+    cpsLost,
+    /// <summary>Hit while the map was paused: the program's bytes are back and
+    /// nothing was recorded. It is armed again when the pause ends.</summary>
+    cpsParked
   );
 
   /// <summary>What the map knows about the address of a breakpoint trap.</summary>
@@ -223,6 +226,9 @@ type
     Armed: Integer;
     /// <summary>Patches suspended for a synthetic call now.</summary>
     Suspended: Integer;
+    /// <summary>Patches hit while the map was paused and waiting for the
+    /// pause to end.</summary>
+    Parked: Integer;
     /// <summary>Hits recorded since the map was created or cleared.</summary>
     HitsRecorded: Integer;
     /// <summary>Hits consumed without being recorded: caused by the debugger's
@@ -296,6 +302,31 @@ type
     /// <summary>Forgets every recorded hit. Armed probes stay armed; a probe
     /// that has fired stays fired.</summary>
     procedure ClearProbeHits;
+    /// <summary>Forgets every recorded hit and writes the probes that had
+    /// fired back into the program, so that the lines they stand on are
+    /// recorded again when they run again. When the process is not stopped
+    /// its threads are suspended for the duration of the writes.</summary>
+    /// <returns>Probes armed again.</returns>
+    function RearmFiredProbes: Integer;
+    /// <summary>From now on a probe that is hit is taken away without being
+    /// recorded (it is "parked"). Every probe stays where it is: nothing is
+    /// written. Possible before the process exists.</summary>
+    procedure PauseProbes;
+    /// <summary>Ends a pause.</summary>
+    /// <param name="Rearm">True: the probes parked meanwhile are written back
+    /// (threads suspended for the writes unless the process is stopped), so
+    /// that their lines are recorded when they run again. False: they are
+    /// given up, for a collection that ends while it is paused.</param>
+    /// <returns>Probes armed again.</returns>
+    function ResumeProbes(Rearm: Boolean): Integer;
+    /// <summary>Whether probe hits are being ignored.</summary>
+    function ProbesPaused: Boolean;
+    /// <summary>The addresses whose probe was hit during a pause and waits to
+    /// be written back: neither armed nor recorded as hit, and still probes
+    /// of the module.</summary>
+    /// <param name="ModuleBase">Load address of the module.</param>
+    /// <returns>Module-relative addresses, ascending.</returns>
+    function ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
     /// <summary>Counters.</summary>
     function CodePatchStats: TCodePatchStats;
   end;
@@ -335,6 +366,9 @@ type
     // Hits of mappings that are gone, by result key: sorted, without repeats.
     FKept:      TObjectDictionary<string, TList<Cardinal>>;
     FSuspended: TList<UInt64>;
+    // Addresses whose patch was hit while the map was paused.
+    FParked:    TList<UInt64>;
+    FPaused:    Boolean;
     FArmedTotal: Integer;
     FEntryTotal: Integer;
     FHitsRecorded:  Integer;
@@ -348,6 +382,8 @@ type
     procedure KeepHitsOf(Module: TModuleTable);
     procedure DropModule(Module: TModuleTable);
     function  GiveByteBack(Module: TModuleTable; Index: Integer): Boolean;
+    function  RearmListed(List: TList<UInt64>; FromState: TCodePatchState;
+      const Foreign: TArray<TCodePatchForeignByte>): Integer;
     class function ForeignAt(const Foreign: TArray<TCodePatchForeignByte>; VA: UInt64;
       out ProgramByte: Byte): Boolean; static;
     class function SortedForeign(const Foreign: TArray<TCodePatchForeignByte>): TArray<TCodePatchForeignByte>; static;
@@ -427,6 +463,26 @@ type
     /// <param name="Foreign">The addresses whose $CC a breakpoint holds.</param>
     /// <returns>Number of patches armed again.</returns>
     function RearmSuspended(const Foreign: TArray<TCodePatchForeignByte>): Integer;
+    /// <summary>From now on <c>Fire</c> parks a patch instead of recording its
+    /// hit: the program's byte goes back, nothing is recorded, and the patch
+    /// waits for <c>Resume</c>. Nothing is written by the call itself.</summary>
+    procedure Pause;
+    /// <summary>Ends a pause and writes every parked patch back.</summary>
+    /// <param name="Foreign">The addresses whose $CC a breakpoint holds.</param>
+    /// <returns>Number of patches armed again.</returns>
+    function Resume(const Foreign: TArray<TCodePatchForeignByte>): Integer;
+    /// <summary>Ends a pause without arming anything: the parked patches are
+    /// given up (withdrawn), their bytes already being the program's.</summary>
+    /// <returns>Number of patches given up.</returns>
+    function EndPause: Integer;
+    /// <summary>Whether hits are being parked.</summary>
+    function Paused: Boolean; inline;
+    /// <summary>Forgets every hit, as <c>ClearHits</c> does, and writes the
+    /// patches that had fired back, module by module, in runs as <c>Arm</c>
+    /// writes them.</summary>
+    /// <param name="Foreign">The addresses whose $CC a breakpoint holds.</param>
+    /// <returns>Number of patches armed again.</returns>
+    function RearmFired(const Foreign: TArray<TCodePatchForeignByte>): Integer;
     /// <summary>Counts a trap that arrived after its byte was restored.</summary>
     procedure CountLateTrap;
     /// <summary>Takes every armed patch away, nothing recorded. Each restore
@@ -470,6 +526,11 @@ type
     /// <param name="Base">The load address.</param>
     /// <returns>Module-relative addresses, ascending.</returns>
     function ArmedRvas(Base: UInt64): TArray<Cardinal>;
+    /// <summary>The addresses of the module mapped at an address whose patch
+    /// is parked: hit during a pause, to be written back when it ends.</summary>
+    /// <param name="Base">The load address.</param>
+    /// <returns>Module-relative addresses, ascending.</returns>
+    function ParkedRvas(Base: UInt64): TArray<Cardinal>;
     /// <summary>Forgets every hit: kept ones, and the fired state of the live
     /// entries (which become withdrawn: their bytes are back in the program
     /// and they are still tombstones).</summary>
@@ -517,10 +578,12 @@ begin
   FModules   := TObjectList<TModuleTable>.Create(True);
   FKept      := TObjectDictionary<string, TList<Cardinal>>.Create([doOwnsValues]);
   FSuspended := TList<UInt64>.Create;
+  FParked    := TList<UInt64>.Create;
 end;
 
 destructor TCodePatchMap.Destroy;
 begin
+  FParked.Free;
   FSuspended.Free;
   FKept.Free;
   FModules.Free;
@@ -931,9 +994,22 @@ begin
   var Index: Integer;
   if (not Find(VA, Module, Index)) or (Module.Entries[Index].State <> cpsArmed) then
     Exit;
-  Module.Entries[Index].State := cpsFired;
   Dec(Module.Armed);
   Dec(FArmedTotal);
+  if FPaused then begin
+    // Paused: the thread must run its instruction all the same, so the byte
+    // goes back exactly as for a hit; what differs is that nothing is
+    // recorded and that the patch is owed to the line again when the pause
+    // ends. A byte that could not be given back is not ours to put back.
+    Module.Entries[Index].State := cpsParked;
+    if RestoreByte and not GiveByteBack(Module, Index) then begin
+      Module.Entries[Index].State := cpsLost;
+      Exit;
+    end;
+    FParked.Add(VA);
+    Exit;
+  end;
+  Module.Entries[Index].State := cpsFired;
   Inc(FHitsRecorded);
   if RestoreByte then
     GiveByteBack(Module, Index);
@@ -963,21 +1039,96 @@ begin
   var Index: Integer;
   if (not Find(VA, Module, Index)) or (Module.Entries[Index].State <> cpsSuspended) then
     Exit;
+  // Paused: the line ran and nobody wants to know. The patch stays suspended
+  // and goes back with the others when the call ends.
+  if FPaused then
+    Exit;
   Module.Entries[Index].State := cpsFired;
   Inc(FHitsRecorded);
 end;
 
 function TCodePatchMap.RearmSuspended(const Foreign: TArray<TCodePatchForeignByte>): Integer;
 begin
+  Result := RearmListed(FSuspended, cpsSuspended, Foreign);
+end;
+
+procedure TCodePatchMap.Pause;
+begin
+  FPaused := True;
+end;
+
+function TCodePatchMap.Paused: Boolean;
+begin
+  Result := FPaused;
+end;
+
+function TCodePatchMap.Resume(const Foreign: TArray<TCodePatchForeignByte>): Integer;
+begin
+  FPaused := False;
+  Result := RearmListed(FParked, cpsParked, Foreign);
+end;
+
+function TCodePatchMap.EndPause: Integer;
+begin
   Result := 0;
-  if FSuspended.Count = 0 then
+  FPaused := False;
+  for var VA in FParked do begin
+    var Module: TModuleTable;
+    var Index: Integer;
+    if (not Find(VA, Module, Index)) or (Module.Entries[Index].State <> cpsParked) then
+      Continue;
+    Module.Entries[Index].State := cpsWithdrawn;
+    Inc(Result);
+  end;
+  FParked.Clear;
+end;
+
+function TCodePatchMap.RearmFired(const Foreign: TArray<TCodePatchForeignByte>): Integer;
+begin
+  Result := 0;
+  // The tables first, as they are now: Arm replaces a module's entries.
+  var Tables := FModules.ToArray;
+  var Fired: TArray<TArray<Cardinal>>;
+  SetLength(Fired, Length(Tables));
+  for var T := 0 to High(Tables) do begin
+    var Rvas: TArray<Cardinal>;
+    SetLength(Rvas, Length(Tables[T].Entries));
+    var Count := 0;
+    for var Entry in Tables[T].Entries do begin
+      if Entry.State <> cpsFired then
+        Continue;
+      Rvas[Count] := Entry.Rva;
+      Inc(Count);
+    end;
+    SetLength(Rvas, Count);
+    Fired[T] := Rvas;
+  end;
+  // Fired becomes withdrawn, which is the state Arm writes again.
+  ClearHits;
+  for var T := 0 to High(Tables) do begin
+    if Length(Fired[T]) = 0 then
+      Continue;
+    var Outcome: TCodePatchArmOutcome;
+    Arm(Tables[T].Key, Tables[T].Base, Tables[T].Size, Fired[T], Foreign, Outcome);
+    Inc(Result, Outcome.Armed);
+  end;
+end;
+
+// Writes the patches of a list back: the ones suspended for a synthetic call,
+// or parked during a pause. An entry that is no longer in that state -- gone
+// with its module, hit by another thread, taken over -- is left alone.
+function TCodePatchMap.RearmListed(List: TList<UInt64>; FromState: TCodePatchState;
+  const Foreign: TArray<TCodePatchForeignByte>): Integer;
+begin
+  Result := 0;
+  if List.Count = 0 then
     Exit;
   var Held := SortedForeign(Foreign);
-  for var VA in FSuspended do begin
+  for var VA in List do begin
     var Module: TModuleTable;
     var Index: Integer;
     // Gone with its module, or hit by another thread meanwhile.
-    if (not Find(VA, Module, Index)) or (Module.Entries[Index].State <> cpsSuspended) then
+    if (not Find(VA, Module, Index)) or (Module.Entries[Index].State <> FromState) then
       Continue;
     var ProgramByte: Byte := 0;
     var HeldByte: Byte;
@@ -999,7 +1150,7 @@ begin
     Inc(FArmedTotal);
     Inc(Result);
   end;
-  FSuspended.Clear;
+  List.Clear;
 end;
 
 procedure TCodePatchMap.CountLateTrap;
@@ -1199,6 +1350,7 @@ begin
   while FModules.Count > 0 do
     DropModule(FModules[FModules.Count - 1]);
   FSuspended.Clear;
+  FParked.Clear;
 end;
 
 function TCodePatchMap.Hits(const Key: string): TArray<Cardinal>;
@@ -1265,6 +1417,23 @@ begin
   SetLength(Result, N);
 end;
 
+function TCodePatchMap.ParkedRvas(Base: UInt64): TArray<Cardinal>;
+begin
+  Result := nil;
+  var Module := ModuleAt(Base);
+  if (Module = nil) or (FParked.Count = 0) then
+    Exit;
+  SetLength(Result, Length(Module.Entries));
+  var N := 0;
+  for var Entry in Module.Entries do begin
+    if Entry.State <> cpsParked then
+      Continue;
+    Result[N] := Entry.Rva;
+    Inc(N);
+  end;
+  SetLength(Result, N);
+end;
+
 procedure TCodePatchMap.ClearHits;
 begin
   FKept.Clear;
@@ -1283,6 +1452,7 @@ begin
   Result.Entries   := FEntryTotal;
   Result.Armed     := FArmedTotal;
   Result.Suspended := FSuspended.Count;
+  Result.Parked    := FParked.Count;
   Result.HitsRecorded        := FHitsRecorded;
   Result.HitsBySyntheticCall := FHitsBySynthCall;
   Result.LateTraps := FLateTraps;

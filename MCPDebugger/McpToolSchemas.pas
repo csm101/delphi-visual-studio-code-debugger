@@ -219,7 +219,9 @@ begin
     'Attach the debugger to an already-running process, selected by processId or by ' +
     'processName. If a name matches more than one process the call fails and lists the ' +
     'candidates so you can pick a pid. A target of a different architecture is rejected. ' +
-    'By default detaching leaves the process running.',
+    'The program is stopped where it is and the reply is the snapshot of that stop ' +
+    '(stopReason attach); continue_and_wait lets it run on. By default detaching leaves the ' +
+    'process running.',
     WithExceptionRuleProps([Prop('processId', 'integer', 'PID of the target process.'),
      Prop('processName', 'string', 'Executable basename to attach to (must be unambiguous).'),
      Prop('program', 'string', 'Override the exe path used to locate .map/.rsm (defaults to the running image).'),
@@ -258,8 +260,9 @@ begin
     'or the Host Application of a package/DLL project. DDK supplies the executable name, the ' +
     'symbols, the sources and the project''s modules, exactly as launch_project does. One ' +
     'running instance is attached to directly; several instances fail with the candidate list ' +
-    'unless processId names one. The reply carries ddkProject, ddkProjectFile, ddkKind and ' +
-    'ddkWarnings next to the snapshot; DDK errors are returned verbatim.',
+    'unless processId names one. The program is stopped, as by attach_to_process; the reply ' +
+    'carries ddkProject, ddkProjectFile, ddkKind and ddkWarnings next to the snapshot of that ' +
+    'stop; DDK errors are returned verbatim.',
     WithExceptionRuleProps([Prop('project', 'string', 'DDK project reference: a project id, a project name, or a path to a .dproj/.dpr/.dpk.', True),
      Prop('compiler', 'string', 'Compiler configuration for an ad-hoc project path (see launch_project).'),
      Prop('processId', 'integer', 'PID to attach to when several instances of the executable are running.'),
@@ -273,7 +276,7 @@ begin
     'Attach using an existing VS Code launch.json or .code-workspace "attach" configuration ' +
     '(same file the DAP debugger uses): it supplies the process selector (processId/processName), ' +
     'program/map/rsm and the source paths, so you need not restate them. JSONC and ' +
-    '${workspaceFolder}/${env:} are handled.',
+    '${workspaceFolder}/${env:} are handled. The program is stopped, as by attach_to_process.',
     WithExceptionRuleProps([Prop('configFile', 'string', 'Path to launch.json or to a .code-workspace. Defaults to .vscode\launch.json under the current directory.'),
      Prop('configName', 'string', 'Which configuration ("name"). Defaults to the first "delphi" / "delphi-win64" request:"attach" entry.'),
      Prop('workspaceFolder', 'string', 'Base for ${workspaceFolder}. Defaults to the folder holding .vscode for a launch.json, or to the first folder of a .code-workspace.'),

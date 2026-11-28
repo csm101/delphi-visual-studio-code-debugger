@@ -114,6 +114,8 @@ begin
     // string (an agent checking "did I hit MY breakpoint or the watchpoint")
     // must see a distinct value, not fall through to 'unknown'.
     srDataBreakpoint: Result := 'dataBreakpoint';
+    // The stop an attach ends with: the program is paused where it was.
+    srAttach:         Result := 'attach';
   else
     Result := 'unknown';
   end;

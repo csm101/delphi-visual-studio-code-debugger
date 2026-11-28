@@ -104,6 +104,10 @@ type
     Resolver: TCodeMapPathResolver;
     /// <summary>The decoder; empty for the copy beside this program.</summary>
     ZydisDllPath: string;
+    /// <summary>Add every binary or none: when one of them cannot be
+    /// measured nothing is written, and the reports say which and why. False
+    /// adds the ones that can be and reports the others.</summary>
+    AllOrNothing: Boolean;
   end;
 
   /// <summary>What happened to one binary of a reference.</summary>
@@ -318,8 +322,18 @@ begin
   if not Measurable then
     Exit;
   var InScope: TArray<Boolean> := nil;
-  if Scope <> nil then
-    InScope := Scope.Evaluate(FMap, True).Lines;
+  if Scope <> nil then begin
+    // As a collector asks (TCoverageCollector.ConsiderLoaded): the records the
+    // scope selects inside a routine range AND the ones it selects outside
+    // every range. Of those only the ones the routine analysis confirmed are
+    // in FConfirmed -- on x64 the bodies of anonymous methods, whose entries
+    // only .pdata knows. Left out, the lines a collector measures there were
+    // lines "found only in measured modules" of a session with this reference.
+    var Evaluated := Scope.Evaluate(FMap, True);
+    InScope := Copy(Evaluated.Lines);
+    for var I := 0 to High(InScope) do
+      InScope[I] := InScope[I] or Evaluated.OutsideRoutines[I];
+  end;
   var Contained := TDictionary<string, Boolean>.Create;
   try
     for var UnitName in FContainedUnits do
@@ -360,30 +374,39 @@ begin
   ScopeOptions.HasReferenceFiles := False;
   ScopeOptions.ReferenceFiles := nil;
   var Scope := TProfileScope.Create(ScopeOptions);
+  // Read first, written afterwards: reading changes nothing, so a binary that
+  // cannot be measured is known before the store is touched.
+  var Items := TObjectList<TReferenceBinary>.Create(True);
   try
+    var Usable := True;
     for var Binary in Options.Binaries do begin
       var Report := Default(TReferenceBinaryReport);
       Report.Path := Binary;
       var Clock := TStopwatch.StartNew;
       var Item := TReferenceBinary.Read(Binary, Options.Resolver, Options.ZydisDllPath);
-      try
-        Report.ReadMs := Clock.Elapsed.TotalMilliseconds;
-        Report.Formats := Item.Formats;
-        Report.WhyNot := Item.WhyNot;
-        Report.Confirmed := Length(Item.Confirmed);
-        if Item.Measurable then begin
-          var Selected := Item.Select(Scope);
-          Report.Selected := Length(Selected);
-          Clock := TStopwatch.StartNew;
-          Report.Stored := Store.AddReference(Item.Identity, Item.Map, Selected);
-          Report.StoreMs := Clock.Elapsed.TotalMilliseconds;
-        end;
-      finally
-        Item.Free;
-      end;
+      Items.Add(Item);
+      Report.ReadMs := Clock.Elapsed.TotalMilliseconds;
+      Report.Formats := Item.Formats;
+      Report.WhyNot := Item.WhyNot;
+      if (Report.WhyNot = '') and not Item.Measurable then
+        Report.WhyNot := 'it has no line records a probe could take';
+      Report.Confirmed := Length(Item.Confirmed);
+      Usable := Usable and Item.Measurable;
       Result := Result + [Report];
     end;
+    if Options.AllOrNothing and not Usable then
+      Exit;
+    for var I := 0 to Items.Count - 1 do begin
+      if not Items[I].Measurable then
+        Continue;
+      var Selected := Items[I].Select(Scope);
+      Result[I].Selected := Length(Selected);
+      var Clock := TStopwatch.StartNew;
+      Result[I].Stored := Store.AddReference(Items[I].Identity, Items[I].Map, Selected);
+      Result[I].StoreMs := Clock.Elapsed.TotalMilliseconds;
+    end;
   finally
+    Items.Free;
     Scope.Free;
   end;
 end;

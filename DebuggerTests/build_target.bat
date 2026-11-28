@@ -146,6 +146,24 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug -U.\Win64\Debug -LUrt
 set COVSTART64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug -U.\Win32\Debug -LUrtl;CoverageStartPkg CoverageStartSample.dpr 2>&1
 set COVSTART32_ERR=%errorlevel%
+rem Accumulation fixture: three programs over four units that stand for a
+rem project and its tests (CoverageAccumA.dpr says how). CoverageAccumA and
+rem CoverageAccumB are "test programs" that share a unit and each link one the
+rem other does not; CoverageAccumApp links all of them plus a unit neither test
+rem program links, and is only ever read as a file: the reference of a coverage
+rem session (docs/PROFILER_COVERAGE_PLAN.md increment 8). Both bitnesses.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CoverageAccumA.dpr 2>&1
+set COVACCA64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CoverageAccumA.dpr 2>&1
+set COVACCA32_ERR=%errorlevel%
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CoverageAccumB.dpr 2>&1
+set COVACCB64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CoverageAccumB.dpr 2>&1
+set COVACCB32_ERR=%errorlevel%
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CoverageAccumApp.dpr 2>&1
+set COVACCAPP64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CoverageAccumApp.dpr 2>&1
+set COVACCAPP32_ERR=%errorlevel%
 rem Stdio fixtures: a CONSOLE-subsystem debuggee and its GUI twin, both writing
 rem through their standard handles (StdioSampleCore.pas). The console one is the
 rem only console fixture, on purpose: a console child receives its parent's
@@ -246,6 +264,12 @@ if not "%COVLIB64_ERR%"=="0" exit /b %COVLIB64_ERR%
 if not "%COVLIB32_ERR%"=="0" exit /b %COVLIB32_ERR%
 if not "%COVSTART64_ERR%"=="0" exit /b %COVSTART64_ERR%
 if not "%COVSTART32_ERR%"=="0" exit /b %COVSTART32_ERR%
+if not "%COVACCA64_ERR%"=="0" exit /b %COVACCA64_ERR%
+if not "%COVACCA32_ERR%"=="0" exit /b %COVACCA32_ERR%
+if not "%COVACCB64_ERR%"=="0" exit /b %COVACCB64_ERR%
+if not "%COVACCB32_ERR%"=="0" exit /b %COVACCB32_ERR%
+if not "%COVACCAPP64_ERR%"=="0" exit /b %COVACCAPP64_ERR%
+if not "%COVACCAPP32_ERR%"=="0" exit /b %COVACCAPP32_ERR%
 if not "%STDIOCON_ERR%"=="0" exit /b %STDIOCON_ERR%
 if not "%STDIOGUI_ERR%"=="0" exit /b %STDIOGUI_ERR%
 if not "%QUIETGUI64_ERR%"=="0" exit /b %QUIETGUI64_ERR%

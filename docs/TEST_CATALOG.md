@@ -2968,12 +2968,15 @@ Through the MCP server:
 
 - [x] **The tool list, the `profile` option, the workflow, and their size**
       (`ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow`): the
-      eight tools are listed; `profile` is an object property of all six launch
-      and attach tools, and names `acceptBreakpointBytesLeftBehind` on the
-      attach tools only; `initialize.instructions` names every tool of both
-      workflows; what the tools add to `tools/list` (6 124 characters) and
-      `instructions` (1 250) stay within a budget of 6 800 and 1 400, and the
-      schema budget fails as well when it is more than a quarter too generous.
+      twenty tools are listed (eight until increment 8) and the server has 70
+      in all; `profile` is an object property of all six launch and attach
+      tools, and names `acceptBreakpointBytesLeftBehind` on the attach tools
+      only; `initialize.instructions` names every tool of the workflows,
+      `profile_run` / `profile_wait` / `appendTo` / `coverage_reference`
+      included; what the tools add to `tools/list` (12 896 characters; 6 124
+      with eight tools) and `instructions` (1 688; 1 250) stay within a budget
+      of 13 800 and 1 850, and the schema budget fails as well when it is more
+      than a quarter too generous.
 - [x] **Armed with the launch, the tools agree with the program's own record**
       (`ArmedWithTheLaunch_AgreesWithTheProgramsOwnRecord_LineForLine`, both
       bitnesses): `ProfilerSample` run to its end. Every mark is measured;
@@ -3518,6 +3521,271 @@ address lying exactly in the slot a miscounted path names; the step-over that
 STARTS on an import thunk; `logStack` exception rules and nested-routine parent
 frames on a stack with routines without a frame (they read the same frames,
 and their existing tests pass unchanged).
+
+## AL. The attach stops, and the collection lifecycle (PROFILER_COVERAGE_PLAN.md increment 8)
+
+`DebuggerTests\McpE2ETests.pas`, two fixtures, end to end through a real
+`DelphiDebuggerMcp.exe`: `TMcpAttachTests` and `TMcpCollectionLifecycleTests`
+(their common base gives every test a sessions root of its own). Two more in
+`CodePatchTests.pas` for the patch map without a process. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Coverage collector" ("The lifecycle"), "Code
+patches" ("A pause"), "The attach stop"; the tools in `MCP_SERVER.md`. Tests
+that cover both bitnesses collect their failures.
+
+New fixture, three programs over four units that stand for a project and its
+tests (`CoverageAccumA.dpr` says how): `CoverageAccumA` and `CoverageAccumB`
+are "test programs" that share `CoverageAccumShared` -- each calls one routine
+of it the other does not, so the linker keeps a different part of the unit in
+each -- and each link one unit the other does not; `CoverageAccumApp` links
+all of them plus `CoverageAccumUnlinked`, which neither test program links,
+and is only ever read as a file. Each test program checks its own arithmetic
+(exit code 3) and takes `-sleep <ms>`, with one routine behind the sleep.
+
+**The attach stops** (owner decision 2026-11-28; until then the engine consumed
+the break that ends an attach and the tool answered `running` after 30 s):
+
+- [x] **An attach to a running program answers at once with the stop, then
+      continues and detaches**
+      (`Attach_ToARunningProgram_AnswersAtOnceWithTheStop_ThenContinuesAndDetaches`,
+      both bitnesses): `ProfilerSample -wait-debugger -hot`, started by the
+      test. The answer has `state: stopped`, `stopReason: attach`, a thread, a
+      location, and `WaitForADebugger` with a source line on the stack (the
+      thread reported is the program's main thread, not the break-in thread);
+      it arrives within the bound (5 000 ms; measured 60 to 100 ms);
+      `get_threads` names that thread as the current one; a breakpoint on the
+      line the workers spin on is reached by `continue_and_wait`; after
+      `detach_debugger` the program ends by itself with exit code 0. Negative
+      control: the server not asking for the stop -- `{"state":"running"}`
+      after 30 053 ms (x64) and 30 058 ms (x86), no thread, no location.
+- [x] **A collection armed with the attach measures from the attach on**
+      (`Attach_WithAProfile_MeasuresFromTheAttachOn`, both bitnesses,
+      `killOnDetach` false with the risk accepted): the answer is the attach
+      stop and names the collection; at that stop the first line behind the
+      program's wait reads `0` (nothing ran since the attach, and its probe is
+      in); after the program ran on it reads `N+`; the line that runs after the
+      detach reads `0` though the program says it ran; the program computed
+      what an undisturbed run computes.
+- [x] **The stop is asked for; without it an attached program runs on**
+      (`SessionAttach_ReportsTheStopOnlyWhenAskedTo`, both bitnesses, through
+      `TDebugSession` as the DAP adapter calls it): with
+      `TAttachOptions.StopAfterAttach` a stop with reason `srAttach` is
+      reported; without it 1.5 s of pumping report none, the state is running
+      and the modules are listed. This is the control for DAP's behaviour,
+      which did not change.
+- [x] `AttachWithoutKillOnDetach_IsRefusedUntilAccepted_AndTheDetachLeavesNoProbe`
+      (section AH) now continues from the attach stop to the fixture's first
+      raise, which is where its collection starts.
+
+**A run that outlasts the call, and the one deferred reply:**
+
+- [x] **A run longer than `waitSeconds` is observed to its end through
+      `profile_wait`**
+      (`ProfileRun_LongerThanWaitSeconds_IsObservedToItsEndThroughProfileWait`,
+      both bitnesses): `CoverageAccumA -sleep 3000`, `waitSeconds` 1. The first
+      answer comes after at least 0.9 s with `run: running`; the results are
+      readable meanwhile (a line before the sleep reads `N+`, the one behind it
+      `0`); `profile_wait` answers `run: ended`, `debuggee: exited`,
+      `exitCode: 0`, every line but the one that never runs covered, not before
+      3 s have passed; the line behind the sleep now reads `N+`; a second
+      `profile_wait` answers at once.
+- [x] **`durationSeconds` ends the collection, and the program unless
+      `keepRunning`**
+      (`ProfileRun_Duration_EndsTheCollection_AndTheProgramUnlessKeptRunning`):
+      a program that would sleep a minute, one second of run: `endedBy: the
+      duration of the run elapsed`, `debuggee: terminated`, no exit code, the
+      line behind the sleep `0`; with `keepRunning` the answer comes as soon as
+      the collection ends, `debuggee: running`, no probe left in the program.
+      Negative control: the waiting call not answering when the collection ends
+      -- the kept run answers after 30 070 ms.
+- [x] **A stop during the run is the answer, and the run goes on**
+      (`ProfileRun_AStopDuringTheRun_IsAnswered_AndTheRunGoesOn`): a breakpoint
+      set before the program exists; `run: stopped` with the snapshot under
+      `stop` and the collection still `collecting`; `profile_wait` at the stop
+      answers the same at once; after `continue_and_wait` the run ends and the
+      line behind the breakpoint is recorded.
+- [x] **What `profile_run` and `profile_wait` refuse**
+      (`ProfileRunAndWait_RefusedRequests_SayWhy`): no source or two, an
+      unknown argument (named, with what the tool takes), the collection
+      inside a `profile` object, a field of a later version, a mode that is not built,
+      `waitSeconds` out of 0..600, a negative duration, `keepRunning` without a
+      duration, a program that does not exist, a `sessionId` that is not this
+      session's; each with its reason, no debug session and no stored session
+      left behind. `profile_wait` with no collection answers `run: none` at once.
+- [x] **A second waiting call is refused, and the first still answers**
+      (`SecondWaitingCall_IsRefused_AndTheFirstStillAnswers`): with a
+      `continue_and_wait` pending, `wait_until_stopped`, `step_over`,
+      `continue_and_wait`, `profile_wait` and `launch_debuggee` are each
+      refused naming the waiting call and its request id; tools that do not
+      wait answer meanwhile; the pending call then answers with the end of the
+      program, and a wait-class call is taken again. Negative control: the
+      refusal removed -- the second call takes the slot (`wait_until_stopped
+      was expected to be refused and answered: {"state":"exited"}`), which is
+      what the released server did, leaving the first call unanswered.
+- [x] **`pause_execution` while a call waits makes that call answer**
+      (`Pause_WhileACallWaits_MakesThatCallAnswer`): it answers
+      `pauseRequested` naming the waiting `profile_wait`, whose answer is
+      `run: stopped` with a pause stop.
+
+**Several programs, one session:**
+
+- [x] **Two executables accumulate into one session, the second from another
+      server process**
+      (`TwoExecutables_AccumulateIntoOneSession_TheSecondFromAnotherServerProcess`,
+      both bitnesses): after the first run the session lacks the unit only the
+      second program links; the second run (`appendTo`, a new server process)
+      goes into the same session and creates none; `runs=2`; more lines and
+      more covered lines than the first program alone; the line both ran reads
+      `2+`, each program's own routine of the shared unit `1+`, a line neither
+      ran `0`; `profile_report` lists both runs with exit code 0 and
+      `coverage_summary` by module both programs.
+- [x] **Two server processes collect into one session at the same time**
+      (`TwoServers_CollectIntoOneSessionAtTheSameTime`): while the first
+      program is held at a breakpoint with its collection running, the second server runs the
+      second program into the same session; the session then reads
+      `state=collecting runs=2` (the first still collects) and `ready` once the
+      first has ended; no line of either is lost. Negative control: a run that
+      ends making the session ready whoever else collects -- `state=ready`
+      while the first server still collects.
+- [x] **What `appendTo` refuses** (`AppendTo_RefusedRequests_StartNothing`): an
+      unknown session (through `profile_run` and through a launch's `profile`:
+      no process, no session), `name` together with it; the session gains no
+      run.
+- [x] **A run that cannot start does not fail the session it was added to**
+      (`AppendTo_ARunThatCannotStart_LeavesTheSessionReady`): a DLL under the
+      name of a program, appended to a session with one good run. The call is
+      refused ("Cannot start"), the session still reads `state=ready` with the
+      lines it had, `profile_report` lists the run as `failed` and states no
+      error for the session, and a third run is taken. Negative control: the
+      failure written to the session as before -- `state=failed runs=2`.
+
+**The reference:**
+
+- [x] **The total grows by exactly the lines of the unit no program links**
+      (`Reference_TheTotalGrowsByExactlyTheLinesOfTheUnitNoProgramLinks`, both
+      bitnesses): the same session read without and with
+      `CoverageAccumApp.exe` as its reference. Without: the header says "no
+      reference" and the session does not hold `CoverageAccumUnlinked.pas`.
+      With: that file has 9 lines on x64 and 8 on x86, none covered; the total
+      is exactly that many lines larger; the covered lines and the lines of
+      each of the three measured files are what they were; the reference holds
+      as many lines as the session (`measuredOnlyLines` 0); the header names
+      `CoverageAccumApp.exe`; the TOTAL row reads the percentage of the larger
+      total; `coverage_uncovered` lists the unit's lines; `profile_report`
+      describes the reference.
+- [x] **A reference read before the first run fixes the scope of the runs**
+      (`Reference_BeforeTheFirstRun_FixesTheScopeOfTheRuns`, both bitnesses):
+      `coverage_reference` with `name` creates the session (lines of the
+      project, the program's own source included, none covered); a run added
+      with no scope of its own reports `scope: the source files of the
+      reference`; the test program's own `.dpr` is not measured; the header
+      names the reference. Negative control: a session with a reference
+      keeping the scope of the launch -- the test program's source is measured
+      and the session grows from 43 to 59 lines (x64), 40 to 56 (x86).
+- [x] **`reference` on the collection, and what a reference refuses**
+      (`Reference_OnTheCollection_AndRefusedRequests`): no binary, a missing
+      file, a binary without debug information (alone and beside a usable one:
+      nothing is added), `binaries` with `project`, `sessionId` with `name`, a
+      malformed scope entry, no session to add it to, an unknown session, an
+      archive; no session is stored by any of them, and a `profile_run` whose
+      reference cannot be read starts no process. With `reference` on
+      `profile_run` the units the test program does not link are lines with
+      zero hits from the start.
+- [x] **A scoped reference holds the lines outside routine ranges that the
+      collector measures**
+      (`Reference_HoldsTheLinesOutsideRoutineRanges_ThatTheCollectorMeasures`,
+      both bitnesses): `ProfilerSample.exe` as its own reference, scoped by the
+      source root; no line of the session is "found only in the measured
+      modules", and the body of the anonymous method ran. Negative control:
+      `TReferenceBinary.Select` leaving those records out -- on x64, "plus 4
+      line(s) found only in the measured modules".
+
+**Pause, resume, clear, snapshot:**
+
+- [x] **Lines that run while paused are not recorded**
+      (`PauseAndResume_LinesThatRunWhilePausedAreNotRecorded`, both bitnesses,
+      with `profile_pause` at the entry stop and with `startPaused`): the first
+      half of `ProfilerSample` runs paused -- no hit is added, more than 20
+      probes are parked, `armed + parked + hits = probes`; `profile_resume`
+      puts every parked probe back; the loop between two breakpoints runs
+      recorded; the rest runs in a second pause in which the collection ends.
+      The marks of the two pauses read `0` though the program ran them, the
+      loop's read `N+`, and the body of `Ran` -- run while paused AND after the
+      resume -- reads `N+`; the program computed what an undisturbed run
+      computes. Negative controls: the resume not writing the parked probes
+      back -- `line 112, which ran while paused and again after the resume,
+      reads "0"`; a hit while paused recorded -- 129 hits while paused and the
+      lines of both pauses `1+`.
+- [x] **`profile_clear` forgets what ran and measures from then on**
+      (`Clear_ForgetsWhatRan_AndMeasuresFromThenOn`, both bitnesses): at a stop
+      in the middle, hits and covered lines go to 0 and every probe is armed
+      again; the first line of the program reads `0` afterwards, a line behind
+      the stop `N+`, and the body of `Ran` (before and after) `N+`; the program
+      computed what an undisturbed run computes. Negative control: the fired
+      probes not written back -- 511 of 640 armed after the clear (x64; 498 of
+      625 on x86) and that body reads `0`.
+- [x] **In an accumulated session a clear keeps the earlier runs**
+      (`Clear_InAnAccumulatedSession_KeepsTheEarlierRuns`): the second program
+      stopped behind its two routines of the shared unit; before the clear the
+      line both programs ran reads `2+`; after it `1+` (the first run's), the
+      second program's own routine `0`, the first program's still `1+`; what
+      runs after the clear is recorded. Negative control: the clear forgetting
+      every run -- `linesCovered` 0 and the first run's lines `0`.
+- [x] **`profile_snapshot` writes the hits so far for another process to read**
+      (`Snapshot_WritesTheHitsSoFar_ForAnotherProcessToRead`): `newlyRan` and
+      the totals at a stop; a second snapshot adds nothing; another server
+      process reads the same covered lines and sees the session `collecting`.
+- [x] **The control tools in the wrong state**
+      (`ControlTools_RefusedRequests_SayWhy`): pause, resume, clear and
+      snapshot with no collection and after it ended; archive tools with no
+      session; `startPaused` through `profile_start`, in which a collection
+      paused from start to end records 0 lines of its scope.
+- [x] **The map: a hit while paused is parked, not recorded, and written back**
+      (`CodePatchTests.Map_AHitWhilePaused_IsParkedNotRecorded_AndWrittenBackAtTheResume`,
+      no process): the byte goes back, no hit, the patch is listed as parked
+      for its module, a late trap there is still "spent", a second arming
+      request leaves it alone; the resume writes it and a hit counts again; a
+      pause that ends without a resume gives the parked patch up without a
+      write.
+- [x] **The map: a clear forgets the hits and writes the fired patches back**
+      (`CodePatchTests.Map_RearmFired_ForgetsTheHits_AndWritesTheFiredPatchesBack`,
+      no process): and leaves a patch that was taken away, not fired, alone.
+
+**Stored sessions, and the comparison of two:**
+
+- [x] **Archive, rename, delete** (`Archive_Rename_Delete_OfStoredSessions`):
+      the archive's database exists, a second one of the same name is refused,
+      `profile_archives` is pinned line by line, the archive read through its
+      path gives the session's own summary under `session=<id>@<name>`, an
+      archive of an archive is refused; a rename answers the pinned JSON, the
+      new name finds the session and the old one does not; a delete needs a
+      session, refuses an unknown one and the one being collected, and removes
+      the session with its archive, leaving the other session.
+- [x] **`coverage_diff` lists what ran in one session only**
+      (`CoverageDiff_ListsWhatRanInOneSessionOnly`): two sessions of two
+      programs. The two session lines, the legend, the count line and the
+      column header are pinned; the files only one program links say which
+      session lacks them; in the shared unit each side lists its own routine
+      and neither the line both ran nor a line neither ran; the reverse
+      comparison swaps the columns; `filter` and `top` narrow it with a note; a
+      session against its own archive differs nowhere; no `other`, the same
+      session twice and an unknown session are refused.
+
+Not covered: the lifecycle with runtime packages (a module that loads while
+the collection is paused is armed and its hits are parked by the same code
+path, and no test loads one then); `profile_run` with `project` or
+`configFile` (the three launch sources share the builders the launch tools
+use, whose own tests cover them); `coverage_reference` with `project` (it
+needs DDK; the stub DDK of `LaunchProject_ViaStubDdk_...` reports no module);
+a reference of several binaries; a reference whose sources are newer than the
+binary through the MCP tool (`ProfileStoreTests` covers the store's notices);
+`durationSeconds` elapsing while the debuggee is stopped; a pause across a
+synthetic call (the map leaves a probe suspended for the call suspended, by
+construction); an attach to a process whose threads are all suspended (the
+break cannot be raised and the tool answers `running` after 30 s, as before);
+a registration made while probes are parked (the map lists them for it:
+`Map_AHitWhilePaused_...`; the timing that needs it -- a 32-bit module armed in
+part while paused -- was met once, in a negative control, and is not forced by
+a test).
 
 ## What the suite does NOT prove (2026-08-08)
 

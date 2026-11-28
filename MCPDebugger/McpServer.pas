@@ -12,6 +12,13 @@ unit McpServer;
 // stop generation advances (or the target exits) it sends the deferred snapshot
 // response. No arbitrary sleeps: the per-event 10 ms wait inside Pump paces it,
 // and a deadline bounds the wait.
+//
+// There is ONE deferred reply. A wait-class call that arrives while another is
+// still waiting is refused with an error that names the call it would have
+// displaced -- until 2026-11-28 it silently took the slot, and the first call
+// never got an answer. profile_run and profile_wait use the same slot with a
+// kind of their own: they wait for the end of a collection as well as for a
+// stop, and answer with where the run stands.
 
 interface
 
@@ -36,8 +43,19 @@ type
     procedure SendError(const IdJson: string; Code: Integer; const Msg: string);
   end;
 
+  // What a deferred reply waits for, and so what it answers with.
+  TWaitKind = (
+    // The next stop of the debuggee, or its end: answered with the snapshot.
+    wkStop,
+    // The end of the collection, a stop of the debuggee, or its end: answered
+    // with where the run stands (profile_run, profile_wait).
+    wkProfile);
+
   TPendingWait = record
     Active:   Boolean;
+    Kind:     TWaitKind;
+    // The tool that is waiting, for the refusal of a second one.
+    Tool:     string;
     IdJson:   string;
     Baseline: UInt64;
     Deadline: UInt64;
@@ -53,6 +71,8 @@ type
     FSession: TDebugSession;
     FQuit:    Boolean;
     FWait:    TPendingWait;
+    // The tool being dispatched: ArmWait records it as the one that waits.
+    FCurrentTool: string;
     // `--ddk-exe <path>`: where ddk.exe is when it is on neither PATH nor DDK_EXE
     // (see DdkTarget.LocateDdkExe for the full order).
     FDdkExe:  string;
@@ -101,8 +121,28 @@ type
     // is not refused forever by a lingering terminal-state session.
     procedure EnsureFreshSessionForStart;
 
-    procedure ArmWait(const IdJson: string; TimeoutMs: Integer; Extra: TJSONObject = nil);
+    procedure ArmWait(const IdJson: string; TimeoutMs: Integer; Extra: TJSONObject = nil;
+                Kind: TWaitKind = wkStop);
     procedure FulfilPendingWait;
+    // True when what the pending call waits for has happened.
+    function  WaitIsOver: Boolean;
+    procedure AnswerPendingWait;
+    // The one deferred reply is taken: a second wait-class call is refused
+    // (pause_execution is carried out, and says which call will answer).
+    // True when the call was answered here.
+    function  AnsweredBecauseACallIsWaiting(const IdJson, Name: string): Boolean;
+    // The launch request of a tool, from the source its arguments name: a
+    // program, a VS Code configuration, a DDK project. The exception arguments
+    // and the step isolation are applied; the collection is the caller's.
+    // Extra (DDK's warnings) is the caller's to free or to hand to ArmWait.
+    function  TryLaunchOptionsFromProgram(Args: TJSONObject; out Opts: TLaunchOptions; out Err: string): Boolean;
+    function  TryLaunchOptionsFromConfig(Args: TJSONObject; out Opts: TLaunchOptions; out Err: string): Boolean;
+    function  TryLaunchOptionsFromProject(Args: TJSONObject; out Opts: TLaunchOptions; out Extra: TJSONObject;
+                out Err: string): Boolean;
+    // profile_run / profile_wait: a collection over a run that may outlast the call.
+    procedure HandleProfileRun(const IdJson: string; Args: TJSONObject);
+    procedure HandleProfileWait(const IdJson: string; Args: TJSONObject);
+    procedure SendRunState(const IdJson: string);
     // launch_project / attach_to_project: DDK's debug target as the launch or
     // attach request, through the same path launch_debuggee / attach_to_process use.
     procedure HandleLaunchProject(const IdJson: string; Args: TJSONObject);
@@ -401,9 +441,11 @@ begin
   Result := False;
 end;
 
-procedure TMcpServer.ArmWait(const IdJson: string; TimeoutMs: Integer; Extra: TJSONObject);
+procedure TMcpServer.ArmWait(const IdJson: string; TimeoutMs: Integer; Extra: TJSONObject; Kind: TWaitKind);
 begin
   FWait.Active   := True;
+  FWait.Kind     := Kind;
+  FWait.Tool     := FCurrentTool;
   FWait.IdJson   := IdJson;
   FWait.Baseline := FSession.StopGeneration;
   FWait.Deadline := GetTickCount64 + UInt64(TimeoutMs);
@@ -577,48 +619,263 @@ begin
   Result.AddPair('ddkWarnings', McpJson.StringListToJson(Target.Warnings));
 end;
 
-procedure TMcpServer.HandleLaunchProject(const IdJson: string; Args: TJSONObject);
+function ArgText(Args: TJSONObject; const Key: string): string;
 begin
-  var ProjectRef := '';
-  var Compiler := '';
-  if Args <> nil then begin
-    ProjectRef := Args.GetValue<string>('project', '');
-    Compiler   := Args.GetValue<string>('compiler', '');
-  end;
-  if ProjectRef.Trim = '' then begin
-    SendToolError(IdJson, '"project" is required: a DDK project id, a project name, or a .dproj/.dpr/.dpk path.');
+  Result := '';
+  if Args <> nil then
+    Result := Args.GetValue<string>(Key, '');
+end;
+
+function ArgTextArray(Args: TJSONObject; const Key: string): TArray<string>;
+begin
+  Result := nil;
+  if Args = nil then
     Exit;
+  var V := Args.FindValue(Key);
+  if V is TJSONArray then
+    for var Item in TJSONArray(V) do
+      Result := Result + [Item.Value];
+end;
+
+function TMcpServer.TryLaunchOptionsFromProgram(Args: TJSONObject; out Opts: TLaunchOptions;
+  out Err: string): Boolean;
+begin
+  EnsureFreshSessionForStart;
+  Opts             := Default(TLaunchOptions);
+  Opts.ExePath     := ArgText(Args, 'program');
+  Opts.Args        := ArgText(Args, 'args');
+  Opts.MapPath     := ArgText(Args, 'mapFile');
+  Opts.RsmPath     := ArgText(Args, 'rsmFile');
+  Opts.SourceRoot  := ArgText(Args, 'sourceRoot');
+  Opts.ExtraSourcePaths := LaunchConfig.ExpandSearchPaths(ArgTextArray(Args, 'sourceSearchPaths'),
+    ArgText(Args, 'workspaceFolder'));
+  if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
+       Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
+    Exit(False);
+  Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
+  Result := True;
+end;
+
+function TMcpServer.TryLaunchOptionsFromConfig(Args: TJSONObject; out Opts: TLaunchOptions;
+  out Err: string): Boolean;
+begin
+  EnsureFreshSessionForStart;
+  var CfgFile := ArgText(Args, 'configFile');
+  if CfgFile = '' then
+    CfgFile := TPath.Combine(TDirectory.GetCurrentDirectory, '.vscode\launch.json');
+  if not LaunchConfig.LoadLaunchConfig(CfgFile, ArgText(Args, 'configName'),
+       ArgText(Args, 'workspaceFolder'), Opts, Err) then
+    Exit(False);
+  Result := ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
+    Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err);
+end;
+
+function TMcpServer.TryLaunchOptionsFromProject(Args: TJSONObject; out Opts: TLaunchOptions;
+  out Extra: TJSONObject; out Err: string): Boolean;
+begin
+  Extra := nil;
+  Opts  := Default(TLaunchOptions);
+  var ProjectRef := ArgText(Args, 'project');
+  if ProjectRef.Trim = '' then begin
+    Err := '"project" is required: a DDK project id, a project name, or a .dproj/.dpr/.dpk path.';
+    Exit(False);
   end;
   var Target: TDdkDebugTarget;
-  var Err: string;
-  if not DdkTarget.FetchDebugTarget(FDdkExe, ProjectRef.Trim, Compiler.Trim, Target, Err) then begin
-    SendToolError(IdJson, Err);
-    Exit;
-  end;
-  var Opts: TLaunchOptions;
-  if not DdkTarget.LaunchOptionsFromTarget(Target, Opts, Err) then begin
-    SendToolError(IdJson, Err);
-    Exit;
-  end;
+  if not DdkTarget.FetchDebugTarget(FDdkExe, ProjectRef.Trim, ArgText(Args, 'compiler').Trim, Target, Err) then
+    Exit(False);
+  if not DdkTarget.LaunchOptionsFromTarget(Target, Opts, Err) then
+    Exit(False);
   // An explicit `args` overrides DDK's fused run parameters, as `program` and
   // `args` in a launch.json entry override what the RAD Studio plugin wrote.
   if (Args <> nil) and (Args.FindValue('args') <> nil) then
     Opts.Args := Args.GetValue<string>('args', '');
   if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
-       Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
-    SendToolError(IdJson, Err);
-    Exit;
-  end;
-  if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
-    SendToolError(IdJson, Err);
-    Exit;
-  end;
+       Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
+    Exit(False);
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
-  // Same rule as launch_debuggee: always park at entry, so breakpoints can be
-  // set before any user code runs (stopAtEntry is accepted, never honoured as false).
-  Opts.StopAtEntry := True;
-  FSession.Launch(Opts);
-  ArmWait(IdJson, 30000, WarningsPayload(Target));
+  Extra := WarningsPayload(Target);
+  Result := True;
+end;
+
+procedure TMcpServer.HandleLaunchProject(const IdJson: string; Args: TJSONObject);
+begin
+  var Opts: TLaunchOptions;
+  var Extra: TJSONObject;
+  var Err: string;
+  if not TryLaunchOptionsFromProject(Args, Opts, Extra, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  try
+    if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+      SendToolError(IdJson, Err);
+      Exit;
+    end;
+    // Same rule as launch_debuggee: always park at entry, so breakpoints can be
+    // set before any user code runs (stopAtEntry is accepted, never honoured as false).
+    Opts.StopAtEntry := True;
+    FSession.Launch(Opts);
+    ArmWait(IdJson, 30000, Extra);
+    Extra := nil;   // the pending reply owns it now
+  finally
+    Extra.Free;
+  end;
+end;
+
+// ---- a collection over a run that may outlast one call ----
+//
+// profile_run launches a program with a collection armed and lets it run: no
+// stop at entry, and no stop on an exception unless the call asks for one (a
+// test program raises and handles exceptions all the time, and nobody is there
+// to continue it). It answers within waitSeconds with where the run stands;
+// profile_wait waits again. Neither holds its reply past its bound: the server
+// reports no progress and handles no cancellation, and a client is entitled to
+// give up on a silent request.
+
+procedure TMcpServer.HandleProfileRun(const IdJson: string; Args: TJSONObject);
+begin
+  var Spec: TProfileSpec;
+  var Err: string;
+  if not McpProfilerTools.TryParseRunSpec(Args, Spec, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  var WaitSeconds: Integer;
+  if not McpProfilerTools.TryReadWaitSeconds(Args, WaitSeconds, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  var DurationSeconds := 0;
+  var KeepRunning := False;
+  if Args <> nil then begin
+    DurationSeconds := Args.GetValue<Integer>('durationSeconds', 0);
+    KeepRunning     := Args.GetValue<Boolean>('keepRunning', False);
+  end;
+  if DurationSeconds < 0 then begin
+    SendToolError(IdJson, 'durationSeconds must be 0 (until the program ends) or a number of seconds.');
+    Exit;
+  end;
+  if KeepRunning and (DurationSeconds = 0) then begin
+    SendToolError(IdJson, 'keepRunning says what becomes of the program when durationSeconds elapses; without a ' +
+      'duration the run lasts until the program ends.');
+    Exit;
+  end;
+  var Sources := 0;
+  for var Key in ['program', 'project', 'configFile'] do
+    if ArgText(Args, Key).Trim <> '' then
+      Inc(Sources);
+  if Sources <> 1 then begin
+    SendToolError(IdJson, 'Pass exactly one of program, project (a DDK project) or configFile (a VS Code ' +
+      'launch configuration): what to run.');
+    Exit;
+  end;
+
+  var Opts: TLaunchOptions;
+  var Extra: TJSONObject := nil;
+  var Built: Boolean;
+  if ArgText(Args, 'project').Trim <> '' then
+    Built := TryLaunchOptionsFromProject(Args, Opts, Extra, Err)
+  else if ArgText(Args, 'configFile').Trim <> '' then
+    Built := TryLaunchOptionsFromConfig(Args, Opts, Err)
+  else
+    Built := TryLaunchOptionsFromProgram(Args, Opts, Err);
+  if not Built then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  try
+    // Unattended: an exception the program handles must not park it. A caller
+    // that wants stops says so (exceptionFilters, exceptionRules).
+    if not Opts.ExceptionFiltersSet then begin
+      Opts.ExceptionFilters    := [];
+      Opts.ExceptionFiltersSet := True;
+    end;
+    Opts.Profile := Spec;
+    FSession.RunProfile(Opts, DurationSeconds, KeepRunning);
+    ArmWait(IdJson, WaitSeconds * 1000, Extra, wkProfile);
+    Extra := nil;   // the pending reply owns it now
+  finally
+    Extra.Free;
+  end;
+end;
+
+procedure TMcpServer.HandleProfileWait(const IdJson: string; Args: TJSONObject);
+begin
+  var WaitSeconds: Integer;
+  var Err: string;
+  if not McpProfilerTools.TryReadWaitSeconds(Args, WaitSeconds, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  // It waits for the collection of THIS debug session; a stored session is
+  // not something to wait for (profile_sessions says where it stands).
+  var Wanted := ArgText(Args, 'sessionId').Trim;
+  var Status := FSession.Profiler.Status;
+  var IsOurs := Status.HasCollection and
+    (SameText(Wanted, Status.Session.Id) or ((Wanted <> '') and SameText(Wanted, Status.Session.Name)));
+  if (Wanted <> '') and not IsOurs then begin
+    var Ours := 'there is none';
+    if Status.HasCollection then
+      Ours := 'session ' + Status.Session.Id;
+    SendToolError(IdJson, Format('profile_wait waits for the collection of this debug session (%s); "%s" is ' +
+      'not it. profile_sessions shows where a stored session stands.', [Ours, Wanted]));
+    Exit;
+  end;
+  // Nothing left to wait for is answered at the next turn of the loop.
+  ArmWait(IdJson, WaitSeconds * 1000, nil, wkProfile);
+end;
+
+procedure TMcpServer.SendRunState(const IdJson: string);
+begin
+  var Stop: TJSONObject := nil;
+  if FSession.State = dsStopped then
+    Stop := McpJson.SnapshotToJson(FSession.Snapshot);
+  var Reply := McpProfilerTools.RunStateToJson(FSession, Stop);
+  if FWait.Extra <> nil then begin
+    for var Pair in FWait.Extra do
+      Reply.AddPair(Pair.JsonString.Value, Pair.JsonValue.Clone as TJSONValue);
+    FreeAndNil(FWait.Extra);
+  end;
+  SendToolJson(IdJson, Reply);
+end;
+
+const
+  // The tools that take the deferred reply.
+  WAIT_CLASS_TOOLS: array[0..13] of string = ('launch_debuggee', 'launch_from_config', 'launch_project',
+    'attach_to_process', 'attach_from_config', 'attach_to_project', 'continue_and_wait', 'step_over', 'step_into',
+    'step_out', 'pause_execution', 'wait_until_stopped', 'profile_run', 'profile_wait');
+
+function TMcpServer.AnsweredBecauseACallIsWaiting(const IdJson, Name: string): Boolean;
+begin
+  Result := False;
+  if not FWait.Active then
+    Exit;
+  var IsWaitClass := False;
+  for var Tool in WAIT_CLASS_TOOLS do
+    IsWaitClass := IsWaitClass or (Tool = Name);
+  if not IsWaitClass then
+    Exit;
+  Result := True;
+  var Pending := Format('%s (request id %s)', [FWait.Tool, FWait.IdJson]);
+  // A pause is what makes a waiting call answer: it is carried out, and the
+  // stop goes to the call that is already waiting for one.
+  if (Name = 'pause_execution') and (FSession.State = dsRunning) then begin
+    FSession.Pause;
+    var Reply := TJSONObject.Create;
+    Reply.AddPair('pauseRequested', TJSONBool.Create(True));
+    Reply.AddPair('answeredBy', Pending);
+    Reply.AddPair('note', 'another call is waiting for the debuggee: the stop is its answer, not this one''s');
+    SendToolJson(IdJson, Reply);
+    Exit;
+  end;
+  var SecondsLeft: Int64 := 0;
+  var Now64 := GetTickCount64;
+  if FWait.Deadline > Now64 then
+    SecondsLeft := (FWait.Deadline - Now64 + 999) div 1000;
+  SendToolError(IdJson, Format('%s was not started: %s is still waiting for the debuggee and answers by itself ' +
+    'within %d s. One waiting call at a time: read its answer first. Tools that do not wait work meanwhile ' +
+    '(get_debug_session_status, profile_status, profile_stop, set_breakpoint), and pause_execution makes the ' +
+    'waiting call answer.', [Name, Pending, SecondsLeft]));
 end;
 
 procedure TMcpServer.HandleAttachToProject(const IdJson: string; Args: TJSONObject);
@@ -664,24 +921,38 @@ begin
   PerformAttach(IdJson, Pid, PName, KillOnDetach, Opts, WarningsPayload(Target));
 end;
 
+function TMcpServer.WaitIsOver: Boolean;
+begin
+  // The debuggee stopped, ended, or was let go.
+  if (FSession.StopGeneration > FWait.Baseline) or FSession.HasExited or (FSession.State = dsDetached) then
+    Exit(True);
+  if FWait.Kind = wkStop then
+    Exit(False);
+  // A run: also when the collection has ended while the program runs on (or
+  // there is none to wait for), and when the debuggee is stopped already.
+  Result := (not FSession.Profiler.Active) or (FSession.State = dsStopped);
+end;
+
+procedure TMcpServer.AnswerPendingWait;
+begin
+  FWait.Active := False;
+  if FWait.Kind = wkProfile then
+    SendRunState(FWait.IdJson)
+  else
+    SendSnapshotResult(FWait.IdJson);
+end;
+
 procedure TMcpServer.FulfilPendingWait;
 begin
-  if not FWait.Active then
-    Exit;
-  if (FSession.StopGeneration > FWait.Baseline) or FSession.HasExited then begin
-    FWait.Active := False;
-    SendSnapshotResult(FWait.IdJson);
-  end;
+  if FWait.Active and WaitIsOver then
+    AnswerPendingWait;
 end;
 
 procedure TMcpServer.CheckWaitTimeout;
 begin
-  if not FWait.Active then
-    Exit;
-  if GetTickCount64 >= FWait.Deadline then begin
-    FWait.Active := False;
-    SendSnapshotResult(FWait.IdJson);  // snapshot reports state=running
-  end;
+  // Past its bound the call answers with the state as it is: `running`.
+  if FWait.Active and (GetTickCount64 >= FWait.Deadline) then
+    AnswerPendingWait;
 end;
 
 procedure TMcpServer.DispatchInitialize(const IdJson: string);
@@ -759,8 +1030,11 @@ begin
       Exit;
     end;
   end;
+  // The attach stops: the break that ends it is reported, and the answer is
+  // the snapshot of that stop -- at once, not when a wait runs out.
+  Opts.StopAfterAttach := True;
   FSession.Attach(Pid, KillOnDetach, Opts);
-  ArmWait(IdJson, 30000, Extra);  // wait for the initial attach-break
+  ArmWait(IdJson, 30000, Extra);  // answered by the stop that ends the attach
 end;
 
 procedure TMcpServer.DispatchToolsCall(const IdJson: string; Params: TJSONObject);
@@ -889,8 +1163,13 @@ begin
     Args := TJSONObject(AV);
 
   McpLog('tools/call ' + Name);
+  FCurrentTool := Name;
 
   try
+    // One deferred reply: a second waiting call does not displace the first.
+    if AnsweredBecauseACallIsWaiting(IdJson, Name) then
+      Exit;
+
     // ---- process listing ----
     if Name = 'list_debuggable_processes' then begin
       var Processes := ProcessEnum.EnumerateProcesses(ArgStr('nameFilter'));
@@ -901,18 +1180,9 @@ begin
 
     // ---- launch ----
     if Name = 'launch_debuggee' then begin
-      EnsureFreshSessionForStart;
       var Opts: TLaunchOptions;
-      Opts             := Default(TLaunchOptions);
-      Opts.ExePath     := ArgStr('program');
-      Opts.Args        := ArgStr('args');
-      Opts.MapPath     := ArgStr('mapFile');
-      Opts.RsmPath     := ArgStr('rsmFile');
-      Opts.SourceRoot  := ArgStr('sourceRoot');
-      Opts.ExtraSourcePaths := LaunchConfig.ExpandSearchPaths(ArgStrArray('sourceSearchPaths'), ArgStr('workspaceFolder'));
       var Err: string;
-      if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
-           Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
+      if not TryLaunchOptionsFromProgram(Args, Opts, Err) then begin
         SendToolError(IdJson, Err);
         Exit;
       end;
@@ -920,7 +1190,6 @@ begin
         SendToolError(IdJson, Err);
         Exit;
       end;
-      Opts.StepIsolationSet := StepIsolationArg(Opts.StepIsolationReleaseMs);
       // Always stop at entry so breakpoints can be set BEFORE any user code runs.
       // Without this the Run loop would pump past the entry point (and any not-yet-
       // set breakpoint) before the agent's set_breakpoint call arrives. The agent
@@ -934,19 +1203,9 @@ begin
 
     // ---- launch from an existing VS Code launch.json ----
     if Name = 'launch_from_config' then begin
-      EnsureFreshSessionForStart;
-      var CfgFile := ArgStr('configFile');
-      if CfgFile = '' then
-        CfgFile := TPath.Combine(TDirectory.GetCurrentDirectory, '.vscode\launch.json');
       var Opts: TLaunchOptions;
       var Err: string;
-      if not LaunchConfig.LoadLaunchConfig(CfgFile, ArgStr('configName'),
-           ArgStr('workspaceFolder'), Opts, Err) then begin
-        SendToolError(IdJson, Err);
-        Exit;
-      end;
-      if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
-           Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
+      if not TryLaunchOptionsFromConfig(Args, Opts, Err) then begin
         SendToolError(IdJson, Err);
         Exit;
       end;
@@ -1505,8 +1764,16 @@ begin
     end;
 
     // ---- profiler and coverage (McpProfilerTools.pas) ----
+    if Name = 'profile_run' then begin
+      HandleProfileRun(IdJson, Args);
+      Exit;
+    end;
+    if Name = 'profile_wait' then begin
+      HandleProfileWait(IdJson, Args);
+      Exit;
+    end;
     if McpProfilerTools.IsProfilerTool(Name) then begin
-      var Reply := McpProfilerTools.CallProfilerTool(FSession, Name, Args);
+      var Reply := McpProfilerTools.CallProfilerTool(FSession, Name, Args, FDdkExe);
       if Reply.IsError then
         SendToolError(IdJson, Reply.Text)
       else if Reply.Json <> nil then

@@ -31,7 +31,8 @@ interface
 
 uses
   System.SysUtils,
-  DebugSessionTypes, ProfileScope, ProfileStore, ProfileSessions, CoverageCollector, SourceTreeIndex;
+  DebugSessionTypes, ProfileScope, ProfileStore, ProfileSessions, ProfileReference, CoverageCollector,
+  SourceTreeIndex;
 
 const
   /// <summary>The <c>mode</c> of a coverage collection, as a front end spells it.</summary>
@@ -71,6 +72,44 @@ type
     Collection: TCollectionStatus;
   end;
 
+  /// <summary>A reference to read into a stored session: the built binaries
+  /// of the project under test.</summary>
+  TReferenceRequest = record
+    /// <summary>The session that takes it: an id, a name only one session
+    /// has. Empty: the collection of this debug session, else the last
+    /// session -- unless <c>NewSessionName</c> is given.</summary>
+    SessionIdOrName: string;
+    /// <summary>Creates a session of this name to hold the reference, for a
+    /// reference that is to be in place before the first run.</summary>
+    NewSessionName: string;
+    /// <summary>Executables, DLLs or packages, by path.</summary>
+    Binaries: TArray<string>;
+    /// <summary>The reference's own scope: entries of the include list.</summary>
+    Include: TArray<string>;
+    /// <summary>Entries of the exclude list.</summary>
+    Exclude: TArray<string>;
+    /// <summary>The project's source root: without an include list, the
+    /// files under it are the reference; it is also where sources are looked
+    /// for. Empty: the units of each binary (see ProfileReference.pas).</summary>
+    SourceRoot: string;
+    /// <summary>Additional directories to look for sources in.</summary>
+    ExtraSourcePaths: TArray<string>;
+  end;
+
+  /// <summary>What reading a reference did.</summary>
+  TReferenceOutcome = record
+    /// <summary>The session that holds it.</summary>
+    Session: TProfileSessionInfo;
+    /// <summary>The session was created for it.</summary>
+    Created: Boolean;
+    /// <summary>One report per binary, in order.</summary>
+    Binaries: TArray<TReferenceBinaryReport>;
+    /// <summary>The session's totals afterwards.</summary>
+    Totals: TCoverageTotals;
+    /// <summary>The whole call, in milliseconds.</summary>
+    Milliseconds: Double;
+  end;
+
   /// <summary>The profiler of one debug session.</summary>
   TProfilerHost = class
   private
@@ -85,9 +124,15 @@ type
     FRegistry:   TProfileSessionRegistry;
     FSources:    TSourceTreeIndex;
     function  GetRegistry: TProfileSessionRegistry;
-    function  ScopeOptions(const Spec: TProfileSpec): TProfileScopeOptions;
+    function  ScopeOptions(const Spec: TProfileSpec; Store: TProfileStore): TProfileScopeOptions;
     function  SpecJson(const Spec: TProfileSpec; Scope: TProfileScope): string;
     procedure EndCollection(How: TCollectionEnd; ExitCode: Integer; const Detail: string);
+    function  OpenSessionOfTheRun(const Spec: TProfileSpec; out Store: TProfileStore; out Error: string): Boolean;
+    function  ReferenceIntoStore(Store: TProfileStore; const Binaries, Include, Exclude: TArray<string>;
+      const SourceRoot: string; const Resolver: TSourceTreeIndex; out Reports: TArray<TReferenceBinaryReport>;
+      out Error: string): Boolean;
+    function  IsTheLiveSession(const Info: TProfileSessionInfo): Boolean;
+    function  FindArchive(const DatabasePath: string; out Info: TProfileSessionInfo): Boolean;
   public
     /// <summary>Creates a host with no collection.</summary>
     /// <param name="Environment">What the session provides to a collector.</param>
@@ -124,6 +169,26 @@ type
     /// results written. The debug session goes on.</summary>
     /// <param name="Error">Why there was nothing to stop.</param>
     function Stop(out Error: string): Boolean;
+    /// <summary>The duration given to an unattended run elapsed: the
+    /// collection ends as for <c>Stop</c>, and says why.</summary>
+    procedure DurationElapsed;
+    /// <summary>Stops recording without taking a probe away (see
+    /// <c>TCoverageCollector.Pause</c>).</summary>
+    /// <param name="Error">Why it could not pause.</param>
+    function Pause(out Error: string): Boolean;
+    /// <summary>Records again; the probes hit while paused are written back.</summary>
+    /// <param name="Error">Why it could not resume.</param>
+    function Resume(out Error: string): Boolean;
+    /// <summary>Forgets what the running collection recorded so far and
+    /// writes the probes that fired back: it measures from now on.</summary>
+    /// <param name="Error">Why it could not clear.</param>
+    function Clear(out Error: string): Boolean;
+    /// <summary>Writes what the running collection recorded so far into its
+    /// database and reads the session's totals for <c>Status</c>.</summary>
+    /// <param name="NewlyRan">Records that ran for the first time since the
+    /// last write.</param>
+    /// <param name="Error">Why there was nothing to write.</param>
+    function Snapshot(out NewlyRan: Int64; out Error: string): Boolean;
     /// <summary>The collection of this debug session: the one running, or the
     /// last one that ended.</summary>
     function Status: TProfilerStatus;
@@ -156,9 +221,10 @@ type
     procedure LaunchFailed(const Reason: string);
 
     /// <summary>Finds a stored session.</summary>
-    /// <param name="IdOrName">An id, or a name only one session has. Empty:
-    /// the collection of this debug session, else the session this process
-    /// created last, else the newest on disk.</param>
+    /// <param name="IdOrName">An id, a name only one session has, or the path
+    /// of a result database (an archive; its id reads
+    /// <c>session@archive</c>). Empty: the collection of this debug session,
+    /// else the session this process created last, else the newest on disk.</param>
     /// <param name="Info">The session.</param>
     /// <param name="Error">Why none was found.</param>
     function FindSession(const IdOrName: string; out Info: TProfileSessionInfo; out Error: string): Boolean;
@@ -176,6 +242,39 @@ type
     /// <param name="Store">Its store, open.</param>
     function SessionState(const Info: TProfileSessionInfo; Store: TProfileStore): string;
 
+    /// <summary>Reads the built binaries of the project under test into a
+    /// stored session: their lines become lines of the session, covered or
+    /// not. Nothing is run and no debug session is needed.</summary>
+    /// <param name="Request">The session, the binaries, the reference's scope.</param>
+    /// <param name="Outcome">What was read.</param>
+    /// <param name="Error">Why nothing was read; the session is unchanged then,
+    /// and a session that would have been created for it is not.</param>
+    function AddReference(const Request: TReferenceRequest; out Outcome: TReferenceOutcome;
+      out Error: string): Boolean;
+    /// <summary>Keeps a consistent copy of a session's database under a name.
+    /// For the session of the running collection, what it recorded so far is
+    /// written first.</summary>
+    /// <param name="IdOrName">As for <c>FindSession</c>; not an archive.</param>
+    /// <param name="ArchiveName">The name; empty for a dated one.</param>
+    /// <param name="Archive">The copy.</param>
+    /// <param name="Error">Why it was not taken.</param>
+    function ArchiveSession(const IdOrName, ArchiveName: string; out Archive: TProfileArchiveInfo;
+      out Info: TProfileSessionInfo; out Error: string): Boolean;
+    /// <summary>Gives a stored session another name; its id stays.</summary>
+    /// <param name="IdOrName">The session; required.</param>
+    /// <param name="NewName">The name; empty removes it.</param>
+    /// <param name="Info">The session, renamed.</param>
+    /// <param name="Error">Why it was not renamed.</param>
+    function RenameSession(const IdOrName, NewName: string; out Info: TProfileSessionInfo;
+      out Error: string): Boolean;
+    /// <summary>Deletes a stored session with its archives. Refused for the
+    /// session of the running collection and for one another process has
+    /// open.</summary>
+    /// <param name="IdOrName">The session; required.</param>
+    /// <param name="Info">The session that was deleted.</param>
+    /// <param name="Error">Why it was not deleted.</param>
+    function DeleteSession(const IdOrName: string; out Info: TProfileSessionInfo; out Error: string): Boolean;
+
     /// <summary>True while a collection is running. The one test every hook
     /// of the session makes.</summary>
     property Active: Boolean read FActive;
@@ -186,7 +285,7 @@ type
 implementation
 
 uses
-  System.JSON, System.IOUtils, SqliteApi, CoverageReport;
+  System.JSON, System.IOUtils, System.Diagnostics, SqliteApi, CoverageReport;
 
 { TProfilerHost }
 
@@ -230,12 +329,25 @@ begin
     Result := ExcludeTrailingPathDelimiter(ExpandFileName(SourceRoot.Trim));
 end;
 
-function TProfilerHost.ScopeOptions(const Spec: TProfileSpec): TProfileScopeOptions;
+function TProfilerHost.ScopeOptions(const Spec: TProfileSpec; Store: TProfileStore): TProfileScopeOptions;
 begin
   Result := Default(TProfileScopeOptions);
   Result.Include    := Spec.Include;
   Result.Exclude    := Spec.Exclude;
   Result.SourceRoot := FFacts.SourceRoot;
+  // A session with a reference measures the reference's source files: test
+  // code, the RTL and third-party units stay out of the probes and of the
+  // total. An include list still wins (TProfileScope).
+  if (Store <> nil) and Store.HasReference then begin
+    Result.HasReferenceFiles := True;
+    Result.ReferenceFiles    := Store.ReferenceFiles;
+    // A file that was not found is known by the name its debug information
+    // recorded, and a MAP records relative paths: for the scope it is a bare
+    // file name.
+    for var I := 0 to High(Result.ReferenceFiles) do
+      if not TPath.IsPathRooted(Result.ReferenceFiles[I]) then
+        Result.ReferenceFiles[I] := ExtractFileName(Result.ReferenceFiles[I].Replace('/', '\'));
+  end;
 end;
 
 class function TProfilerHost.ValidateSpec(const Spec: TProfileSpec; const SourceRoot: string;
@@ -265,6 +377,16 @@ begin
     Error := 'the results store is not available on this machine: ' + Reason;
     Exit(False);
   end;
+  if (Spec.AppendTo.Trim <> '') and (Spec.Name.Trim <> '') then begin
+    Error := 'name names a new session and appendTo an existing one, which keeps its name ' +
+      '(profile_rename_session changes it): pass one of the two.';
+    Exit(False);
+  end;
+  for var Binary in Spec.Reference do
+    if not FileExists(Binary) then begin
+      Error := Format('reference: no such file: %s', [Binary]);
+      Exit(False);
+    end;
   Result := True;
 end;
 
@@ -301,6 +423,7 @@ begin
     Json.AddPair('program', FFacts.ProgramPath);
     Json.AddPair('attached', TJSONBool.Create(FFacts.Attached));
     Json.AddPair('armedAtLaunch', TJSONBool.Create(FAtLaunch));
+    Json.AddPair('reference', TextArray(Spec.Reference));
     Result := Json.ToJSON;
   finally
     Json.Free;
@@ -325,39 +448,43 @@ begin
   if not ValidateSpec(Spec, FFacts.SourceRoot, Error) then
     Exit(False);
 
-  // The finished collection of this debug session, if any, is replaced: its
-  // results are in its own database.
-  FreeAndNil(FCollector);
-  FAtLaunch := AtLaunch;
-  FMode     := PROFILE_SPEC_COVERAGE;
-  var Scope := TProfileScope.Create(ScopeOptions(Spec));
-  var Store: TProfileStore := nil;
-  try
-    FSession := Registry.CreateSession(Spec.Name.Trim, FFacts.ProgramPath, PROFILE_MODE_COVERAGE,
-      SpecJson(Spec, Scope), PROFILER_TOOL_VERSION);
-    Store := Registry.OpenStore(FSession.Id);
-  except
-    on E: Exception do begin
-      Scope.Free;
-      Store.Free;
-      Error := 'the results store could not be created: ' + E.Message;
-      Exit(False);
-    end;
-  end;
-
   // The code maps a collection reads carry resolved source paths: the scope
   // (which file lies under the source root) and the store (which file a line
   // belongs to) both need them. One listing of the directories serves every
-  // module of the collection.
+  // module of the collection, and the reference when one is read.
   if FSources = nil then begin
     FSources := TSourceTreeIndex.Create(FFacts.SourceRoot, FFacts.ProgramPath, FFacts.ExtraSourcePaths);
     FEnv.Analysis.PathResolver := FSources.Resolve;
   end;
 
+  // The session of the run -- created, or an existing one this run is added
+  // to -- with the reference read into it when the request names one. The
+  // finished collection of this debug session, if any, is replaced only once
+  // that has worked: a refused request leaves it readable.
+  var PreviousSession := FSession;
+  var PreviousAtLaunch := FAtLaunch;
+  FAtLaunch := AtLaunch;
+  var Store: TProfileStore;
+  if not OpenSessionOfTheRun(Spec, Store, Error) then begin
+    FSession  := PreviousSession;
+    FAtLaunch := PreviousAtLaunch;
+    Exit(False);
+  end;
+  var Scope: TProfileScope;
+  if not TProfileScope.TryCreate(ScopeOptions(Spec, Store), Scope, Error) then begin
+    Store.Free;
+    FSession  := PreviousSession;
+    FAtLaunch := PreviousAtLaunch;
+    Exit(False);
+  end;
+  FreeAndNil(FCollector);
+  FMode := PROFILE_SPEC_COVERAGE;
+
   var Run := Default(TStoreRunInfo);
   Run.ProgramPath := FFacts.ProgramPath;
   Run.Arguments   := FFacts.Arguments;
-  FCollector := TCoverageCollector.Create(FEnv, Scope, Store, Run, Spec.AcceptBreakpointBytesLeftBehind);
+  FCollector := TCoverageCollector.Create(FEnv, Scope, Store, Run, Spec.AcceptBreakpointBytesLeftBehind,
+    Spec.StartPaused);
   if not FCollector.Start(Error) then begin
     // The engine's own refusal for an attached process says the same as
     // AttachRefusal in the engine's words; a front end gets the field's name.
@@ -367,6 +494,101 @@ begin
   end;
   FActive := True;
   Result  := True;
+end;
+
+function TProfilerHost.OpenSessionOfTheRun(const Spec: TProfileSpec; out Store: TProfileStore;
+  out Error: string): Boolean;
+begin
+  Store := nil;
+  Error := '';
+  var Created := False;
+  try
+    if Spec.AppendTo.Trim <> '' then begin
+      var Existing: TProfileSessionInfo;
+      if not Registry.Find(Spec.AppendTo.Trim, Existing) then begin
+        Error := Format('appendTo: no stored session "%s" under %s (an id, or a name only one session has; ' +
+          'profile_sessions lists them).', [Spec.AppendTo.Trim, Registry.Root]);
+        Exit(False);
+      end;
+      Store := Registry.OpenStore(Existing.Id);
+      if not SameText(Store.Session.Mode, PROFILE_MODE_COVERAGE) then begin
+        Error := Format('appendTo: session %s holds a %s collection; a coverage run can only be added to a ' +
+          'coverage session.', [Existing.Id, Store.Session.Mode]);
+        FreeAndNil(Store);
+        Exit(False);
+      end;
+      FSession := Existing;
+    end else begin
+      var Scope := TProfileScope.Create(ScopeOptions(Spec, nil));
+      try
+        FSession := Registry.CreateSession(Spec.Name.Trim, FFacts.ProgramPath, PROFILE_MODE_COVERAGE,
+          SpecJson(Spec, Scope), PROFILER_TOOL_VERSION);
+      finally
+        Scope.Free;
+      end;
+      Created := True;
+      Store := Registry.OpenStore(FSession.Id);
+    end;
+    if Length(Spec.Reference) > 0 then begin
+      var Reports: TArray<TReferenceBinaryReport>;
+      if not ReferenceIntoStore(Store, Spec.Reference, Spec.Include, Spec.Exclude, FFacts.SourceRoot, FSources,
+           Reports, Error) then begin
+        FreeAndNil(Store);
+        // Nothing of a refused request stays on disk.
+        if Created then
+          Registry.Delete(FSession.Id);
+        Exit(False);
+      end;
+    end;
+    Result := True;
+  except
+    on E: Exception do begin
+      FreeAndNil(Store);
+      Error := 'the results store could not be used: ' + E.Message;
+      Result := False;
+    end;
+  end;
+end;
+
+// Reads binaries into a store as its reference. Refused as a whole, with
+// nothing written, when a binary is missing or cannot be measured: a total
+// that silently lacks one of the binaries it was asked to hold would be read
+// as the project's.
+function TProfilerHost.ReferenceIntoStore(Store: TProfileStore; const Binaries, Include, Exclude: TArray<string>;
+  const SourceRoot: string; const Resolver: TSourceTreeIndex; out Reports: TArray<TReferenceBinaryReport>;
+  out Error: string): Boolean;
+begin
+  Reports := nil;
+  Error := '';
+  for var Binary in Binaries do
+    if not FileExists(Binary) then begin
+      Error := Format('reference: no such file: %s', [Binary]);
+      Exit(False);
+    end;
+  var Options := Default(TReferenceOptions);
+  Options.Binaries := Binaries;
+  Options.Scope.Include    := Include;
+  Options.Scope.Exclude    := Exclude;
+  Options.Scope.SourceRoot := AbsoluteRoot(SourceRoot);
+  if Resolver <> nil then
+    Options.Resolver := Resolver.Resolve;
+  Options.AllOrNothing := True;
+  try
+    Reports := AddReferenceToStore(Store, Options);
+  except
+    on E: EProfileScopeError do begin
+      Error := 'reference: ' + E.Message;
+      Exit(False);
+    end;
+  end;
+  for var Report in Reports do
+    if Report.WhyNot <> '' then begin
+      Error := Format('reference: %s cannot be measured: %s. A reference needs line records with routine ' +
+        'ranges: TD32 (the linker''s debug information), a .map or JCL debug data. Nothing was added.',
+        [Report.Path, Report.WhyNot]);
+      Exit(False);
+    end;
+  Result := True;
 end;
 
 procedure TProfilerHost.EndCollection(How: TCollectionEnd; ExitCode: Integer; const Detail: string);
@@ -391,6 +613,41 @@ begin
   Result := True;
 end;
 
+procedure TProfilerHost.DurationElapsed;
+begin
+  EndCollection(TCollectionEnd.DurationElapsed, 0, '');
+end;
+
+function TProfilerHost.Pause(out Error: string): Boolean;
+begin
+  Error := 'No collection is running in this debug session.';
+  Result := FActive and FCollector.Pause(Error);
+end;
+
+function TProfilerHost.Resume(out Error: string): Boolean;
+begin
+  Error := 'No collection is running in this debug session.';
+  Result := FActive and FCollector.Resume(Error);
+end;
+
+function TProfilerHost.Clear(out Error: string): Boolean;
+begin
+  Error := 'No collection is running in this debug session.';
+  Result := FActive and FCollector.Clear(Error);
+end;
+
+function TProfilerHost.Snapshot(out NewlyRan: Int64; out Error: string): Boolean;
+begin
+  NewlyRan := 0;
+  Error := 'No collection is running in this debug session; the results of a finished one are in its database ' +
+    'already.';
+  if not FActive then
+    Exit(False);
+  Error := '';
+  NewlyRan := FCollector.Snapshot(True);
+  Result := True;
+end;
+
 function TProfilerHost.Status: TProfilerStatus;
 begin
   Result := Default(TProfilerStatus);
@@ -409,7 +666,7 @@ begin
     Exit;
   FCollector.ModuleLoaded(ModuleName, Base);
   // The engine refused the process as a whole: the collection has failed.
-  if FCollector.State <> TCollectionState.Collecting then
+  if not FCollector.IsLive then
     FActive := False;
 end;
 
@@ -473,9 +730,48 @@ begin
   end;
   if Registry.Find(Wanted, Info) then
     Exit(True);
-  Error := Format('No stored session "%s" under %s (an id, or a name only one session has).',
-    [Wanted, Registry.Root]);
+  if FindArchive(Wanted, Info) then
+    Exit(True);
+  Error := Format('No stored session "%s" under %s (an id, a name only one session has, or the path of an ' +
+    'archived database).', [Wanted, Registry.Root]);
   Result := False;
+end;
+
+// A result database named by its path: an archive of a session (or any copy
+// of one). It reads like a session; its id says which session it came from.
+function TProfilerHost.FindArchive(const DatabasePath: string; out Info: TProfileSessionInfo): Boolean;
+begin
+  Info := Default(TProfileSessionInfo);
+  if not (DatabasePath.Contains('\') or DatabasePath.Contains('/')) then
+    Exit(False);
+  var Path := ExpandFileName(DatabasePath);
+  if not FileExists(Path) then
+    Exit(False);
+  var Store: TProfileStore;
+  try
+    Store := TProfileStore.Open(Path, True);
+  except
+    // Not a result database of this debugger.
+    on Exception do
+      Exit(False);
+  end;
+  try
+    var Row := Store.Session;
+    Info.Id           := Row.Id + '@' + TPath.GetFileNameWithoutExtension(Path);
+    Info.Mode         := Row.Mode;
+    Info.Package      := Row.Package;
+    Info.CreatedUtc   := Row.StartedUtc;
+    Info.Directory    := ExtractFileDir(Path);
+    Info.DatabasePath := Path;
+  finally
+    Store.Free;
+  end;
+  Result := True;
+end;
+
+function TProfilerHost.IsTheLiveSession(const Info: TProfileSessionInfo): Boolean;
+begin
+  Result := FActive and SameText(Info.DatabasePath, FSession.DatabasePath);
 end;
 
 function TProfilerHost.OpenResults(const IdOrName: string; out Info: TProfileSessionInfo;
@@ -486,10 +782,10 @@ begin
     Exit;
   // A front end reads the database, never the collector: what the running
   // collection has recorded goes into it first.
-  if FActive and SameText(Info.Id, FSession.Id) then
+  if IsTheLiveSession(Info) then
     FCollector.Snapshot;
   try
-    Result := Registry.OpenStore(Info.Id, True);
+    Result := TProfileStore.Open(Info.DatabasePath, True);
   except
     on E: Exception do
       Error := Format('Session %s could not be opened: %s', [Info.Id, E.Message]);
@@ -498,9 +794,182 @@ end;
 
 function TProfilerHost.SessionState(const Info: TProfileSessionInfo; Store: TProfileStore): string;
 begin
-  if (FCollector <> nil) and SameText(Info.Id, FSession.Id) then
+  // The running collection says where it stands; a finished one of this debug
+  // session reads what its database says, like any other (another server
+  // process may be appending a run to it).
+  if IsTheLiveSession(Info) then
     Exit(TCoverageCollector.StateName(FCollector.State));
   Result := StoredSessionState(Store);
+end;
+
+function TProfilerHost.AddReference(const Request: TReferenceRequest; out Outcome: TReferenceOutcome;
+  out Error: string): Boolean;
+begin
+  Outcome := Default(TReferenceOutcome);
+  Error := '';
+  var Clock := TStopwatch.StartNew;
+  if Length(Request.Binaries) = 0 then begin
+    Error := 'A reference needs binaries: the built executables, DLLs or packages of the project under test.';
+    Exit(False);
+  end;
+  var Reason: string;
+  if not SqliteAvailable(Reason) then begin
+    Error := 'the results store is not available on this machine: ' + Reason;
+    Exit(False);
+  end;
+  if (Request.NewSessionName.Trim <> '') and (Request.SessionIdOrName.Trim <> '') then begin
+    Error := 'Pass sessionId (an existing session) or name (a new session that holds the reference), not both.';
+    Exit(False);
+  end;
+  // The scope is checked before a session is created for it.
+  var ScopeCheck := Default(TProfileScopeOptions);
+  ScopeCheck.Include := Request.Include;
+  ScopeCheck.Exclude := Request.Exclude;
+  var Probe: TProfileScope;
+  if not TProfileScope.TryCreate(ScopeCheck, Probe, Error) then
+    Exit(False);
+  Probe.Free;
+
+  var Store: TProfileStore := nil;
+  var Sources: TSourceTreeIndex := nil;
+  try
+    try
+      if Request.NewSessionName.Trim <> '' then begin
+        Outcome.Session := Registry.CreateSession(Request.NewSessionName.Trim, Request.Binaries[0],
+          PROFILE_MODE_COVERAGE, '{"mode":"coverage","createdFor":"reference"}', PROFILER_TOOL_VERSION);
+        Outcome.Created := True;
+      end
+      else if not FindSession(Request.SessionIdOrName, Outcome.Session, Error) then begin
+        if Request.SessionIdOrName.Trim = '' then
+          Error := Error + ' Or pass name to create a session that holds the reference, and add the runs to it ' +
+            'with appendTo.';
+        Exit(False);
+      end;
+      if Outcome.Session.Id.Contains('@') then begin
+        Error := 'An archive is a copy that is only read; add the reference to the session itself.';
+        Exit(False);
+      end;
+      Store := Registry.OpenStore(Outcome.Session.Id);
+      // Where the sources are: the root the request names, else that of the
+      // live debug session; without either, beside the binaries.
+      var Root := Request.SourceRoot;
+      var Extra := Request.ExtraSourcePaths;
+      if (Root.Trim = '') and FHasFacts then begin
+        // Search paths only: the scope of the reference stays the request's.
+        if FFacts.SourceRoot <> '' then
+          Extra := Extra + [FFacts.SourceRoot];
+        Extra := Extra + FFacts.ExtraSourcePaths;
+      end;
+      Sources := TSourceTreeIndex.Create(AbsoluteRoot(Root), Request.Binaries[0], Extra);
+      if not ReferenceIntoStore(Store, Request.Binaries, Request.Include, Request.Exclude, Root, Sources,
+           Outcome.Binaries, Error) then begin
+        FreeAndNil(Store);
+        if Outcome.Created then
+          Registry.Delete(Outcome.Session.Id);
+        Exit(False);
+      end;
+      Outcome.Totals := Store.Totals;
+      Result := True;
+    except
+      on E: Exception do begin
+        Error := 'the reference could not be read: ' + E.Message;
+        Result := False;
+        FreeAndNil(Store);
+        if Outcome.Created then
+          Registry.Delete(Outcome.Session.Id);
+      end;
+    end;
+  finally
+    Sources.Free;
+    Store.Free;
+    Outcome.Milliseconds := Clock.Elapsed.TotalMilliseconds;
+  end;
+end;
+
+function TProfilerHost.ArchiveSession(const IdOrName, ArchiveName: string; out Archive: TProfileArchiveInfo;
+  out Info: TProfileSessionInfo; out Error: string): Boolean;
+begin
+  Archive := Default(TProfileArchiveInfo);
+  if not FindSession(IdOrName, Info, Error) then
+    Exit(False);
+  if Info.Id.Contains('@') then begin
+    Error := 'That is an archive already; name the session it was taken from.';
+    Exit(False);
+  end;
+  var Name := ArchiveName.Trim;
+  if Name = '' then
+    Name := FormatDateTime('yyyymmdd"-"hhnnss', Now);
+  // The copy holds what the running collection recorded up to now.
+  if IsTheLiveSession(Info) then
+    FCollector.Snapshot;
+  try
+    Archive := Registry.Archive(Info.Id, Name);
+    Result := True;
+  except
+    on E: EProfileStoreError do begin
+      Error := E.Message;
+      Result := False;
+    end;
+  end;
+end;
+
+function TProfilerHost.RenameSession(const IdOrName, NewName: string; out Info: TProfileSessionInfo;
+  out Error: string): Boolean;
+begin
+  Info := Default(TProfileSessionInfo);
+  if IdOrName.Trim = '' then begin
+    Error := 'sessionId is required: the session to rename (profile_sessions lists them).';
+    Exit(False);
+  end;
+  if (not Registry.Find(IdOrName.Trim, Info)) then begin
+    Error := Format('No stored session "%s" under %s (an id, or a name only one session has).',
+      [IdOrName.Trim, Registry.Root]);
+    Exit(False);
+  end;
+  try
+    Registry.Rename(Info.Id, NewName.Trim);
+    Info.Name := NewName.Trim;
+    if SameText(Info.Id, FSession.Id) then
+      FSession.Name := Info.Name;
+    Result := True;
+  except
+    on E: Exception do begin
+      Error := 'the session could not be renamed: ' + E.Message;
+      Result := False;
+    end;
+  end;
+end;
+
+function TProfilerHost.DeleteSession(const IdOrName: string; out Info: TProfileSessionInfo;
+  out Error: string): Boolean;
+begin
+  Info := Default(TProfileSessionInfo);
+  if IdOrName.Trim = '' then begin
+    Error := 'sessionId is required: the session to delete (profile_sessions lists them). There is no default: ' +
+      'a deleted session cannot be brought back.';
+    Exit(False);
+  end;
+  if not Registry.Find(IdOrName.Trim, Info) then begin
+    Error := Format('No stored session "%s" under %s (an id, or a name only one session has).',
+      [IdOrName.Trim, Registry.Root]);
+    Exit(False);
+  end;
+  if IsTheLiveSession(Info) then begin
+    Error := Format('Session %s is being collected by this debug session: profile_stop first.', [Info.Id]);
+    Exit(False);
+  end;
+  try
+    Registry.Delete(Info.Id);
+    // The finished collection of this debug session described that session.
+    if (FCollector <> nil) and SameText(Info.Id, FSession.Id) then
+      FreeAndNil(FCollector);
+    Result := True;
+  except
+    on E: Exception do begin
+      Error := E.Message;
+      Result := False;
+    end;
+  end;
 end;
 
 end.

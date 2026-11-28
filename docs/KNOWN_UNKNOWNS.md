@@ -1984,21 +1984,25 @@ fixed.
   place where the two can differ. None on the fixtures or on the 530 MB x86
   image with its MAP (`BreakpointPlanProbe -compare`).
 
-## MCP attach tools answer after 30 s on a running program — OPEN
+## Removing a breakpoint whose traps are still queued kills the debuggee — OPEN
 
-Found 2026-11-28 (profiler plan, increment 7). The engine consumes the attach
-break, so `attach_to_process` on a running program waits out its timer and
-answers `state: running` after about 30 s (measured 30 047 ms). The owner
-decided (2026-11-28) that the attach stops: the program is paused after the
-attach and the tool answers at once with the stop, as the Delphi IDE and
-Visual Studio do. Not built yet; scheduled with increment 8. Documented in
-`MCP_SERVER.md` and `TRAPS.md`.
-
+Found 2026-11-28 (profiler plan, increment 8); a defect of the released
+engine, not caused by that work (the old attach behaviour shows it too).
+Repro, 3 of 3 on x64: attach to `ProfilerSample -wait-debugger -hot`,
+continue, set a breakpoint on `PS_HOT_LINE` while four worker threads spin
+through it, wait for the stop, `remove_all_breakpoints`, then continue or
+detach: the program dies (exit code 1 or `$C0000005`). With the breakpoint
+kept, a detach ends with exit 0. Suspected, not traced: the other threads'
+breakpoint events are queued behind the stop, the record is gone, and they
+are handed to the program as an `int 3` nobody planted. Line probes have
+tombstones for exactly this; deleted breakpoints do not. Scripts in the
+increment's scratch folder: `probe_hot_bp_continue.ps1`,
+`probe_hot_bp_detach.ps1`.
 ## Profiler and code coverage — what the plan still assumes
 
-`PROFILER_COVERAGE_PLAN.md` is built up to its increment 5 (code map, scope,
-routine analysis, the patch map with one-shot line probes); the probes are not
-yet reachable from MCP and no results store exists. Its
+`PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:
+coverage stage 1 over MCP with its whole lifecycle, and the sampling walkers.
+No sampler, no counting probes and no timing runtime exist yet. Its
 table "Assumptions to measure" is the full list, each with the increment that
 settles it. The numbers of each finished increment are in the plan under
 "Verified in increment N", and the format facts in `TD32_FORMAT_NOTES.md` and

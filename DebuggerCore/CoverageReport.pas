@@ -80,6 +80,15 @@ type
     Context: Integer;
   end;
 
+  /// <summary>What a comparison of two sessions shows.</summary>
+  TCoverageDiffOptions = record
+    /// <summary>Files to list; 0 or less for all.</summary>
+    Top: Integer;
+    /// <summary>Only files whose path matches: a wildcard pattern (<c>*</c>,
+    /// <c>?</c>), or a text the path contains.</summary>
+    Filter: string;
+  end;
+
 /// <summary>The kind a summary groups by, from its name.</summary>
 /// <param name="Text">module, unit, file, class or routine; empty is unit.</param>
 /// <param name="Kind">The kind.</param>
@@ -104,9 +113,11 @@ function StoredSessionState(Store: TProfileStore): string;
 function CoverageSessionLine(const Info: TProfileSessionInfo; const State: string;
   const Totals: TCoverageTotals): string;
 
-/// <summary>The line that says what the total of a session is the total OF.</summary>
+/// <summary>The line that says what the total of a session is the total OF:
+/// the reference, by the names of its binaries, or the measured modules.</summary>
+/// <param name="Store">The session's store.</param>
 /// <param name="Totals">The session's totals.</param>
-function CoverageTotalLine(const Totals: TCoverageTotals): string;
+function CoverageTotalLine(Store: TProfileStore; const Totals: TCoverageTotals): string;
 
 /// <summary>Lines and lines covered by module, unit, file, class or routine.</summary>
 /// <param name="Store">The session's store.</param>
@@ -143,6 +154,25 @@ function CoverageAnnotateText(Store: TProfileStore; const Info: TProfileSessionI
 /// <param name="State">Its state, lowercase.</param>
 function ProfileReportText(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string): string;
 
+/// <summary>The lines that ran in one session and not in the other, file by
+/// file. Lines are matched by source identity (the store's key of a source
+/// file) and line number, so the two sessions may hold different executables.</summary>
+/// <param name="StoreA">The first session's store.</param>
+/// <param name="InfoA">The first session.</param>
+/// <param name="StateA">Its state, lowercase.</param>
+/// <param name="StoreB">The second session's store.</param>
+/// <param name="InfoB">The second session.</param>
+/// <param name="StateB">Its state, lowercase.</param>
+/// <param name="Options">Files to list, filter.</param>
+function CoverageDiffText(StoreA: TProfileStore; const InfoA: TProfileSessionInfo; const StateA: string;
+  StoreB: TProfileStore; const InfoB: TProfileSessionInfo; const StateB: string;
+  const Options: TCoverageDiffOptions): string;
+
+/// <summary>The archives of a session, newest first.</summary>
+/// <param name="Info">The session.</param>
+/// <param name="Archives">Its archives.</param>
+function ProfileArchivesText(const Info: TProfileSessionInfo; const Archives: TArray<TProfileArchiveInfo>): string;
+
 /// <summary>The stored sessions, newest first.</summary>
 /// <param name="Registry">The sessions root.</param>
 /// <param name="MaxRows">Sessions to list; 0 or less for 20.</param>
@@ -161,6 +191,8 @@ uses
 const
   EOL = #13#10;
   DEFAULT_SESSION_ROWS = 20;
+  DEFAULT_DIFF_FILES   = 20;
+  REFERENCE_NAMES_SHOWN = 3;
   REPORT_TOP_ROWS = 10;
   REPORT_NOTICES  = 10;
   KIND_NAMES: array[TCoverageSummaryKind] of string = ('module', 'unit', 'file', 'class', 'routine');
@@ -187,31 +219,24 @@ begin
     Result := Result + '+';
 end;
 
-function ProcessIsAlive(Pid: Cardinal): Boolean;
-begin
-  if Pid = 0 then
-    Exit(False);
-  var Handle := OpenProcess(SYNCHRONIZE, False, Pid);
-  // A process this one may not open exists.
-  if Handle = 0 then
-    Exit(GetLastError = ERROR_ACCESS_DENIED);
-  try
-    Result := WaitForSingleObject(Handle, 0) = WAIT_TIMEOUT;
-  finally
-    CloseHandle(Handle);
-  end;
-end;
-
 function StoredSessionState(Store: TProfileStore): string;
 begin
   Result := Store.Session.State.ToLower;
   if Result <> 'collecting' then
     Exit;
-  var Runs := Store.Runs;
-  if Length(Runs) = 0 then
-    Exit;
-  var Last := Runs[High(Runs)];
-  if SameText(Last.State, 'Collecting') and not ProcessIsAlive(Last.ServerPid) then
+  // A session holds the runs of several server processes, and several can
+  // collect at once: it is collecting while one of them is alive, and
+  // abandoned when every run left "collecting" was written by a process that
+  // is gone.
+  var Unfinished := 0;
+  for var Run in Store.Runs do begin
+    if not SameText(Run.State, 'Collecting') then
+      Continue;
+    Inc(Unfinished);
+    if ProfileProcessIsAlive(Run.ServerPid) then
+      Exit;
+  end;
+  if Unfinished > 0 then
     Result := 'abandoned';
 end;
 
@@ -251,13 +276,33 @@ begin
     Result := Result + Format(' name="%s"', [Info.Name]);
 end;
 
-function CoverageTotalLine(const Totals: TCoverageTotals): string;
+// The binaries of a reference by file name: "A.bpl + B.bpl", and how many
+// more past the third.
+function ReferenceNames(Store: TProfileStore): string;
 begin
-  if Totals.HasReference then
-    Exit('total = the lines of the reference binaries, plus lines of their source files found only in ' +
-      'measured modules');
-  Result := 'total = lines with code in scope found in the measured modules (no reference: code that no ' +
-    'measured module links is not in the total)';
+  Result := '';
+  var All := Store.References;
+  for var I := 0 to High(All) do begin
+    if I = REFERENCE_NAMES_SHOWN then begin
+      Result := Result + Format(' + %d more', [Length(All) - I]);
+      Break;
+    end;
+    if I > 0 then
+      Result := Result + ' + ';
+    Result := Result + All[I].ModuleName;
+  end;
+end;
+
+function CoverageTotalLine(Store: TProfileStore; const Totals: TCoverageTotals): string;
+begin
+  if not Totals.HasReference then
+    Exit('total = lines with code in scope found in the measured modules (no reference: code that no ' +
+      'measured module links is not in the total)');
+  Result := 'total = lines with code in the reference ' + ReferenceNames(Store);
+  if Totals.MeasuredOnlyLines > 0 then
+    Result := Result + Format(', plus %d line(s) found only in the measured modules', [Totals.MeasuredOnlyLines])
+  else
+    Result := Result + ' (code that no measured module links counts as not run)';
 end;
 
 function HitsLegend(const Totals: TCoverageTotals): string;
@@ -267,9 +312,10 @@ begin
   Result := 'hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage';
 end;
 
-function Header(const Info: TProfileSessionInfo; const State: string; const Totals: TCoverageTotals): string;
+function Header(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string;
+  const Totals: TCoverageTotals): string;
 begin
-  Result := CoverageSessionLine(Info, State, Totals) + EOL + CoverageTotalLine(Totals) + EOL +
+  Result := CoverageSessionLine(Info, State, Totals) + EOL + CoverageTotalLine(Store, Totals) + EOL +
     HitsLegend(Totals) + EOL;
 end;
 
@@ -343,7 +389,7 @@ begin
           end));
     end;
 
-    Text.Append(Header(Info, State, Totals));
+    Text.Append(Header(Store, Info, State, Totals));
     var Shown := Rows.Count;
     if (Options.Top > 0) and (Options.Top < Shown) then
       Shown := Options.Top;
@@ -655,7 +701,7 @@ begin
   try
     var Routines, UncoveredLines, LinesSeen: Integer;
     List.Count(Routines, UncoveredLines, LinesSeen);
-    Text.Append(Header(Info, State, Totals));
+    Text.Append(Header(Store, Info, State, Totals));
     Text.AppendFormat('uncovered: %d line(s) in %d routine(s), of %d routine(s) with %d line(s) of code in%s',
       [UncoveredLines, Routines, List.Groups.Count, LinesSeen, Narrowed]).Append(EOL);
     if List.Groups.Count = 0 then
@@ -841,6 +887,22 @@ begin
   end;
 end;
 
+// The binaries that fix the total, when the session has a reference.
+procedure AppendReference(Text: TStringBuilder; Store: TProfileStore; const Totals: TCoverageTotals);
+begin
+  var All := Store.References;
+  if Length(All) = 0 then
+    Exit;
+  Text.Append(EOL).AppendFormat('reference (%d line(s) of the total; %d more found only in the measured modules):',
+    [Totals.ReferenceLines, Totals.MeasuredOnlyLines]).Append(EOL);
+  for var Item in All do begin
+    var Line := Format('  %s lines=%d formats=%s read=%s', [Item.Path, Item.Lines, Item.Formats, Item.ReadUtc]);
+    if Item.StaleFiles > 0 then
+      Line := Line + Format(' stale-files=%d (see the notices)', [Item.StaleFiles]);
+    Text.Append(Line).Append(EOL);
+  end;
+end;
+
 // A table of a summary without its own header: the first Top rows.
 procedure AppendSummaryRows(Text: TStringBuilder; const Rows: TArray<TCoverageSummaryRow>; Top: Integer;
   const NameColumn: string);
@@ -877,12 +939,13 @@ begin
     var Row := Store.Session;
     if Row.Error <> '' then
       Text.AppendFormat('error: %s', [Row.Error]).Append(EOL);
-    Text.Append(CoverageTotalLine(Totals)).Append(EOL);
+    Text.Append(CoverageTotalLine(Store, Totals)).Append(EOL);
     Text.Append(HitsLegend(Totals)).Append(EOL);
     Text.AppendFormat('lines=%d covered=%d (%s)  routines=%d covered=%d  files=%d covered=%d',
       [Totals.Lines, Totals.LinesCovered, PercentText(Totals.LinesCovered, Totals.Lines), Totals.Methods,
        Totals.MethodsCovered, Totals.Files, Totals.FilesCovered]).Append(EOL);
     AppendRuns(Text, Store);
+    AppendReference(Text, Store, Totals);
     Text.Append(EOL).Append('modules:').Append(EOL);
     AppendSummaryRows(Text, Store.Summary(TCoverageSummaryKind.cskModule), MaxInt, 'module');
     var Units := Store.Summary(TCoverageSummaryKind.cskUnit);
@@ -890,6 +953,212 @@ begin
       [Min(REPORT_TOP_ROWS, Length(Units)), Length(Units)]).Append(EOL);
     AppendSummaryRows(Text, Units, REPORT_TOP_ROWS, 'unit');
     AppendNotices(Text, Store);
+    Result := Text.ToString.TrimRight;
+  finally
+    Text.Free;
+  end;
+end;
+
+type
+  // One source file of a comparison: what ran in each session.
+  TDiffFile = class
+    Path:    string;
+    InA:     Boolean;
+    InB:     Boolean;
+    Code:    TDictionary<Integer, Boolean>;   // lines with code in either session
+    RanA:    TDictionary<Integer, Boolean>;
+    RanB:    TDictionary<Integer, Boolean>;
+    OnlyA:   TList<Integer>;
+    OnlyB:   TList<Integer>;
+    Both:    Integer;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Take(Store: TProfileStore; const SourceFile: TStoreSourceFile; IsA: Boolean);
+    procedure Compare;
+    // The lines with code that are NOT in a list: what breaks its ranges.
+    function Breakers(List: TList<Integer>): TArray<Integer>;
+  end;
+
+constructor TDiffFile.Create;
+begin
+  inherited Create;
+  Code  := TDictionary<Integer, Boolean>.Create;
+  RanA  := TDictionary<Integer, Boolean>.Create;
+  RanB  := TDictionary<Integer, Boolean>.Create;
+  OnlyA := TList<Integer>.Create;
+  OnlyB := TList<Integer>.Create;
+end;
+
+destructor TDiffFile.Destroy;
+begin
+  OnlyB.Free;
+  OnlyA.Free;
+  RanB.Free;
+  RanA.Free;
+  Code.Free;
+  inherited;
+end;
+
+procedure TDiffFile.Take(Store: TProfileStore; const SourceFile: TStoreSourceFile; IsA: Boolean);
+begin
+  if Path = '' then
+    Path := SourceFile.DisplayPath;
+  var Ran := RanB;
+  if IsA then begin
+    InA := True;
+    Ran := RanA;
+  end else
+    InB := True;
+  for var Line in Store.LinesOfFile(SourceFile.Id) do begin
+    Code.AddOrSetValue(Line.Line, True);
+    if Line.Hits > 0 then
+      Ran.AddOrSetValue(Line.Line, True);
+  end;
+end;
+
+procedure TDiffFile.Compare;
+begin
+  for var Line in RanA.Keys do
+    if RanB.ContainsKey(Line) then
+      Inc(Both)
+    else
+      OnlyA.Add(Line);
+  for var Line in RanB.Keys do
+    if not RanA.ContainsKey(Line) then
+      OnlyB.Add(Line);
+  OnlyA.Sort;
+  OnlyB.Sort;
+end;
+
+function TDiffFile.Breakers(List: TList<Integer>): TArray<Integer>;
+begin
+  var Listed := TDictionary<Integer, Boolean>.Create;
+  try
+    for var Line in List do
+      Listed.AddOrSetValue(Line, True);
+    Result := nil;
+    for var Line in Code.Keys do
+      if not Listed.ContainsKey(Line) then
+        Result := Result + [Line];
+    TArray.Sort<Integer>(Result);
+  finally
+    Listed.Free;
+  end;
+end;
+
+// One line of a comparison's header: a session and its totals.
+function DiffSessionLine(const Letter: string; Store: TProfileStore; const Info: TProfileSessionInfo;
+  const State: string): string;
+begin
+  var Totals := Store.Totals;
+  Result := Format('%s %s lines=%d covered=%d (%s)', [Letter, CoverageSessionLine(Info, State, Totals), Totals.Lines,
+    Totals.LinesCovered, PercentText(Totals.LinesCovered, Totals.Lines)]);
+end;
+
+function CoverageDiffText(StoreA: TProfileStore; const InfoA: TProfileSessionInfo; const StateA: string;
+  StoreB: TProfileStore; const InfoB: TProfileSessionInfo; const StateB: string;
+  const Options: TCoverageDiffOptions): string;
+begin
+  var Files := TObjectDictionary<string, TDiffFile>.Create([doOwnsValues]);
+  var Differing := TList<TDiffFile>.Create;
+  var Text := TStringBuilder.Create;
+  try
+    // A source file is the same file in both sessions when the store gave it
+    // the same identity: the resolved path, else the recorded one, else the name.
+    for var Pass := 0 to 1 do begin
+      var Store := StoreA;
+      if Pass = 1 then
+        Store := StoreB;
+      for var SourceFile in Store.SourceFiles do begin
+        var Entry: TDiffFile;
+        if not Files.TryGetValue(SourceFile.Identity, Entry) then begin
+          Entry := TDiffFile.Create;
+          Files.Add(SourceFile.Identity, Entry);
+        end;
+        Entry.Take(Store, SourceFile, Pass = 0);
+      end;
+    end;
+    var OnlyA := 0;
+    var OnlyB := 0;
+    var Both := 0;
+    var FilesA := 0;
+    var FilesB := 0;
+    for var Entry in Files.Values do begin
+      Entry.Compare;
+      Inc(OnlyA, Entry.OnlyA.Count);
+      Inc(OnlyB, Entry.OnlyB.Count);
+      Inc(Both, Entry.Both);
+      if Entry.OnlyA.Count > 0 then
+        Inc(FilesA);
+      if Entry.OnlyB.Count > 0 then
+        Inc(FilesB);
+      if (Entry.OnlyA.Count + Entry.OnlyB.Count > 0) and NameMatches(Options.Filter, Entry.Path) then
+        Differing.Add(Entry);
+    end;
+    Differing.Sort(TComparer<TDiffFile>.Construct(
+      function(const Left, Right: TDiffFile): Integer
+      begin
+        Result := CompareValue(Right.OnlyA.Count + Right.OnlyB.Count, Left.OnlyA.Count + Left.OnlyB.Count);
+        if Result = 0 then
+          Result := CompareText(Left.Path, Right.Path);
+      end));
+
+    Text.Append(DiffSessionLine('A', StoreA, InfoA, StateA)).Append(EOL);
+    Text.Append(DiffSessionLine('B', StoreB, InfoB, StateB)).Append(EOL);
+    Text.Append('lines are matched by source file and line number; "only A" = ran in A and did not run in B ' +
+      '(or B has no code there); line coverage, not branch coverage').Append(EOL);
+    Text.AppendFormat('only A: %d line(s) in %d file(s); only B: %d line(s) in %d file(s); ran in both: %d line(s)',
+      [OnlyA, FilesA, OnlyB, FilesB, Both]).Append(EOL);
+    if Differing.Count = 0 then begin
+      if OnlyA + OnlyB = 0 then
+        Text.Append('(the same lines ran in both sessions)')
+      else
+        Text.AppendFormat('(no differing file matches "%s")', [Options.Filter.Trim]);
+      Exit(Text.ToString.TrimRight);
+    end;
+    var Limit := Options.Top;
+    if Limit <= 0 then
+      Limit := Differing.Count;
+    var Note := 'most differing lines first';
+    if Options.Filter.Trim <> '' then
+      Note := Note + Format('; filter "%s"', [Options.Filter.Trim]);
+    if Limit < Differing.Count then
+      Note := Note + Format('; %d of %d files', [Limit, Differing.Count]);
+    Text.AppendFormat('%7s %7s  %s  (%s)', ['only A', 'only B', 'file, then the lines', Note]).Append(EOL);
+    for var I := 0 to Min(Limit, Differing.Count) - 1 do begin
+      var Entry := Differing[I];
+      var Shown := Entry.Path;
+      if not Entry.InB then
+        Shown := Shown + '  (B does not hold this file)'
+      else if not Entry.InA then
+        Shown := Shown + '  (A does not hold this file)';
+      Text.AppendFormat('%7d %7d  %s', [Entry.OnlyA.Count, Entry.OnlyB.Count, Shown]).Append(EOL);
+      if Entry.OnlyA.Count > 0 then
+        Text.AppendFormat('%17sA: %s', ['', RangesText(Entry.OnlyA, Entry.Breakers(Entry.OnlyA))]).Append(EOL);
+      if Entry.OnlyB.Count > 0 then
+        Text.AppendFormat('%17sB: %s', ['', RangesText(Entry.OnlyB, Entry.Breakers(Entry.OnlyB))]).Append(EOL);
+    end;
+    Result := Text.ToString.TrimRight;
+  finally
+    Text.Free;
+    Differing.Free;
+    Files.Free;
+  end;
+end;
+
+function ProfileArchivesText(const Info: TProfileSessionInfo; const Archives: TArray<TProfileArchiveInfo>): string;
+begin
+  if Length(Archives) = 0 then
+    Exit(Format('No archives of session %s. profile_archive keeps a copy of its results under a name.', [Info.Id]));
+  var Text := TStringBuilder.Create;
+  try
+    Text.AppendFormat('archives of session %s: %d, newest first (pass a database path as sessionId to read one)',
+      [Info.Id, Length(Archives)]).Append(EOL);
+    Text.AppendFormat('%-24s  %s', ['created (UTC)', 'name, then the database']).Append(EOL);
+    for var Archive in Archives do begin
+      Text.AppendFormat('%-24s  %s', [Archive.CreatedUtc, Archive.Name]).Append(EOL);
+      Text.AppendFormat('%-24s  %s', ['', Archive.DatabasePath]).Append(EOL);
+    end;
     Result := Text.ToString.TrimRight;
   finally
     Text.Free;

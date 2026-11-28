@@ -254,6 +254,23 @@ type
     Notices: TArray<TStoreNotice>;
   end;
 
+  /// <summary>One binary of the reference, as the store holds it.</summary>
+  TStoreReference = record
+    /// <summary>Where the binary was read from.</summary>
+    Path: string;
+    /// <summary>Its file name.</summary>
+    ModuleName: string;
+    /// <summary>Source lines (file, line) it contributed when it was read.</summary>
+    Lines: Integer;
+    /// <summary>Source files that had changed since it was built, or whose
+    /// line records did not fit them.</summary>
+    StaleFiles: Integer;
+    /// <summary>The debug-information formats its line records came from.</summary>
+    Formats: string;
+    /// <summary>When it was read; ISO 8601, UTC.</summary>
+    ReadUtc: string;
+  end;
+
   /// <summary>Totals of a coverage session.</summary>
   TCoverageTotals = record
     /// <summary>Distinct source lines (file, line) with code.</summary>
@@ -499,6 +516,13 @@ type
       const Counts: TArray<Int64> = nil): TStoreHitResult;
     /// <summary>Forgets every hit; the lines, the routines and the reference stay.</summary>
     procedure ClearHits;
+    /// <summary>Forgets what ONE run added, and lets that run add it again:
+    /// the hits of earlier runs stay. In a session with one run this is
+    /// <c>ClearHits</c>.</summary>
+    /// <param name="RunId">The run.</param>
+    /// <param name="Modules">The registrations of the modules the run wrote
+    /// hits through; nil entries are skipped.</param>
+    procedure ClearRunHits(RunId: Int64; const Modules: TArray<TStoreModule>);
     /// <summary>Records when the results were refreshed.</summary>
     /// <param name="Kind">snapshot, final or clear.</param>
     /// <param name="Events">Hits written.</param>
@@ -520,6 +544,9 @@ type
       const Selected: TArray<Cardinal>): TStoreReferenceResult;
     /// <summary>Whether a reference fixes the total.</summary>
     function HasReference: Boolean;
+    /// <summary>The binaries of the reference, in the order they were first
+    /// added; a binary added again is listed once, as it was read last.</summary>
+    function References: TArray<TStoreReference>;
     /// <summary>The source files of the reference, as a scope's reference set
     /// takes them: the resolved path, or the bare name of a file that was not
     /// found.</summary>
@@ -585,6 +612,12 @@ function ProfileNativeSchemaSql: string;
 
 /// <summary>The current time, UTC, ISO 8601 with milliseconds.</summary>
 function ProfileUtcNow: string;
+
+/// <summary>Whether a process exists: the server that wrote a run, for a run
+/// the store still says is collecting.</summary>
+/// <param name="Pid">The process id; 0 answers False.</param>
+/// <returns>True for a live process, and for one this process may not open.</returns>
+function ProfileProcessIsAlive(Pid: Cardinal): Boolean;
 
 implementation
 
@@ -884,6 +917,21 @@ end;
 function ProfileUtcNow: string;
 begin
   Result := DateToISO8601(TTimeZone.Local.ToUniversalTime(Now), True);
+end;
+
+function ProfileProcessIsAlive(Pid: Cardinal): Boolean;
+begin
+  if Pid = 0 then
+    Exit(False);
+  var Handle := OpenProcess(SYNCHRONIZE, False, Pid);
+  // A process this one may not open exists.
+  if Handle = 0 then
+    Exit(GetLastError = ERROR_ACCESS_DENIED);
+  try
+    Result := WaitForSingleObject(Handle, 0) = WAIT_TIMEOUT;
+  finally
+    CloseHandle(Handle);
+  end;
 end;
 
 function UtcText(Value: TDateTime): string;
@@ -2424,6 +2472,175 @@ begin
   end;
 end;
 
+procedure TProfileStore.ClearRunHits(RunId: Int64; const Modules: TArray<TStoreModule>);
+var
+  Deltas: TDictionary<TLineKey, Int64>;
+  Calls:  TDictionary<Int64, Int64>;
+
+  function KeyAt(Module: TStoreModule; Index: Integer): TLineKey;
+  begin
+    Result.FileId   := Module.FFileIds[Index];
+    Result.Line     := Module.FLines[Index];
+    Result.MethodId := Module.FMethodIds[Index];
+  end;
+
+  // What the run added through one module, address by address; then the
+  // module's own rows without it.
+  procedure ClearModule(Module: TStoreModule);
+  begin
+    var Touched := TDictionary<TLineKey, Boolean>.Create;
+    var StillRan := TDictionary<Cardinal, Boolean>.Create;
+    var Ran := TDictionary<TLineKey, Integer>.Create;
+    try
+      var Added := FDb.Prepare('SELECT rva, last_run_hits FROM coverage_hit WHERE module_id = :module AND ' +
+        'last_run_id = :run AND last_run_hits > 0');
+      try
+        Added.BindInt64(':module', Module.ModuleId);
+        Added.BindInt64(':run', RunId);
+        while Added.Step do begin
+          var Index := Module.IndexOf(Cardinal(Added.ColumnInt64(0)));
+          if Index < 0 then
+            Continue;
+          var Delta := Added.ColumnInt64(1);
+          var Key := KeyAt(Module, Index);
+          var Sum: Int64 := 0;
+          Deltas.TryGetValue(Key, Sum);
+          Deltas.AddOrSetValue(Key, Sum + Delta);
+          Touched.AddOrSetValue(Key, True);
+          if not Module.FIsEntry[Index] then
+            Continue;
+          Sum := 0;
+          Calls.TryGetValue(Key.MethodId, Sum);
+          Calls.AddOrSetValue(Key.MethodId, Sum + Delta);
+        end;
+      finally
+        Added.Free;
+      end;
+      if Touched.Count = 0 then
+        Exit;
+
+      var Forget := FDb.Prepare('UPDATE coverage_hit SET hits = hits - last_run_hits, last_run_hits = 0, ' +
+        'last_run_id = 0 WHERE module_id = :module AND last_run_id = :run');
+      try
+        Forget.BindInt64(':module', Module.ModuleId);
+        Forget.BindInt64(':run', RunId);
+        Forget.Execute;
+      finally
+        Forget.Free;
+      end;
+      var Drop := FDb.Prepare('DELETE FROM coverage_hit WHERE module_id = :module AND hits <= 0');
+      try
+        Drop.BindInt64(':module', Module.ModuleId);
+        Drop.Execute;
+      finally
+        Drop.Free;
+      end;
+
+      // How many records of each touched line still ran in this module.
+      var Left := FDb.Prepare('SELECT rva FROM coverage_hit WHERE module_id = :module');
+      try
+        Left.BindInt64(':module', Module.ModuleId);
+        while Left.Step do
+          StillRan.AddOrSetValue(Cardinal(Left.ColumnInt64(0)), True);
+      finally
+        Left.Free;
+      end;
+      for var I := 0 to High(Module.FRvas) do begin
+        var Key := KeyAt(Module, I);
+        if not Touched.ContainsKey(Key) then
+          Continue;
+        var Count := 0;
+        Ran.TryGetValue(Key, Count);
+        if StillRan.ContainsKey(Module.FRvas[I]) then
+          Inc(Count);
+        Ran.AddOrSetValue(Key, Count);
+      end;
+      var ModuleLine := FDb.Prepare('UPDATE module_line SET records_ran = :ran WHERE module_id = :module AND ' +
+        'source_file_id = :file AND line = :line AND method_id = :method');
+      try
+        for var Pair in InKeyOrder<Integer>(Ran) do begin
+          ModuleLine.BindInt64(':ran', Pair.Value);
+          ModuleLine.BindInt64(':module', Module.ModuleId);
+          ModuleLine.BindInt64(':file', Pair.Key.FileId);
+          ModuleLine.BindInt64(':line', Pair.Key.Line);
+          ModuleLine.BindInt64(':method', Pair.Key.MethodId);
+          ModuleLine.Execute;
+        end;
+      finally
+        ModuleLine.Free;
+      end;
+    finally
+      Ran.Free;
+      StillRan.Free;
+      Touched.Free;
+    end;
+  end;
+
+  // The aggregates every query reads, without what the run had added.
+  procedure WriteLinesAndCalls;
+  begin
+    var Line := FDb.Prepare('UPDATE coverage_line SET hits = MAX(hits - :delta, 0), records_ran = (SELECT ' +
+      'COALESCE(MAX(ml.records_ran), 0) FROM module_line ml WHERE ml.source_file_id = :file AND ml.line = :line ' +
+      'AND ml.method_id = :method) WHERE source_file_id = :file AND line = :line AND method_id = :method');
+    try
+      for var Pair in InKeyOrder<Int64>(Deltas) do begin
+        Line.BindInt64(':delta', Pair.Value);
+        Line.BindInt64(':file', Pair.Key.FileId);
+        Line.BindInt64(':line', Pair.Key.Line);
+        Line.BindInt64(':method', Pair.Key.MethodId);
+        Line.Execute;
+      end;
+    finally
+      Line.Free;
+    end;
+    var Entry := FDb.Prepare('UPDATE coverage_method SET calls = MAX(calls - :delta, 0) WHERE method_id = :id');
+    try
+      for var Pair in Calls do begin
+        Entry.BindInt64(':delta', Pair.Value);
+        Entry.BindInt64(':id', Pair.Key);
+        Entry.Execute;
+      end;
+    finally
+      Entry.Free;
+    end;
+  end;
+
+begin
+  RequireWritable;
+  // The only run: everything the session holds is this run's.
+  if FDb.ScalarInt64('SELECT COUNT(*) FROM run') <= 1 then begin
+    ClearHits;
+    Exit;
+  end;
+  Deltas := TDictionary<TLineKey, Int64>.Create;
+  Calls := TDictionary<Int64, Int64>.Create;
+  var Methods := TDictionary<Int64, Boolean>.Create;
+  var Files := TDictionary<Int64, Boolean>.Create;
+  try
+    FDb.BeginImmediate;
+    try
+      for var Module in Modules do
+        if Module <> nil then
+          ClearModule(Module);
+      WriteLinesAndCalls;
+      for var Key in Deltas.Keys do begin
+        Methods.AddOrSetValue(Key.MethodId, True);
+        Files.AddOrSetValue(Key.FileId, True);
+      end;
+      RecomputeSummaries(Methods.Keys.ToArray, Files.Keys.ToArray);
+      FDb.Commit;
+    except
+      FDb.Rollback;
+      raise;
+    end;
+  finally
+    Files.Free;
+    Methods.Free;
+    Calls.Free;
+    Deltas.Free;
+  end;
+end;
+
 function TProfileStore.AddSegment(const Kind: string; Events: Int64; const Note: string): Int64;
 begin
   RequireWritable;
@@ -2444,6 +2661,37 @@ end;
 function TProfileStore.HasReference: Boolean;
 begin
   Result := FDb.ScalarInt64('SELECT COUNT(*) FROM reference') > 0;
+end;
+
+function TProfileStore.References: TArray<TStoreReference>;
+begin
+  var List := TList<TStoreReference>.Create;
+  var Query := FDb.Prepare('SELECT r.path, m.name, r.lines, r.stale_files, r.symbol_format, r.read_utc ' +
+    'FROM reference r JOIN module m ON m.id = r.module_id ORDER BY r.id');
+  try
+    while Query.Step do begin
+      var Item := Default(TStoreReference);
+      Item.Path       := Query.ColumnText(0);
+      Item.ModuleName := Query.ColumnText(1);
+      Item.Lines      := Integer(Query.ColumnInt64(2));
+      Item.StaleFiles := Integer(Query.ColumnInt64(3));
+      Item.Formats    := Query.ColumnText(4);
+      Item.ReadUtc    := Query.ColumnText(5);
+      // Read again: the later reading stands in the first one's place.
+      var Known := -1;
+      for var I := 0 to List.Count - 1 do
+        if SameText(List[I].Path, Item.Path) then
+          Known := I;
+      if Known >= 0 then
+        List[Known] := Item
+      else
+        List.Add(Item);
+    end;
+    Result := List.ToArray;
+  finally
+    Query.Free;
+    List.Free;
+  end;
 end;
 
 function TProfileStore.ReferenceFiles: TArray<string>;
