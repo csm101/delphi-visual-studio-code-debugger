@@ -174,8 +174,16 @@ rem debug info; built here too so `build_target.bat` alone leaves every test
 rem debuggee present.
 call "%~dp0..\DevTools\build_exc_fixture.bat"
 set EXCFIX_ERR=%errorlevel%
+rem Sampling-walker fixture: call chains the tests know by heart (recursion,
+rem leaves without a frame, finally and except, callbacks from the RTL and the
+rem OS, threads parked in the kernel, an area single-stepped through) and a
+rem thread that never stops running. Both bitnesses, by its own script so that
+rem it can be rebuilt alone; separate target for the usual reason.
+call "%~dp0build_samplewalk_fixture.bat"
+set SWSAMPLE_ERR=%errorlevel%
 if not "%TT_ERR%"=="0" exit /b %TT_ERR%
 if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
+if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
 if not "%DLL_ERR%"=="0" exit /b %DLL_ERR%
 if not "%EXE_ERR%"=="0" exit /b %EXE_ERR%
 if not "%TDS_ERR%"=="0" exit /b %TDS_ERR%

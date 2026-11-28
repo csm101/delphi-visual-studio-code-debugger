@@ -79,7 +79,9 @@ uses
   FixtureQuietTests in 'FixtureQuietTests.pas',
   CodePatchMap    in '..\DebuggerCore\CodePatchMap.pas',
   LineProbes      in '..\DebuggerCore\LineProbes.pas',
-  CodePatchTests  in 'CodePatchTests.pas';
+  CodePatchTests  in 'CodePatchTests.pas',
+  SampleWalk      in '..\DebuggerCore\SampleWalk.pas',
+  SampleWalkTests in 'SampleWalkTests.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because

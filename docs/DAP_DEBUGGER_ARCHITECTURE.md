@@ -3707,6 +3707,265 @@ adding coverage lowers unknowns without raising broken spans, whereas a WRONG
 length desynchronises and raises them — which is how the VEX work was confirmed
 (6 528 → 6 502 broken).
 
+## Sampling walkers
+
+`DebuggerCore\SampleWalk.pas` (`PROFILER_COVERAGE_PLAN.md`, increment 12). The
+walk described above answers "where is this thread" once per stop and may take a
+millisecond. A sampler asks a thousand times a second, of a thread it has
+suspended for that purpose only, so it has walkers of its own: no dbghelp, no
+symbol provider, nothing that belongs to the pump thread. They are built and
+proven; nothing in the engine calls them yet (the sampler is increment 13).
+
+| piece | what it is |
+|---|---|
+| `TSampleModuleTable` | the modules of one target (base, size) and everything read of them: the function table and pages of unwind information and code (x64), pages of code and one plan per address (x86). `Walk` turns registers and a copied stack into return addresses |
+| `TStackSampler` | one sample: suspend, context, one read of the stack, resume, walk. Needs a process handle, a thread handle and a table, and no debugger |
+| `IStackSampleTarget` | what the engine hands a sampler: the process handle, the bitness, the modules and threads known now, the program's bytes under breakpoints and code patches, and `ReferenceWalk` (the stop-time walk as raw addresses: the oracle). `TWinDebugger` implements it; callers reach it with `Supports` |
+| `TSampleRegisters`, `TSampleStack`, `TSampleWalk` | the seed of a walk, the copy it runs over, and how it ended (`sweBottom`, `sweMaxFrames`, `sweStackCopyEnd`, `sweStackRange`, `sweUnknownCode`, `sweBadUnwindData`, `sweBrokenChain`) |
+
+Frames come back as raw virtual addresses, the program counter first. Naming
+them is not part of a sample.
+
+### A sample
+
+`TStackSampler.Capture` suspends the thread, reads `CONTEXT_CONTROL` and
+`CONTEXT_INTEGER` (x64: the unwind needs every non-volatile register) or the
+WOW64 control registers, copies the stack from the stack pointer to the stack
+base or `StackCopyBytes` (64 KB by default) with one `ReadProcessMemory`, and
+resumes. Reading the context is also what waits for the suspension to take
+hold. The walk then runs on the copy, with the thread running again.
+
+The bounds of a thread's stack come from its TEB (`StackBase`,
+`DeallocationStack`; the 32-bit TEB at `TEB64 + $2000` for a WOW64 thread,
+checked against its own `Self` field) and are read once per thread
+(`DescribeThread`). A stack pointer outside them discards the sample
+(`smoSpOutsideStack`, counted in `Discarded`).
+
+### x64: the system's unwind, over a copy
+
+A frame is unwound as `RtlVirtualUnwind` does it (`EH_FORMAT_NOTES.md`, "what
+the system unwinder reads at a return address" and "What a walker has to
+implement"):
+
+1. the function entry of the frame's address, by binary search in the module's
+   `.pdata` (`RUNTIME_FUNCTION_INDIRECT` followed); none means a leaf, return
+   address at `[RSP]`;
+2. the epilogue test on the code at the frame's address -- an optional
+   `add rsp, imm` or `lea rsp, [frame register + disp]`, any number of `pop`,
+   then a `ret`, or a `jmp` that leaves the function (to another function, or
+   to the function's own first instruction; a jump into another fragment of
+   the same function does not count). In an epilogue the rest of it is run:
+   the adjustment, the pops, the return;
+3. otherwise the unwind codes, only those whose instruction has run when the
+   address is inside the prologue: `UWOP_PUSH_NONVOL`, `UWOP_ALLOC_SMALL` /
+   `_LARGE`, `UWOP_SET_FPREG`, `UWOP_SAVE_NONVOL` / `_FAR` (relative to the
+   established frame), `UWOP_PUSH_MACHFRAME`; the XMM saves are skipped, and
+   so are the epilogue descriptors of a version 2 `UNWIND_INFO`;
+4. chained unwind information, to its end.
+
+Code of no module (a thunk built at run time) is a leaf once; twice in a row
+ends the walk (`sweUnknownCode`). A caller's stack pointer must lie above its
+callee's unless a machine frame was crossed.
+
+### x86: a frame is unwound from its code
+
+There is no unwind information, and the saved-EBP chain alone drops frames: a
+routine that has not set its frame up yet, has already taken it down, or never
+has one leaves EBP pointing at an ancestor's frame, and the chain then skips
+that routine's caller. dcc32 gives no frame to a routine without locals and
+stack parameters even with optimization off, so this is not a matter of
+`System.Move` only: in the fixture the main block's frame is lost behind every
+`procedure` that just calls another.
+
+So each frame is unwound from its code. From the frame's address (the program
+counter for the top frame, a return address for the others -- both instruction
+boundaries) the instructions are followed forward to the routine's `ret`:
+straight on past calls and conditional jumps, through unconditional ones and
+`jmp [import]`; when that way ends without a `ret` (a loop, an indirect jump)
+the taken side of the conditional jumps met so far is tried, last first, no
+instruction twice. On the way the effect on ESP and EBP is counted: `push`,
+`pop`, `add`/`sub`/`lea esp`, `mov esp, ebp`, `leave`, `pop ebp`, `popad`,
+`ret imm16`. At the `ret` that gives a **plan**: where the return address is
+(a distance from ESP, or from EBP once the code has loaded ESP from it), how
+many bytes of arguments the `ret` removes, and what EBP holds after the return
+(unchanged, or the word at a known slot). The caller's frame is then (return
+address, slot + 4 + removed bytes, that EBP).
+
+- A direct call on the way, or one through an import slot, moves ESP by what
+  the `ret` of its callee removes (`RetPopOf`, kept per address). A call
+  through a register or an object has an unknown effect: the path is
+  *uncertain*, the other ways to a `ret` are then followed too, and the plan
+  keeps up to three candidate slots, certain ones first.
+- `push ebp; mov ebp, esp` ahead on the path means the frame is not set up
+  yet: the return address is on top of the stack as it stands.
+- dcc32 leaves a `finally` block with `pop eax; jmp eax`; the path continues
+  at the continuation behind the two jumps of the handler stub
+  (`EH_FORMAT_NOTES.md`).
+- **What a plan names is checked on the stack before it is believed**: the
+  slot must lie in the frame (not below its stack pointer) and hold an address
+  in an executable section of a known module that follows a `call` (the bytes
+  in front of it, in all seven encodings of a near call). The check reads
+  backwards, so it is a filter and not a proof; it is applied to the one slot
+  the code named, never to search a stack.
+- When the path cannot be followed or no candidate passes, the frame falls
+  back on its saved-EBP link (`[EBP+4]`, `[EBP]`), with EBP at or above the
+  stack pointer, 4-byte aligned, within 1 MB, and the return address in
+  executable code of a module. `TSampleWalk.FramesByCode` and `FramesByChain`
+  count the two; `TopRule` says how frame 1 was found.
+
+A plan depends on the code alone, so it is kept per address: a warm walk is one
+dictionary lookup and three or four reads of the copy per frame.
+
+### What is read, and when
+
+The function table of an x64 module is read once, whole, on the first address
+seen in the module. Everything else -- headers, unwind information, code -- is
+read a page (4 KB) at a time through the table's read procedure and kept for as
+long as the module stays in the table; a page that cannot be read is remembered
+as such. A warm walk reads nothing from the target
+(`Table_AWarmWalkReadsNothing...`). `RemoveModule` drops everything kept of a
+mapping, and `SyncModules` replaces a module whose size changed: a module
+mapped again is read again, never served from what was kept.
+
+The read procedure must deliver the **program's** bytes. Through
+`IStackSampleTarget.ReadProgramBytes` it does (`ReadCodeExact`: breakpoints and
+code patches overlaid). With a breakpoint planted on the `ret` of an epilogue
+and the thread on the `pop` in front of it, a table that reads raw memory
+loses the stack on both bitnesses; one that reads through the engine does not
+(`Code_UnderABreakpoint_IsReadAsTheProgramsOwn`).
+
+### Threads
+
+`TSampleModuleTable` takes its own lock in `AddModule`, `RemoveModule`,
+`SyncModules` and every walk, so the pump thread can report modules while a
+sampler thread walks. The read procedure is called under that lock, from
+whichever thread walks, on a cold address only. `TStackSampler` owns the
+buffers a capture fills and belongs to one thread at a time.
+`IStackSampleTarget` itself is for the pump thread: its methods read the
+engine's module, thread and breakpoint tables. That includes
+`ReadProgramBytes`, so a sampler on a thread of its own cannot call it as it
+stands -- see "Limits".
+
+### How it is called
+
+```pascal
+// pump thread, when a collection starts
+Supports(Session.Debugger, IStackSampleTarget, Target);
+Table := TSampleModuleTable.Create(Target.SampleTargetIs64Bit, ReadProgramBytes);
+Table.SyncModules(Target.SampleModules);
+// pump thread, at every module event
+Table.AddModule(Base, Size, Name);      Table.RemoveModule(Base);
+
+// sampler thread
+Sampler := TStackSampler.Create(Target.SampleProcessHandle, Is64, Table);
+Thread  := Sampler.DescribeThread(ThreadId, Handle);             // once per thread
+if Sampler.Sample(Thread, @Frames[0], MaxFrames, Shot) then      // every tick
+  Tree.Add(@Frames[0], Shot.Walk.Count);                         // raw addresses
+```
+
+`Capture` and `WalkCaptured` are the two halves of `Sample`, for a sampler that
+wants to walk later or not at all.
+
+### How it is proved
+
+`DebuggerTests\SampleWalkTests.pas`, fixture
+`DebuggerTests\TestTarget\SampleWalkSample.dpr`; `TEST_CATALOG.md`, section AG.
+
+- **Rules, on a made-up image.** A page of code, a function table and unwind
+  information (x64) or plain code (x86) laid out by hand, a stack to match, and
+  the walk must come out as the layout says. Each rule has a switch
+  (`TSampleModuleTable.Rules`), and each test then takes its rule away and
+  requires a different walk: the negative control runs with the test.
+- **x64 against dbghelp.** `ReferenceWalk` is `StackWalk64` with the engine's
+  read routine. Frame for frame at every stop of the fixture and of the
+  package fixtures, at every instruction of a single-stepped stretch (prologues,
+  epilogues, a leaf, `System.Move`), and at 4 500 random suspensions of a
+  running thread per run of the test (60 000 with `DevTools\SampleWalkCost
+  -cost -verify`): no difference.
+- **x86 has no such oracle** -- the engine's walk loses the frames this one
+  exists to find. Required instead: every frame the engine reports is in the
+  sampling walk, in order; the fixture's own routines on the stack are the
+  chain the source says; and that chain equals, stop for stop, the one the x64
+  run shows, which is checked against dbghelp.
+
+### Cost
+
+Measured 2026-11-28 with `DevTools\SampleWalkCost` (Ryzen 9 5950X, Windows 11
+build 26300, the machine busy with other builds; `DevTools\README.md` has the
+commands). Microseconds, medians.
+
+One sample of a running thread:
+
+| | x64 | x86, `Wow64SuspendThread` | x86, `SuspendThread` |
+|---|---|---|---|
+| suspend | 1.6 | 16.6 | 1.6 |
+| context | 9.3 | 14.8 | 11.0 |
+| copy (about 1 KB of stack) | 1.8 | 3.4 | 1.7 |
+| resume | 2.0 | 2.4 | 2.0 |
+| walk, 7 or 8 frames | 1.2 | 1.8 | 0.9 |
+| **total** | **16.0** | **38.7** | **17.3** |
+| total with 34 frames | 18.8 (walk 4.7) | | 19.6 (walk 3.3) |
+
+The walk alone, over one copy, against the depth of the stack (the engine's
+walk of the same stack beside it):
+
+| frames | x64 | x64, engine | x86 | x86, engine |
+|---|---|---|---|---|
+| 11 / 12 | 0.82 | 68 | 0.61 | 523 |
+| 31 / 32 | 2.12 | 115 | 1.51 | 1 334 |
+| 61 / 62 | 3.87 | 194 | 2.73 | 3 042 |
+| 126 / 127 | 7.74 | 334 | 5.49 | 5 857 |
+
+0.06 to 0.08 µs per frame on x64, 0.04 to 0.05 on x86. The first time an
+address is seen costs more: a page read (x64), or 4 to 14 µs to follow its code
+(x86).
+
+On a WOW64 thread a plain `SuspendThread` gave a usable 32-bit context in every
+one of 300 000 samples of a thread that enters the kernel on every pass of its
+loop (95 % of them caught inside the system), and none was discarded; it costs
+15 µs less per sample than `Wow64SuspendThread`. That is a measurement, not a
+guarantee: a window of a few instructions in the 32-to-64-bit transition would
+not show in 300 000 samples.
+
+### Limits
+
+- **A stack deeper than the copy ends at the copy** (`sweStackCopyEnd`): the
+  frames found are right, the rest is missing. The fixtures use at most 12 KB
+  (x64, 150 calls deep) and 6 KB (x86); what a real application needs is not
+  measured. `TSampleWalk.StackBytesNeeded` says what each walk used.
+  `ReadBeyondCopy` lets a walk read on, and is only sound while the thread is
+  still suspended.
+- **`ReadProgramBytes` belongs to the pump thread.** A sampler on its own
+  thread needs the cold reads served some other way (a lock round the
+  breakpoint list and the patch map, or the reads handed to the pump thread).
+  With only `$CC` patches the difference between raw and overlaid bytes is one
+  case: a thread inside an epilogue with a patch on a later instruction of it.
+- **x64, function tables added at run time** (`RtlAddFunctionTable`, a JIT) are
+  not consulted: such code is "code of no module".
+- **x64, version 2 unwind information**: the epilogue is found from the code,
+  as for version 1, not from the descriptors. Twelve frames of the fixture run
+  have it (in `ntdll`, under an exception dispatch) and agree with dbghelp.
+- **x64, chained unwind information** is pinned on the made-up image only: no
+  frame of any live walk had it (`kernelbase` has 1 674 such entries).
+- **x86, a call of unknown effect** (through a register or an object, with
+  arguments its callee removes) on the path of a routine without a frame names
+  the wrong slot. The check then rejects it and the frame falls back on the
+  chain, which loses that routine's caller as the bare chain always did. A
+  stale return address sitting exactly in the wrong slot would be believed;
+  none was seen.
+- **x86, the walk ends where the chain ends** when the code cannot be followed
+  either: there is no dbghelp tail. Every walk of the fixtures reached the
+  thread's start.
+- **x86, inside a `finally` block run by an unwind** the stack shows the
+  routine and its callers, not the exception dispatch between them (the code
+  path leads out of the routine the way a normal pass does). The stop-time
+  walk shows the same.
+- **Code that changes after it was read** (a program that rewrites itself) is
+  walked with what was read first.
+- **A program counter in memory the engine allocated** (the trampolines of
+  increment 10) is code of no module; mapping it back to the line it stands
+  for is the business of whoever owns the trampolines.
+
 ## Frames versus the active frame
 
 A stop answers two questions that look like one, and conflating them cost a

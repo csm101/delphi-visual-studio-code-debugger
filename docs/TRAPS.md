@@ -76,6 +76,11 @@ absurdly.
 - **`SkipIfNoRsm(reason)` skips ONLY the mono scenario** when `NO_RSM=1`; BPL and
   RSM-on mono still execute. A green `NO_RSM` run does not prove those
   capabilities work without RSM.
+- **A line a test writes to the console does not start at column 0.** The
+  DUnitX console logger leaves its own progress on the line, so `Writeln` from
+  a test (the `[SampleWalk] ...` totals) lands behind it in
+  `Win64\Debug\RunTests_shard*.log`. Search for the tag, not for `^tag`: the
+  anchored search silently found two thirds of the lines.
 - **Kill blocking processes yourself.** A live adapter session holds
   `VisualStudioCodeDelphiDebugger.exe` and fails the build with F2039, so only the
   runner rebuilds and the adapter under test is stale. Idle
@@ -236,6 +241,17 @@ absurdly.
   stop timeouts, with a message that said nothing about the defect. Readers
   used inside such a test return a sentinel (`RawByte`, `CodeByte` in
   `CodePatchTests.pas`: -1) and let the checks report.
+- **On x86 the engine's stop-time walk is not an oracle above a routine without
+  a frame.** It follows saved-EBP links, and the return address into the caller
+  of a frameless routine is in no link -- dcc32 leaves every routine without
+  locals frameless, optimization off included. Compared frame for frame with a
+  walk that finds those frames, 194 of 250 walks of `SampleWalkSample` "differ"
+  and none is a defect of the new walk. Compare by containment (every engine frame present, in
+  order), and get the truth from the source's call chain or from the x64 build
+  of the same fixture, which dbghelp does check (`SampleWalkTests.pas`).
+- **Time a microsecond-scale operation in rounds and report the median round.**
+  One mean over a loop, on a machine that is also building, made a 61-frame
+  walk slower than a 126-frame one. `SampleWalkCost -frames` does seven rounds.
 - **State which half is proven and which is only guarded.** Some fixes cannot be
   reproduced in the fixtures; say so rather than letting a green suite imply
   coverage.
@@ -348,7 +364,10 @@ absurdly.
   landed AFTER the write it was supposed to precede — the x64 build did not, so
   the test failed on one bitness only and looked like a WOW64 hardware
   divergence. `DataBpWriteWatched` keeps a throwaway statement ahead of the
-  watched write for exactly this reason.
+  watched write for exactly this reason. The same adjustment makes a stop on
+  the first statement of a routine WITHOUT a frame report the next line on x86
+  and its own line on x64: a test that maps the stop line back to a marker
+  finds none on one bitness (`SW_STEP_START` in `SampleWalkSample`).
 - **`Win32_ExceptionStop_NamesClassAndMessage` needs `-run-exception-test`**;
   without the argument the target exits without raising and the test passes
   vacuously.

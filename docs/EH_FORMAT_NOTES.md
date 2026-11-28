@@ -388,6 +388,139 @@ The published description of epilogues admits a `ret` or an indirect `jmp`
 only; the relative `jmp` is the implementation's behaviour. A user breakpoint
 has always been safe here because it is a `$CC`.
 
+## x64 — what a walker has to implement
+
+Measured 2026-11-28 with `DebuggerCore\SampleWalk.pas` against dbghelp's
+`StackWalk64` (`DebuggerTests\SampleWalkTests.pas`, `DevTools\SampleWalkCost`),
+Windows 11 build 26300, one build only. The unwind below gave the same frames
+as dbghelp at every one of 250 walks of the fixture's stops, 117 single-stepped
+instructions and 60 000 random suspensions; each step of it is needed (taking
+one away changes a walk the tests name).
+
+For a frame at address `PC` with stack pointer `RSP`:
+
+1. **The function entry** whose `[BeginAddress, EndAddress)` holds `PC`. None:
+   a leaf, the return address is `[RSP]`. An entry whose `UnwindData` has bit 0
+   set points at another entry instead of an `UNWIND_INFO`
+   (`RUNTIME_FUNCTION_INDIRECT`; none found in any module looked at).
+2. **The epilogue test**, on the code at `PC`, whatever the prologue offset:
+   - optionally `48 83 C4 ib` / `48 81 C4 id` (`add rsp, imm`), or
+     `48|49 8D 60+r ib` / `48|49 8D A0+r id` (`lea rsp, [reg + disp]`) when
+     `reg` is the function's frame register;
+   - any number of `58+r` or `4x 58+r` (`pop`);
+   - optionally `F2`;
+   - then `C3`, `C2 iw`, `F3 C3`, `FF 25` (`jmp [rip+d]`), `48 FF /4` (an
+     indirect `jmp` with REX.W), or `EB` / `E9` whose target leaves the
+     function: outside the entry's range and in no other fragment of the same
+     function (fragments are tied together by chained unwind information), or
+     the function's own first instruction when the entry is not chained.
+
+   In an epilogue the rest of it is run: `RSP` adjusted, the registers popped,
+   the return address taken from `[RSP]`. A return address that starts an
+   epilogue (`call X; add rsp, N; ret`) is read as one too, with the same
+   result the unwind codes give: 243 of the 1 370 frames of the fixture run.
+3. **The unwind codes**, first to last (they are stored newest first), each
+   skipped while `PC - BeginAddress` is below its `CodeOffset`:
+
+   | code | effect | slots |
+   |---|---|---|
+   | 0 `UWOP_PUSH_NONVOL` | register `OpInfo` := `[RSP]`; `RSP += 8` | 1 |
+   | 1 `UWOP_ALLOC_LARGE` | `RSP +=` next slot × 8 (`OpInfo` 0) or the next two slots as a DWORD (`OpInfo` 1) | 2 / 3 |
+   | 2 `UWOP_ALLOC_SMALL` | `RSP += OpInfo × 8 + 8` | 1 |
+   | 3 `UWOP_SET_FPREG` | `RSP :=` frame register − `FrameOffset × 16` | 1 |
+   | 4 / 5 `UWOP_SAVE_NONVOL` / `_FAR` | register `OpInfo` := `[frame base + offset]`, the offset the next slot × 8 or the next two slots | 2 / 3 |
+   | 6 / 7 | version 1: XMM saves (2 / 3 slots), nothing to do for a walk. Version 2: epilogue descriptors, no prologue instruction at all; taken as 1 / 2 slots, which the few version 2 frames met do not contradict (not otherwise verified) | |
+   | 8 / 9 `UWOP_SAVE_XMM128` / `_FAR` | nothing to do | 2 / 3 |
+   | 10 `UWOP_PUSH_MACHFRAME` | `RIP := [RSP + 8·OpInfo]`, `RSP := [RSP + 8·OpInfo + 24]`; no return address is popped afterwards | 1 |
+
+   The "frame base" of the register saves is `RSP` as the frame found it, or
+   the frame register − `FrameOffset × 16` when the function has one and the
+   instruction that sets it has run.
+4. **`UNW_FLAG_CHAININFO`**: after the codes (padded to an even count) comes a
+   function entry; its codes are applied next, all of them, and so on.
+5. Unless a machine frame was crossed, `RIP := [RSP]`, `RSP += 8`. A `RIP` of 0
+   is the end of the stack.
+
+Every non-volatile register is carried along, not only `RBP`: a frame further
+up may use any of them as its frame register, and `UWOP_SAVE_NONVOL` is how it
+comes back.
+
+What the modules of a running process actually use (function-table entries,
+`SampleWalkCost -survey`):
+
+| module | entries | version 2 | chained | frame register | machine frame | `SAVE_NONVOL` |
+|---|---|---|---|---|---|---|
+| a dcc64 executable (`SampleWalkSample.exe`) | 6 957 | 0 | 0 | 3 087 | 0 | 0 |
+| a dcc64 package (`TestSubject.bpl`) | 773 | 0 | 0 | 673 | 0 | 0 |
+| `rtl290.bpl` | 41 053 | 0 | 0 | 21 609 | 0 | 0 |
+| `ntdll.dll` | 5 668 | 105 | 1 673 | 16 | 4 | 2 922 |
+| `kernelbase.dll` | 6 485 | 0 | 1 674 | 14 | 0 | 3 319 |
+| `kernel32.dll` | 1 529 | 0 | 43 | 0 | 0 | 883 |
+| `user32.dll` | 2 838 | 0 | 372 | 0 | 0 | 1 503 |
+| `combase.dll` | 14 160 | 0 | 1 546 | 109 | 0 | 7 373 |
+
+So dcc64 emits version 1 only, never chains, never saves a register with a
+store, and uses a frame register in about half of its functions; everything
+else on the list is the operating system's, and a stack that passes through it
+needs all of it. The four machine frames of `ntdll` are what a stop inside an
+x64 `finally` funclet has under it (`KiUserExceptionDispatcher`). Twelve frames
+of the fixture run had version 2 information and came out as dbghelp's with
+the epilogue found from the code, the descriptors ignored. No walked frame had
+chained information: that rule is pinned on a made-up image only.
+
+For an `asm` routine with `.NOFRAME` and `.PUSHNV RBX` / `.PUSHNV RSI`, dcc64
+emits the pushes, the epilogue `pop rsi; pop rbx; ret` and the unwind codes
+that go with them (`LeafPushing` in `SampleWalkSample`: the walks from inside
+it agree with dbghelp, on the pops as well). A `PUSH` written by hand in such a
+routine was not tried.
+
+## x86 — what the code says about a frame
+
+There is no table to read, but the code of a routine says the same things, and
+`DebuggerCore\SampleWalk.pas` reads it (the mechanism is in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling walkers"). The facts it rests on,
+measured 2026-11-28:
+
+- **dcc32 gives a routine a frame only when it has something to address
+  through EBP** -- locals, stack parameters, an exception frame -- with
+  optimization off as well. `procedure RunLeaves; begin GSink := GSink +
+  CallLeaves(GSink and 15); end;` has none. A saved-EBP link exists per FRAMED
+  routine and holds the return address into that routine's caller, so for every
+  routine without a frame on the stack the return address into ITS caller is
+  in no link: with the bare chain a stop in `LeafPlain` < `CallLeaves` <
+  `RunLeaves` < main block shows `LeafPlain`, `RunLeaves` and the operating
+  system.
+- **EBP is not always a frame pointer.** Sampled inside `SysGetMem` under
+  `IntToStr`, EBP was 0 in 575 of 20 000 samples: a routine above uses it as a
+  scratch register. The value to continue with is the one the code will pop.
+- **The return address is where the code to the `ret` says**: counting pushes
+  and pops forward from an address to the routine's `ret` names its slot, the
+  operand of the `ret` says how far the caller's stack pointer is above it, and
+  the last `pop ebp` (or none) says what EBP is afterwards. All paths of
+  compiled code agree on these, so one path is enough.
+- **A call moves ESP by what its callee's `ret` removes.** `SysGetMem` reaches
+  its own `ret` past `push 0; call Sleep`, and `Sleep` returns with `ret 4`:
+  taken as leaving ESP alone, the slot named is one word too low.
+- **How often the code can be followed.** For the address after each direct
+  call (`SampleWalkCost -paths`, an image read as a file):
+
+  | image | addresses | to a `ret`, every call accounted for | past a call of unknown effect | to no `ret` |
+  |---|---|---|---|---|
+  | `SampleWalkSample.exe` | 13 857 | 92.4 % | 6.0 % | 1.6 % |
+  | `TestTarget.exe` | 15 779 | 92.1 % | 5.7 % | 2.1 % |
+  | `Hydra2SingleEXE.exe` (530 MB), every 6th of 2 060 990 | 343 499 | 95.6 % | 3.5 % | 0.9 % |
+
+  A call "of unknown effect" is one through a register or an object. In a file
+  the import slots are not bound, so a call through one counts as unknown as
+  well; in a process it does not. 4 to 14 µs per address, once.
+- **A thread waiting in the kernel stands in a stub without a frame.** At every
+  stop of the fixture the idle worker threads have their program counter in
+  `ntdll`, and the walk from the code shows one frame -- the caller of the
+  stub, in `ntdll` too -- that the saved-EBP chain skips. Further down the
+  system's own frames come out the same on both bitnesses: under the
+  `EnumSystemLocales` callback there are two `kernelbase` frames between the
+  callback and the routine that asked for it, on x86 as on x64.
+
 ## Two traps
 
 - **Never decode a scope entry's `Handler` as a Delphi clause table without
