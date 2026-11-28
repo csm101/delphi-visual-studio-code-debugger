@@ -3988,6 +3988,100 @@ prefetcher's worker loop are written like the MAP's and are not provoked: no
 input making them raise is known. The purge of tombstones at a module's unload
 cannot be observed: a trap on an unloaded mapping cannot arrive.
 
+## AO. Instruction relocation (PROFILER_COVERAGE_PLAN.md increment 9)
+
+`DebuggerTests\InsnRelocatorTests.pas` (fixture `TInsnRelocatorTests`), static:
+no process is started. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Instruction relocation". The decoder is the oracle: every copy is checked by
+`InsnRelocatorCheck.CheckRelocationEverywhere`, which emits it at both ends of
+the range the relocator reports, at a near address and at ordinary ones,
+decodes each copy at its new address and compares it with the original
+decoded at the old one (text with absolute addresses, branch and memory
+targets, kind, the bytes that have no reason to differ, the continuation, the
+exits, the positions, the reach of the patch site); then asks for the two
+addresses one step outside the range, which must be refused, and forces a
+copy there, which must FAIL the same comparison (the range is exact, not
+merely safe). No copy is compared with bytes or addresses written by hand;
+what is written by hand is the input run and the rule (or refusal) it must
+get. The same check, over whole large binaries, is `DevTools\RelocationSweep`.
+
+- [x] **The differential over the fixtures, x64**
+      (`Differential_X64Fixtures_EveryCopyIsTheOriginal`): `AnalysisSample.exe`,
+      `TestTarget.exe`, `TestPackage.bpl`; every proven instruction of every
+      routine with a line record (and of the `.pdata`-only functions) as a run
+      of one, every call again as the trampoline of a retargeted call, and the
+      run a five-byte patch would displace at every confirmed line record. No
+      failure; not vacuous: more than 50 000 copies, 10 000 copies forced out
+      of range and caught, 1 000 line runs, 1 000 calls as jumps, and at least
+      one instruction of each rule the compiler's code has (verbatim,
+      RIP-relative, rel32 branch, widened `jmp`, widened `jcc`). 0.3 s.
+- [x] **The same, x86** (`Differential_X86Fixtures_EveryCopyIsTheOriginal`),
+      without the RIP-relative rule.
+- [x] **Each re-encoding**, on both bitnesses where it exists, at a 64-bit DLL
+      address, at the default dcc64 image base (the range cut at zero), at a
+      32-bit image address and at the top of the 4 GB space (targets that
+      wrap): byte for byte (`Verbatim_IsCopiedByteForByte`: stack frame
+      instructions, `ret n`, `jmp reg`, `ud2`, `hlt`, string instructions,
+      `mov r64, imm64`, absolute memory operands, x86 jump tables, `fs:`
+      access, a far jump); RIP-relative
+      (`RipRelative_X64_GetsANewDisplacementToTheSameAddress`: an immediate
+      behind the displacement, a mandatory `66` prefix, VEX, `lock`, `jmp
+      [rip+X]`, targets at both ends of the displacement's reach); rel32
+      branches (`BranchRel32_GetsANewRel32ToTheSameTarget`, a branch hint, both
+      ends of the reach, a wrap at 4 GB); `jmp rel8` and every `jcc rel8`
+      widened (`JmpRel8_IsWidenedToRel32`,
+      `JccRel8_IsWidenedToRel32_EveryCondition`: REX, branch hints, `bnd`, a
+      short jump that wraps at 4 GB); `loop`, `loope`, `loopne`,
+      `jrcxz`/`jecxz` expanded (`LoopAndJrcxz_AreExpandedOverTwoJumps`, and the
+      positions inside the expansion flagged as past the branch); a call asked
+      for as a jump (`Call_AskedForAsAJump_JumpsToTheSameDestination`: direct,
+      `call [rip+X]`, through a register, `r12` as a base, a scaled index; the
+      site jump is the call itself and the position pops the pushed return
+      address); the continuation exactly when control falls through
+      (`Continuation_IsAppendedExactlyWhenControlFallsThrough`); runs mixing
+      the rules, and a branch back to the first byte of the run, which is kept
+      (`MixedRuns_EveryInstructionKeepsItsMeaning`).
+- [x] **Each refusal** (`Refused_*`): the decoder not loaded; an empty run;
+      bytes that are not whole instructions; a call (default policy); a call
+      as a jump that is not the whole run, a far call, an operand read through
+      the stack pointer; `int3`, `int n`, `int1`, `into`; a branch strictly into
+      the run (and into its own bytes); a RIP-relative or absolute operand on
+      the run, an address-sized immediate strictly inside it; an operand-size
+      prefix on a branch or call; an address-size prefix on a RIP-relative
+      operand or a branch; `xbegin`; no address in reach of every target (a far
+      `jcc`, a short `jcc` that grows, a far operand: the gap shrinks in the
+      copy), an operand that reaches its address only by wrapping under zero,
+      an address outside the range (`Emit` and `RelocateInstructions`), an
+      address 8 GB from the site. Each refused relocation holds no copy and
+      emits none.
+- [x] **The range** (`Range_IsExact_AndReachesThePatchSite`): within reach of
+      the patch jump that ends five bytes after the site, exact at both ends,
+      bounded below by the site when the continuation is the only field, cut at
+      zero at a low image base, the whole 4 GB space less the copy on x86;
+      (`Range_Arithmetic_ShiftedIntersectAndNegativeOffsets`) a field in front
+      of the copy, a shifted range cut at either end or emptied, an
+      intersection, a 32-bit rel32 reaching everything.
+- [x] **Negative controls** (`NegativeControl_EveryReencodingRuleBroken_IsCaught`):
+      each `TRelocMutation` -- a verbatim byte altered, a RIP displacement and a
+      rel32 computed from the start of the instruction, a widened `jmp`
+      computed for the short length, a widened `jcc` with the opposite
+      condition, an expansion whose first branch lands on the skip, a call as
+      a jump that stays a call (direct) or becomes a far jump (indirect), a
+      continuation to the last byte of the run, `Emit` accepting an address
+      outside the range -- makes the check fail on the synthetic runs of its
+      rule and pass without it; and the differential over the sample of each
+      bitness catches every rule that sample exercises (8 of 9 on x64: no
+      `loop`; 7 of 9 on x86: no RIP-relative operand either). The same
+      mutations on `TestTarget.exe` with `RelocationSweep -mutation` are listed
+      in `DevTools\README.md`.
+
+Not covered by the suite: the large real binaries (`RelocationSweep`, run by
+hand: `DevTools\README.md` has the numbers); a copy EXECUTED in a trampoline,
+which is increment 10's equivalence test -- the oracle here is the decoder, so
+an instruction whose meaning depends on its address in a way the decoder's
+text does not show would pass; none is known in user-mode code besides the
+ones refused (the traps) and `call`, which is never copied.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

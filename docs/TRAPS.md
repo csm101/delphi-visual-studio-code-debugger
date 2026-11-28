@@ -242,6 +242,14 @@ absurdly.
   result as proof the mechanism is unnecessary.
 - **Check every defect on BOTH bitnesses.** That is what separates "Win32
   regression" from "always been wrong".
+- **A test that a computed range is EXACT must not ask the code under test
+  whether the address is in range.** The relocator's check first refused any
+  address outside `TRelocation.Range`; "a copy forced one step outside the
+  range must fail the check" then passed for every copy without decoding one,
+  and would have kept passing with a range far too narrow. The forced copies go
+  through `TRelocationChecker.CheckWithoutRange`, which judges only by what
+  the decoder says the copy does at that address (and by the reach of the patch
+  site, computed again from the run).
 - **On WOW64 a breakpoint trap the debugger hands back as "not handled" can
   leave a 32-bit fixture running correctly.** With the late-trap recognition of
   the line probes switched off, dozens of `int 3` events at bytes that had

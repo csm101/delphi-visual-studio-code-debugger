@@ -958,6 +958,83 @@ handler funclets of `safecall` routines, which a scope entry names with
 `Handler` = 1 (`docs/EH_FORMAT_NOTES.md`); the funclet rule now covers them and
 the exits agree.
 
+#### RelocationSweep
+
+```bat
+DevTools\Win64\Debug\RelocationSweep.exe <exe-or-bpl> [-maxfail N] [-show N] [-mutation <name>] [-zydisdll <path>]
+
+rem examples
+DevTools\Win64\Debug\RelocationSweep.exe DebuggerTests\TestTarget\Win64\Debug\TestTarget.exe
+DevTools\Win64\Debug\RelocationSweep.exe DebuggerTests\TestTarget\Win32\Debug\TestTarget.exe -mutation jcc8 -show 3
+```
+
+The differential test of the instruction relocator
+(`DebuggerCore\InsnRelocator.pas`, `docs/PROFILER_COVERAGE_PLAN.md` increment 9;
+mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Instruction relocation") over a
+whole binary, read as a file and never executed. A 64-bit tool for both
+bitnesses. Every routine that owns a line record is analysed
+(`RoutineAnalysis.pas`), and then every proven instruction is relocated as a
+run of one, every call a second time as the trampoline of a call retargeted in
+place, and at every confirmed line record the run a five-byte jump patch would
+displace. Each relocation is emitted at both ends of its range (on x64 two
+gigabytes from a target), at a near address and at ordinary ones; each copy is
+decoded at its new address and compared with the original decoded at the old
+one (`InsnRelocatorCheck.pas`: the decoder is the oracle). The two addresses
+one step outside the range must be refused, and a copy forced there must fail
+the comparison.
+
+It prints the instructions relocated by re-encoding and refused by reason, the
+calls copied as jumps, the line runs relocated and refused (and of those the
+runs points 1, 2, 3 and 6 of the jump rule admit), the copies checked, the
+FAILURES (with the first `-show` of them), a few examples of each refusal, and
+the time. Exit code 0 when nothing failed, 1 when something did.
+
+| option | effect |
+|---|---|
+| `-maxfail N` | stop after N failures (default: never) |
+| `-show N` | print the first N failures (default 20) |
+| `-mutation <name>` | ask the relocator for one deliberately wrong re-encoding: `verbatim`, `rip`, `rel32`, `jmp8`, `jcc8`, `expansion`, `callasjump`, `continuation`, `reach`. The sweep must then fail; the exit code is 0 only when it did |
+
+**Baseline (2026-11-28, Delphi 12 Athens, compiler 36.0).** Failures 0 on every
+binary. "Single" is every proven instruction as a run of one; "runs" the runs
+at confirmed line records; "admitted" the runs the jump rule admits that hold
+no call.
+
+| module | single relocated / tried | single refused | calls as jumps | runs relocated / tried | runs refused | admitted relocated | copies checked | time |
+|---|---|---|---|---|---|---|---|---|
+| `AnalysisSample.exe` x64 | 504 / 557 | 53 calls | 53 | 111 / 125 | 14 calls | 85 / 85 | 4 008 | — |
+| `AnalysisSample.exe` x86 | 424 / 469 | 45 calls | 45 | 99 / 109 | 10 calls | 87 / 87 | 2 840 | — |
+| `TestTarget.exe` x64 | 10 883 / 12 429 | 1 546 calls | 1 546 | 1 676 / 1 894 | 218 calls | 1 149 / 1 149 | 84 630 | 0.2 s |
+| `TestTarget.exe` x86 | 13 976 / 15 566 | 1 590 calls | 1 590 | 1 590 / 1 829 | 239 calls | 1 525 / 1 525 | 85 780 | 0.2 s |
+| `Hydra2SingleEXE.exe` x64 (620 MB) | 18 790 543 / 21 568 704 | 2 778 161 calls | 2 778 160 (1 refused) | 2 609 368 / 2 869 362 | 259 849 calls, 145 branch into the run | 1 858 786 / 1 858 786 | 145 068 426 | 339 s |
+| `Hydra2SingleEXE.exe` x86 (530 MB) | 16 603 071 / 18 934 941 | 2 331 865 calls, 4 traps, 1 `67` prefix | 2 331 845 (20 refused) | 2 348 894 / 2 606 790 | 257 745 calls, 138 branch into the run, 12 traps, 1 `67` prefix | 2 224 322 / 2 224 322 | 106 419 050 | 236 s |
+
+By re-encoding, single instructions on the large images: x64 16 912 936
+unchanged, 731 096 RIP-relative, 235 497 rel32 branches, 210 838 `jmp rel8`
+and 700 176 `jcc rel8` widened, no `loop` / `jrcxz`; x86 15 347 881 unchanged,
+295 010 rel32 branches, 282 982 and 677 181 widened, 17 `loop` / `jrcxz`
+expanded (hand-written RTL assembly). What the few refusals that are not a
+call are: the calls not copied as jumps read their operand through the stack
+pointer (x64 `call [rsp+80h]`; x86 `call [esp]`, `call [esp+4]`); the x86
+traps are `int3` in the RTL; the x86 `67` prefix is one `jcxz` (`67 E3 28`);
+the runs with a branch into themselves start with a `jcc` or `jmp` over the
+next two bytes (`72 02`, `EB 02`), a span rule 3 does not admit either.
+Addresses one step outside a range refused: x64 24 178 071, x86 20 932 076;
+every copy forced there failed the check. The check costs about 2.2 µs a copy (the relocation, the checker's
+decodes of the run and of each copy with text, the two addresses outside);
+loading the TD32 6 s, the analysis 4 s.
+
+**Negative controls on `TestTarget.exe`** (`-mutation`, both bitnesses): every
+mutation is caught where its rule occurs -- x64 `verbatim` 63 966 failures,
+`rip` 8 700, `rel32` 30, `jmp8` 570, `jcc8` 2 790, `callasjump` 9 276,
+`continuation` 72 078, `reach` 14 105; x86 `verbatim` 73 525, `rel32` 760,
+`jmp8` 890, `jcc8` 2 820, `callasjump` 7 950, `continuation` 73 240, `reach`
+16 778. `expansion` finds nothing to break in the fixtures (no `loop` /
+`jrcxz`; the suite breaks it on synthetic runs), `rip` nothing on x86. On the
+x86 large image `-mutation expansion -maxfail 3` is caught at the first `loop`
+of the RTL (`E2 E7` at `$4102EE`: the copy's `loop` lands on the skip), in
+6 s.
+
 #### BreakpointPlanProbe
 
 ```bat

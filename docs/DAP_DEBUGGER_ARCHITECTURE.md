@@ -2215,6 +2215,199 @@ change, within the noise between two rounds of one build.
   instruction says what happened; the remedy is to leave such routines (or the
   units that hook them) out of the request.
 
+## Instruction relocation
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 9. `InsnRelocator.pas` copies a run
+of whole instructions to another address so that the copy does exactly what
+the run did in place: what a jump patch needs for the instructions it
+displaces, and the foundation of the counting probes. Nothing in the engine
+uses it yet; increment 10 does. `InsnRelocatorCheck.pas` is its independent
+check, with the decoder as the only oracle, and the differential that applies
+the check to every instruction of an analysed module.
+
+| unit | what |
+|---|---|
+| `InsnRelocator.pas` | `PrepareRelocation` → `TRelocation`; `TRelocation.Emit`; `TRelocAddressRange`; `RelocateInstructions` (both steps in one call) |
+| `InsnRelocatorCheck.pas` | `TRelocationChecker` (one relocation, any number of copies), `CheckRelocationEverywhere` (a relocation at every test address and one step outside its range), `TRelocationDifferential` (every instruction and every line run of analysed routines) |
+
+Both depend on `ZydisApi` and the machine-mode type of `Disassembler`; the
+differential also on `RoutineAnalysis`. Neither loads Zydis: the one-shot load
+latch (`docs/TRAPS.md`) belongs to whoever owns the DLL path, and without the
+decoder every run is refused. Neither allocates memory in a target nor writes
+to one.
+
+### Two steps
+
+The size of a copy never depends on where it goes, so a caller prepares,
+learns the size and the range, allocates, and emits:
+
+- `PrepareRelocation(Mode, A, Bytes, Count, Options)` decodes the run with
+  `ZydisDecodeDetail`, decides per instruction how it is copied or why it
+  cannot be, lays out a template whose address-dependent fields are zero, lists
+  those fields (`Fixups`: offset, the end of the instruction they are relative
+  to, the absolute target), and computes `Range`.
+- `TRelocation.Emit(B)` copies the template and fills each field with
+  `target - (B + NextOffset)`; an address outside `Range` is refused (and a
+  field that would not fit inside it raises: that would be a defect of the
+  unit, and a truncated field a silent wrong jump).
+
+### How an instruction is copied
+
+| original | copy | `TRelocHow` |
+|---|---|---|
+| anything that depends on no address | byte for byte | `rhVerbatim` |
+| a RIP-relative operand (x64) | byte for byte, the 32-bit displacement at the offset the decoder reports rewritten to the same absolute address (an immediate behind it stays) | `rhRipRelative` |
+| `jmp rel32`, `jcc rel32` | the same prefixes and opcode, a new rel32 to the same target | `rhBranchRel32` |
+| `jmp rel8` | prefixes, `E9 rel32` | `rhJumpWidened` |
+| `jcc rel8` (`70+cc`) | prefixes, `0F 80+cc rel32` | `rhJccWidened` |
+| `loop`, `loope`, `loopne`, `jrcxz` / `jecxz` | the same instruction with rel8 2 (to the long jump), `EB 05` (not taken: over it), `E9 rel32` to the target | `rhBranchExpanded` |
+| a call, with `rcpAsJump` and the call the whole run | `E8` → `E9` to the same target; `FF /2` → `FF /4` with the same operand (re-based when RIP-relative) | `rhCallAsJump` |
+
+A short branch is widened ALWAYS, also where its rel8 would still reach: a copy
+whose size depended on its address could not be allocated before it was laid
+out. The expansion touches no register and no flag the original did not. The
+prefixes in front of a branch (segment / branch hints, `bnd`, REX) are kept in
+front of the new form. Absolute operands are never touched: an x86 jump table,
+`push offset`, a `mov` from a global, a far jump stay as they are.
+
+When control can run off the end of the run -- its last instruction is not an
+unconditional jump, a return, `hlt` / `ud2`, or a call copied as a jump -- the
+copy ends with the **continuation**, `jmp rel32` to the first address after
+the run (`HasContinuation`, `ContinuationOffset`). So a copy is complete code:
+a caller puts its payload IN FRONT of it and nothing behind it.
+
+A branch from the run to the run's first byte is kept: in a trampoline that is
+the patch, and entering it again is entering the line again (the payload counts
+it, as a `$CC` there would have trapped).
+
+### Calls
+
+A call is refused by default (`rcpRefuse`, `rrCall`): the plan never displaces
+a call, because the copy would push an address of the trampoline as the return
+address ("Calls are never displaced"). With `rcpAsJump` the run must be exactly
+one call, and the copy is the jump that completes a call **retargeted in
+place**: the call at the site still pushes the original return address and
+then lands in the trampoline, which counts and jumps on. Refused as a jump
+(`rrCallNotConvertible`): a call that is not the whole run, a far call
+(`FF /3`, `9A`), and an operand read through the stack pointer (`call
+[rsp+8]`, `call rsp`), which the retargeted call has already moved by a slot.
+A copy that calls is never produced, and the check refuses one.
+
+### What is refused, and why
+
+| `TRelocRefusal` | when | why |
+|---|---|---|
+| `rrDecoderUnavailable` | Zydis not loaded | nothing can be decoded |
+| `rrEmptyRun` | no bytes | -- |
+| `rrNotWholeInstructions` | bytes that do not decode, or an instruction cut by the end of the run | the run must be whole instructions |
+| `rrCall` | a call, default policy | the return address would be the trampoline's |
+| `rrCallNotConvertible` | as above | the jump would not complete the call exactly |
+| `rrTrap` | `int3`, `int n`, `into`, `int1` | the exception names the instruction's own address on every execution, and a debugger answers an `int3` at an address it does not know as a foreign breakpoint |
+| `rrBranchIntoRun` | a relative branch strictly inside the run | those bytes are overwritten by the patch |
+| `rrReferenceIntoRun` | a RIP-relative or absolute memory operand anywhere in the run, an address-sized immediate strictly inside it | the program would read the patch, or later jump into overwritten bytes |
+| `rrBranchOperandSize` | `66` on a relative branch or call | 32-bit code truncates the target to 16 bits; on 64-bit code the vendors disagree |
+| `rrAddressSizeOverride` | `67` on a RIP-relative operand or a relative branch | the address is formed in 32 bits, which the decoder's target does not model (on `loop`/`jrcxz` it selects the counter; not supported, never seen in compiled code) |
+| `rrUnsupportedRelative` | `xbegin`, a relative branch of a shape the unit does not know | no re-encoding |
+| `rrOutOfReach` | `Emit` at an address outside `Range`; or `Range` empty | a rel32 field would not reach |
+
+### Where a copy may stand
+
+`Range` is one interval. On x64 it is the addresses `B` such that every field of
+the copy reaches its target (RIP-relative targets, branch targets, the
+continuation), a rel32 field that ends at `SiteJumpEnd` reaches `B` (the patch
+jump at the site: the run's address plus five for a displaced run, the end of
+the call for a call retargeted in place), and the copy ends inside the address
+space. The arithmetic does not wrap: an operand that reaches its address only
+by wrapping under zero is refused (no compiled code does that). On x86 a rel32
+wraps at 4 GB and reaches everything: the range is every address at which the
+copy ends below 4 GB.
+
+`Range` says nothing about what the caller puts in front of the copy. For a
+payload of N bytes: `RequireReach(-N + k, Target)` for a field of the payload
+that ends k bytes into it, `RequireReachedFrom(SiteJumpEnd, -N)` for the patch
+jump to the payload's first byte, and `Shifted(-N)` for the range of the
+trampoline's start. `Intersect` combines it with what an allocator can offer.
+
+### What a relocation reports beside the bytes
+
+- `Instructions`: per original instruction its offset and length in the run
+  and in the copy, how it was copied, its kind. `InstructionAt(CopyOffset)`.
+- `Exits`: every way out of the copy, in order -- a direct jump, the taken side
+  of a conditional, an indirect or far jump, a return, `hlt`/`ud2`, a call as a
+  jump, the continuation -- with the absolute target when there is one.
+- `Positions`: every instruction boundary of the copy and the state of the
+  program it stands for (`PositionAt`). At the first byte of an instruction's
+  copy that is the instruction's own address (`AtInstructionStart`); inside an
+  expansion, past the branch, it is the next instruction (not taken) or the
+  target (taken); at the continuation, the first address after the run. A call
+  copied as a jump carries `StackAdjust` (4 or 8): the call retargeted in place
+  has already pushed its return address, which the original call pushes again,
+  so a thread sent back there must have it popped. This is what the fault
+  redirect and the stepper of increment 10 read.
+
+### The check
+
+`TRelocationChecker.Prepare` decodes the run again, apart from the relocator,
+and `Check(B, Code)` decodes the copy from its first byte to its last at `B`.
+Each original instruction must reappear as the same text (Zydis prints a
+relative branch and a RIP-relative operand as the absolute address it
+designates, computed by its formatter from the runtime address -- not by the
+arithmetic of `ZydisApi` the relocator used -- and prints `jmp rel8` and
+`rel32`, and the two forms of each `jcc`, alike), with the same branch target,
+memory target and kind, and the same bytes outside the displacement (all
+bytes for a verbatim copy, the prefixes for a branch). A call asked for as a
+jump must be the original's text with `jmp` for `call`; a `loop` / `jrcxz` must
+be the three-instruction expansion; the continuation must be there exactly when
+the run lets control through. The shape is recognised from the ORIGINAL, never
+from the relocator's claim. The map, the exits and the positions are derived
+again from the two decodes and compared. `CheckWithoutRange` is the same
+without consulting `Range`: a copy forced one step outside the range must
+still fail it, which shows the range exact and not merely safe.
+
+The check costs a few microseconds per copy: cheap enough to run on every
+trampoline before it is installed.
+
+### The differential
+
+`TRelocationDifferential.AddRoutine` relocates every proven instruction of an
+analysed routine as a run of one, every call a second time as a jump, and at
+every confirmed line record the run a five-byte patch there would displace,
+and checks each at the addresses of `RelocTestAddresses` (both ends of the
+range -- on x64 two gigabytes from a target --, `A + $20`, `A ± $10000` and the
+middle on x64; `A + $20`, half the 4 GB space away and `$10000` on x86) and one
+step outside the range. It also counts the line runs that points 1, 2, 3 and 6
+of the jump rule admit and that hold no call: the runs a jump patch would
+really displace. `DevTools\RelocationSweep` runs it over a whole binary.
+
+Measured (2026-11-28, Delphi 12 Athens, compiler 36.0; failures 0 everywhere):
+
+| module | instructions relocated / tried | line runs relocated / tried | admitted runs relocated | copies checked | time |
+|---|---|---|---|---|---|
+| `AnalysisSample`, `TestTarget`, `TestPackage` (the suite) | x64 11 528 / 13 150, x86 14 536 / 16 188 | x64 1 816 / 2 053, x86 1 715 / 1 969 | all | x64 89 796, x86 89 515 | 0.3 s per bitness |
+| `Hydra2SingleEXE.exe` x64, 620 MB | 18 790 543 / 21 568 704 | 2 609 368 / 2 869 362 | 1 858 786 / 1 858 786 | 145 068 426 | 339 s |
+| `Hydra2SingleEXE.exe` x86, 530 MB | 16 603 071 / 18 934 941 | 2 348 894 / 2 606 790 | 2 224 322 / 2 224 322 | 106 419 050 | 236 s |
+
+Every refused single instruction is a call (by design), except on the x86
+image four traps and one `67`-prefixed branch; every refused line run holds a
+call, except 145 / 138 with a branch strictly into the run (which rule 3 does
+not admit either) and on x86 twelve with a trap and one with the `67` prefix.
+Of the runs the jump rule admits, every one is relocated. Calls copied as
+jumps: all but one on x64 and 20 on x86 (`DevTools\README.md` has the
+breakdown and the examples). Every address one step outside a range was
+refused, and every copy forced there failed the check.
+
+### Limits
+
+- The run must be the program's own bytes. Reading them through the patch map
+  (never the live bytes, which may hold `$CC`s) is the caller's job.
+- `66` / `67` on a branch, `xbegin`, and a wrapping RIP-relative operand are
+  refused rather than modelled; none occurs in the binaries measured.
+- The decoder is the oracle: an instruction whose meaning depends on its
+  address in a way the decoder's text does not show would pass the check.
+  None is known in user-mode code beyond the ones refused. Increment 10's
+  equivalence test (a fixture run with a counting probe on every line) is the
+  dynamic oracle.
+
 ## Results store
 
 `docs/PROFILER_COVERAGE_PLAN.md`, increment 6. Where the results of a collection
