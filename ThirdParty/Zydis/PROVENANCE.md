@@ -249,6 +249,24 @@ instructions of a 620 MB image: about 80 ns per instruction.
 They are optional: when either export is missing the unit falls back to
 `ZydisDisassembleIntel` and returns the same facts.
 
+## What the relocator's check relies on in the text
+
+No new field of the structs is read for the instruction relocator
+(`DebuggerCore\InsnRelocator.pas`, profiler plan increment 9): it uses the
+displacement and immediate offsets, the ModRM fields and the branch and memory
+targets measured above. Its check (`InsnRelocatorCheck.pas`) compares the TEXT
+`ZydisDisassembleIntel` formats at two runtime addresses, and so relies on three
+behaviours of the formatter's defaults, observed with this build on every
+instruction of two 500+ MB images (`DevTools\RelocationSweep`) and pinned by
+its negative controls (a displacement or rel32 off by a few bytes changes the
+text):
+
+- a relative branch prints as the absolute target computed from the runtime
+  address (`jz 0x00000000005464B4`), never as a relative offset;
+- a RIP-relative memory operand prints as the absolute address
+  (`lea rdx, [0x000000000054637C]`), never as `rip+disp`;
+- the short and near forms of `jmp` and of each `jcc` print alike (no `short`).
+
 ## Verification questions answered (docs/DISASSEMBLY_PLAN.md, increment 1)
 
 1. **Version and API shape** — `ZydisDisassembleIntel` exists exactly as the
