@@ -1785,10 +1785,13 @@ replaced by the cost of the local walk, to be measured at the end of increment
    executable; `sqlite3.dll` beside the server only if a supported Windows
    turns out to lack it (assumption 11).
 6. **Text tables for query tools** while the rest of the server answers in
-   JSON. This plan assumes yes.
+   JSON. **Decided 2026-11-28: yes.** Control tools (start, stop, status) stay
+   JSON.
 7. **The runtime as a DLL loaded into the target**, as now preferred, or mapped
    by the debugger without the loader knowing. Open until increment 1 has
    reported; needed by increment 14.
 8. **The default scope** is the source root of the session. A project whose
    units live in several trees then needs `include` every time, unless the
    default is widened to the project's own search paths as DDK reports them.
+   **Decided 2026-11-28: the source root of the session** (or the reference,
+   when one is given); not widened to the DDK search paths.
