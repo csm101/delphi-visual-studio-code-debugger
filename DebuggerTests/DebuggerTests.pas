@@ -6475,9 +6475,13 @@ procedure TDebuggerTests.Test_Attach_BasicSession;
       GetTokenInformation(Tok, TokenPrivileges, @Buf[0], SizeOf(Buf), Got);
       if Got = 0 then Exit;
       Privs := @Buf[0];
-      for var I := 0 to Privs.PrivilegeCount - 1 do
+      // Privileges is declared [0..0] and holds PrivilegeCount entries: the index
+      // is past the declared bound on purpose, and the runner checks ranges.
+      {$IFOPT R+}{$DEFINE PRIVS_RESTORE_R}{$R-}{$ENDIF}
+      for var I := 0 to Integer(Privs.PrivilegeCount) - 1 do
         if Int64(Privs.Privileges[I].Luid) = Int64(Luid) then
           Exit(True);
+      {$IFDEF PRIVS_RESTORE_R}{$R+}{$UNDEF PRIVS_RESTORE_R}{$ENDIF}
     finally
       CloseHandle(Tok);
     end;
@@ -6565,9 +6569,13 @@ procedure TDebuggerTests.Test_Attach_ByProcessName;
       GetTokenInformation(Tok, TokenPrivileges, @Buf[0], SizeOf(Buf), Got);
       if Got = 0 then Exit;
       Privs := @Buf[0];
-      for var I := 0 to Privs.PrivilegeCount - 1 do
+      // Privileges is declared [0..0] and holds PrivilegeCount entries: the index
+      // is past the declared bound on purpose, and the runner checks ranges.
+      {$IFOPT R+}{$DEFINE PRIVS_RESTORE_R}{$R-}{$ENDIF}
+      for var I := 0 to Integer(Privs.PrivilegeCount) - 1 do
         if Int64(Privs.Privileges[I].Luid) = Int64(Luid) then
           Exit(True);
+      {$IFDEF PRIVS_RESTORE_R}{$R+}{$UNDEF PRIVS_RESTORE_R}{$ENDIF}
     finally
       CloseHandle(Tok);
     end;
@@ -9821,9 +9829,13 @@ begin
     GetTokenInformation(Tok, TokenPrivileges, @Buf[0], SizeOf(Buf), Got);
     if Got = 0 then Exit;
     Privs := @Buf[0];
-    for var I := 0 to Privs.PrivilegeCount - 1 do
+    // Privileges is declared [0..0] and holds PrivilegeCount entries: the index
+    // is past the declared bound on purpose, and the runner checks ranges.
+    {$IFOPT R+}{$DEFINE PRIVS_RESTORE_R}{$R-}{$ENDIF}
+    for var I := 0 to Integer(Privs.PrivilegeCount) - 1 do
       if Int64(Privs.Privileges[I].Luid) = Int64(Luid) then
         Exit(True);
+    {$IFDEF PRIVS_RESTORE_R}{$R+}{$UNDEF PRIVS_RESTORE_R}{$ENDIF}
   finally
     CloseHandle(Tok);
   end;

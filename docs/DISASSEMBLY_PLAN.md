@@ -512,9 +512,10 @@ flagged as likely STOP candidates:**
 
 ## Traps
 
-- The adapter builds with `-$Q+ -$R+` while DevTools and `RunTests.cfg` do not.
-  Address arithmetic on debuggee-supplied values must be pinned per unit or a
-  defect will exist only in the adapter.
+- The adapter builds with `-$Q+ -$R+`; since 0.9.4 so do the MCP server and
+  `RunTests.cfg`, while the DevTools still do not (`TRAPS.md`). Address
+  arithmetic on debuggee-supplied values that wraps on purpose switches the
+  check off with the save-and-restore pair, round that statement only.
 - Reading instruction bytes across a page boundary into unmapped memory must
   truncate, not fail the whole request: a disassembly window near the end of a
   section is a normal case.

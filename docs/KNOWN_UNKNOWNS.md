@@ -1934,19 +1934,31 @@ locals where the frame is not at `rbp`, a MAP reader with nothing to index,
 the overflow-checking switches of `WinDebuggerBase.pas`). None of these is
 fixed.
 
-- **The adapter is the only build that checks overflow, and no test runs the
-  engine that way.** `RvaToVA` raised `EIntOverflow` in the adapter for every
-  address of a module mapped under the executable, and nothing in the suite
-  could see it: `RunTests`, the MCP server and the DevTools compile
-  `DebuggerCore` with `Q-`. The conversion is fixed; the gap is not. Until
-  0.9.3 the first `{$Q-}` / `{$Q+}` pair of `WinDebuggerBase.pas` happened to
-  switch checking ON for the rest of that unit in those builds as well; with
-  the pairs made to restore the state, the test runner now compiles the whole
-  unit without it. The same pairs are still written the old way in
-  `ModuleSymbolLoader`, `DebugSession`, `JclDebugReader`, `MapFileReader`,
-  `TargetLayout`, `ZydisDisassembler` and `DelphiValueReaders`. To decide:
-  build `RunTests` with `-$Q+ -$R+` like the adapter, or pin the switches in
-  the units.
+- **A debug event whose handler raises is not continued.** Found while the
+  three builds were given the same checking switches (`TRAPS.md`): an
+  exception that leaves `ProcessOneEvent` between `WaitForDebugEvent` and
+  `ContinueDebugEvent` no longer ends the adapter or the MCP server
+  (`TDebugSession.PumpGuarded` reports it and the loop goes on), but the event
+  stays pending, so the debuggee stays suspended until the session is stopped.
+  For the events that are always continued (module load and unload, thread
+  start and exit, a debug string) a `finally` round the handler would let the
+  program go on; for an exception event (a breakpoint half handled) no
+  continue status is known to be safe. Not provoked by any test: the only
+  failure the suite injects is in the stop notification, after the engine has
+  finished with the event.
+- **The DevTools still compile the engine without range and overflow
+  checking**, and nothing traces a check exception inside the adapter or the
+  MCP server process: `RUNTESTS_TRACE_CHECKS` sees the runner only, so in
+  those two a check exception that a `try..except` swallows (a symbol format
+  skipped, a module's callback) shows in the log and nowhere else.
+- **An exception on a reader's index thread ends the thread and is written
+  nowhere.** `TMapFile.BuildIndexBackground` runs in an anonymous thread with
+  nothing round it; the RTL keeps the exception as the thread's
+  `FatalException` and the reader is left without what the thread had not
+  published yet (the publics, for the MAP). The overflow in
+  `SegmentRvaFromToken` went that way and was found by the runner's trace, not
+  by a test or a log line. To decide: log it where it ends, and whether a
+  reader that failed half way should say so to whoever asks it.
 - **A leaf routine shows no locals on x64.** A compiled routine that makes no
   call and has no locals has no prologue and no unwind data
   (`mov [rsp+8], ecx` is its first instruction); the frame-size probe does not

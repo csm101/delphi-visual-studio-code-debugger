@@ -2666,14 +2666,42 @@ events; the numbers of "Code patches", "Cost" say what a large module costs.
 
 ```
 while not exited do
-  if launched then FDebugger.ProcessOneEvent              // 10 ms timeout
   drain MsgQueue (non-blocking) → ProcessRequest          // DAP requests
-  if FDebugger.HasExited then drain remaining queue and exit
+  if launched then FSession.PumpGuarded                   // one debug event, 10 ms timeout
+  if FSession.HasExited then drain remaining queue and exit
 ```
 
-Each iteration handles at most one debug event followed by every
-queued DAP request. The 10 ms timeout caps latency when both ends are
-quiet.
+Each iteration handles every queued DAP request followed by at most one
+debug event. The 10 ms timeout caps latency when both ends are
+quiet. `TMcpServer.Run` has the same shape: one JSON-RPC message, the pump,
+then the deferred answer of an armed wait.
+
+### Build switches, and where an exception goes
+
+The adapter (`VisualStudioCodeDelphiDebugger.cfg` and its `.dproj`), the MCP
+server (`MCPDebugger\DelphiDebuggerMcp.cfg`) and the test runner
+(`DebuggerTests\RunTests.cfg`) are compiled with range and overflow checking
+(`-$R+ -$Q+`): the two front ends raise in the same places, and the suite --
+most of which runs the engine inside `RunTests.exe` -- runs what ships
+(`TRAPS.md` has what it cost when they differed, and the form a unit uses to
+switch a check off round arithmetic that wraps on purpose). An `EIntOverflow`
+or `ERangeError`, like any other exception, ends up here:
+
+| raised in | adapter (DAP) | MCP server |
+|---|---|---|
+| a request handler | `ProcessRequest` answers `success:false`, "Internal adapter error: ..." and logs the stack; the session goes on | `DispatchToolsCall` answers a tool error, "EIntOverflow: Integer overflow"; the session goes on |
+| the deferred answer of a wait (`wait_until_stopped`, `continue_and_wait`, a step) | — | `AnswerPendingWait` answers a tool error. Until 0.9.4 it left `Run`: the server ended |
+| the pump: the handling of a debug event, or the front end's own stop handler | `TDebugSession.PumpGuarded`: a notice in the Debug Console, the stack in the log, the loop goes on. Until 0.9.4 it left `Run`: the adapter printed "Fatal: ..." and ended, and a launched debuggee with it | the same `PumpGuarded`; the notice is in `get_debugger_output`. Until 0.9.4 the server ended |
+| the host's callback at a module load, a symbol format being loaded | caught where it is raised and logged ("OnDllLoaded host exception", "TDS load failed ... continuing with MAP"): the module goes without that format | the same |
+| a reader's index thread (`TMapFile.BuildIndexBackground`) | the thread ends; nothing is logged, and the reader keeps only what was published before (`KNOWN_UNKNOWNS.md`) | the same |
+| a JSON-RPC method that is not a tool call | — | logged; the request is not answered |
+
+`PumpGuarded` does not finish what the pump was doing: a debug event whose
+handler raised before continuing it stays pending, and a stop whose
+notification raised is not announced (`KNOWN_UNKNOWNS.md`). `Pump` itself
+still raises, for a host that runs in the caller's process and must see the
+exception -- a test asserting inside a callback.
+`PumpGuarded_AStopHandlerThatRaises_IsReportedOnceAndTheSessionGoesOn`.
 
 ### Run loop / disconnect robustness
 

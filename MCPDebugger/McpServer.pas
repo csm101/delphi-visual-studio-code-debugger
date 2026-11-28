@@ -103,6 +103,9 @@ type
 
     procedure ArmWait(const IdJson: string; TimeoutMs: Integer; Extra: TJSONObject = nil);
     procedure FulfilPendingWait;
+    // Sends the deferred answer of the armed wait: the snapshot, or the error
+    // that building it raised.
+    procedure AnswerPendingWait;
     // launch_project / attach_to_project: DDK's debug target as the launch or
     // attach request, through the same path launch_debuggee / attach_to_process use.
     procedure HandleLaunchProject(const IdJson: string; Args: TJSONObject);
@@ -664,24 +667,40 @@ begin
   PerformAttach(IdJson, Pid, PName, KillOnDetach, Opts, WarningsPayload(Target));
 end;
 
+procedure TMcpServer.AnswerPendingWait;
+// The answer of wait_until_stopped / continue_and_wait / a step is sent from
+// the main loop, not from DispatchToolsCall, so it is outside the try..except
+// every other tool answer is built in. The snapshot reads the stack and the
+// locals of the stop; an exception there left Run and ended the server. It is
+// answered as any failing tool is.
+begin
+  FWait.Active := False;
+  var IdJson := FWait.IdJson;
+  try
+    SendSnapshotResult(IdJson);
+  except
+    on E: Exception do begin
+      // SendSnapshotResult owns the extra fields and did not get to free them.
+      FreeAndNil(FWait.Extra);
+      SendToolError(IdJson, E.ClassName + ': ' + E.Message);
+    end;
+  end;
+end;
+
 procedure TMcpServer.FulfilPendingWait;
 begin
   if not FWait.Active then
     Exit;
-  if (FSession.StopGeneration > FWait.Baseline) or FSession.HasExited then begin
-    FWait.Active := False;
-    SendSnapshotResult(FWait.IdJson);
-  end;
+  if (FSession.StopGeneration > FWait.Baseline) or FSession.HasExited then
+    AnswerPendingWait;
 end;
 
 procedure TMcpServer.CheckWaitTimeout;
 begin
   if not FWait.Active then
     Exit;
-  if GetTickCount64 >= FWait.Deadline then begin
-    FWait.Active := False;
-    SendSnapshotResult(FWait.IdJson);  // snapshot reports state=running
-  end;
+  if GetTickCount64 >= FWait.Deadline then
+    AnswerPendingWait;  // snapshot reports state=running
 end;
 
 procedure TMcpServer.DispatchInitialize(const IdJson: string);
@@ -2029,8 +2048,13 @@ begin
       end;
 
       if FSession.State in [dsLaunching, dsAttaching, dsRunning, dsStopped] then begin
-        FSession.Pump;
-        DidWork := True;
+        // Guarded, as in the DAP adapter: an exception in the pump is reported
+        // (get_debugger_output shows the notice) instead of ending this loop
+        // and the server with it. A pump that raised did not wait for an
+        // event, so it does not count as work: the loop sleeps below rather
+        // than spin on a failure that repeats.
+        if FSession.PumpGuarded then
+          DidWork := True;
       end;
 
       FulfilPendingWait;

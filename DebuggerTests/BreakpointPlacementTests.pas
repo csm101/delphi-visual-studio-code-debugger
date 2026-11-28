@@ -1871,9 +1871,9 @@ begin
       FHookNote := 'the MAP of the package has no address for CTOR_BODY';
       Exit;
     end;
-    {$Q-}
+    {$IFOPT Q+}{$DEFINE BPTEST_RESTORE_Q}{$Q-}{$ENDIF}
     FHookProbeVA := Session.Debugger.ImageBase + Rva;
-    {$Q+}
+    {$IFDEF BPTEST_RESTORE_Q}{$Q+}{$UNDEF BPTEST_RESTORE_Q}{$ENDIF}
     var Verdict: TRoutineLine;
     if not Session.CodeAnalysis.TryAnalyzeAddress(FHookProbeVA, Verdict) then begin
       FHookNote := 'the analysis had nothing to say about the package from its MAP';

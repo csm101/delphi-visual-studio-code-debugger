@@ -687,9 +687,9 @@ begin
     AddrPart   := Trimmed.Substring(ColonPos + 1, HexLen);
     LinearAddr := StrToInt64Def('$' + AddrPart, 0);
     if (LinearAddr > 0) and (LinearAddr >= FPreferredBase) then begin
-      {$Q-}
+      {$IFOPT Q+}{$DEFINE MAPRD_RESTORE_Q}{$Q-}{$ENDIF}
       FSegmentBaseRvas.AddOrSetValue(SegNum, (LinearAddr - FPreferredBase) + FOutputRvaShift);
-      {$Q+}
+      {$IFDEF MAPRD_RESTORE_Q}{$Q+}{$UNDEF MAPRD_RESTORE_Q}{$ENDIF}
     end;
   end;
 end;
@@ -1742,10 +1742,10 @@ begin
         if Range.EndRva - StartRva < Span then
           Span := Range.EndRva - StartRva;
       end;
-      {$Q-}
+      {$IFOPT Q+}{$DEFINE MAPRD_RESTORE_Q}{$Q-}{$ENDIF}
       Result[Count].StartRva := StartRva;
       Result[Count].EndRva   := StartRva + Span;
-      {$Q+}
+      {$IFDEF MAPRD_RESTORE_Q}{$Q+}{$UNDEF MAPRD_RESTORE_Q}{$ENDIF}
       Result[Count].Name     := Name;
       Result[Count].EndIsApproximate := True;
       Inc(Count);
@@ -2001,7 +2001,16 @@ begin
   FSegmentBaseRvas.TryGetValue(SegNum, BaseRva);
   Offset := StrToInt64Def('$' + Token.Substring(ColonPos + 1), 0);
   if Offset = 0 then Exit;
+  // The sum wraps on purpose, as the segment bases do (ParseSegmentTableEager):
+  // BaseRva carries the shift of a module mapped below the main image, which is
+  // `Base - exeImageBase` modulo 2^64, and one public of every MAP has a
+  // negative offset (`SysInit.__ImageBase`, the image base seen from its
+  // segment: `0003:FFFC8000`). Under overflow checking the two together raised
+  // EIntOverflow on the index thread, which ended before a single public was
+  // published: the MAP of such a module named no routine for the whole session.
+  {$IFOPT Q+}{$DEFINE MAPRD_RESTORE_Q}{$Q-}{$ENDIF}
   Rva    := BaseRva + Offset;
+  {$IFDEF MAPRD_RESTORE_Q}{$Q+}{$UNDEF MAPRD_RESTORE_Q}{$ENDIF}
   Result := True;
 end;
 

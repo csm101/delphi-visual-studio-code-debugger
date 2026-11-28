@@ -92,7 +92,8 @@ uses
   CoverageCollectorTests in 'CoverageCollectorTests.pas',
   SampleWalk      in '..\DebuggerCore\SampleWalk.pas',
   SampleWalkTests in 'SampleWalkTests.pas',
-  X86CallStackTests in 'X86CallStackTests.pas';
+  X86CallStackTests in 'X86CallStackTests.pas',
+  CheckExceptionTrace in 'CheckExceptionTrace.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because
@@ -191,12 +192,17 @@ end;
 // FNV-1a. Any stable hash would do; what matters is that shard membership is a
 // pure function of the name, so re-running "shard 3 of 8" reruns the same tests
 // even if discovery order changes.
+//
+// The multiplication wraps modulo 2^32 by definition of the hash, and the
+// runner is compiled with overflow checking (RunTests.cfg), like the adapter.
 function StableHash(const S: string): Cardinal;
 begin
   Result := 2166136261;
   for var I := 1 to Length(S) do begin
     Result := Result xor Ord(S[I]);
+    {$IFOPT Q+}{$DEFINE RUNTESTS_RESTORE_Q}{$Q-}{$ENDIF}
     Result := Result * 16777619;
+    {$IFDEF RUNTESTS_RESTORE_Q}{$Q+}{$UNDEF RUNTESTS_RESTORE_Q}{$ENDIF}
   end;
 end;
 
@@ -259,6 +265,9 @@ begin
   // one session database: do that and nothing else.
   if RunStoreWriterIfAsked then
     Exit;
+  // RUNTESTS_TRACE_CHECKS=1: note every EIntOverflow / ERangeError raised in this
+  // process, caught or not, and say where when the run ends.
+  StartCheckExceptionTraceIfAsked;
   try
     TDUnitX.CheckCommandLine;
     Runner  := TDUnitX.CreateRunner;
@@ -291,6 +300,7 @@ begin
     end;
 
     Results := Runner.Execute;
+    WriteCheckExceptionReport;
 
     if not Results.AllPassed then
       System.ExitCode := EXIT_ERRORS;

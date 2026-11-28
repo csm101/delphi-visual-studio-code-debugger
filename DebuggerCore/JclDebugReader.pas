@@ -223,9 +223,9 @@ begin
   FStream := AStream;                 // takes ownership
   FShift  := OutputRvaShift;
   FLoRva  := OutputRvaShift;
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
   FHiRva  := OutputRvaShift + ImageSize;
-  {$Q+}{$R+}
+  {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
   FScanner := TJclBinDebugScanner.Create(FStream, True, False);
   // Prime the lazy line/proc caches now, on the single load thread, so later
   // concurrent reads never trigger a mutating build (belt-and-suspenders with
@@ -260,9 +260,9 @@ end;
 
 function TJclFileReader.ExeRvaToScannerAddr(Rva: UInt64): DWORD;
 begin
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
   Result := DWORD(Rva - FShift - MODULE_CODE_OFFSET);
-  {$Q+}{$R+}
+  {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
 end;
 
 function TJclFileReader.RvaToSourceLine(Rva: UInt64; out Loc: TSourceLocation): Boolean;
@@ -331,9 +331,9 @@ begin
       if Val = MaxInt then Break;
       Inc(CurrVA, DWORD(Val));
       ReadVarint; // line-number delta (unused for the RVA index)
-      {$Q-}{$R-}
+      {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
       List.Add(UInt64(CurrVA) + MODULE_CODE_OFFSET + FShift);
-      {$Q+}{$R+}
+      {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
     end;
     List.Sort;
     // Dedup.
@@ -391,9 +391,9 @@ begin
     var Offset: Integer;
     var Nm := FScanner.ProcNameFromAddr(Addr, Offset);
     if Nm = '' then Exit;
-    {$Q-}{$R-}
+    {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
     FuncRva := Rva - UInt64(Offset);
-    {$Q+}{$R+}
+    {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
     Result := True;
   finally
     FLock.Leave;
@@ -450,7 +450,7 @@ begin
   var Addr: DWORD := 0;
   var NameId := 0;
   var Value := 0;
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
   while TJclScannerAccess.ReadValue(P, Value) do begin
     Inc(Addr, DWORD(Value));
     TJclScannerAccess.ReadValue(P, Value);
@@ -461,7 +461,7 @@ begin
     Result[Count].NameId := NameId;
     Inc(Count);
   end;
-  {$Q+}{$R+}
+  {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
   SetLength(Result, Count);
 end;
 
@@ -472,9 +472,9 @@ end;
 
 function TJclFileReader.ScannerAddrToRva(Addr: DWORD): UInt64;
 begin
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
   Result := UInt64(Addr) + MODULE_CODE_OFFSET + FShift;
-  {$Q+}{$R+}
+  {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
 end;
 
 // Index of the last entry starting at or below Addr, continuing from Cursor
@@ -505,7 +505,7 @@ var
     var Line := 0;
     var Value := 0;
     var Ascending := True;
-    {$Q-}{$R-}
+    {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
     while TJclScannerAccess.ReadValue(P, Value) do begin
       var Previous := Addr;
       Inc(Addr, DWORD(Value));
@@ -519,7 +519,7 @@ var
       Pairs[Count].Line := Line;
       Inc(Count);
     end;
-    {$Q+}{$R+}
+    {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
     SetLength(Pairs, Count);
     if Ascending then
       Exit;
@@ -621,7 +621,7 @@ var
     var Count := 0;
     var Current := Default(TSymbol);
     var Value := 0;
-    {$Q-}{$R-}
+    {$IFOPT Q+}{$DEFINE JCLDBG_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE JCLDBG_RESTORE_R}{$R-}{$ENDIF}
     while TJclScannerAccess.ReadValue(P, Value) do begin
       Inc(Current.Addr, DWORD(Value));
       TJclScannerAccess.ReadValue(P, Value);
@@ -633,7 +633,7 @@ var
       Symbols[Count] := Current;
       Inc(Count);
     end;
-    {$Q+}{$R+}
+    {$IFDEF JCLDBG_RESTORE_Q}{$Q+}{$UNDEF JCLDBG_RESTORE_Q}{$ENDIF}{$IFDEF JCLDBG_RESTORE_R}{$R+}{$UNDEF JCLDBG_RESTORE_R}{$ENDIF}
     SetLength(Symbols, Count);
   end;
 

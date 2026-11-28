@@ -1013,18 +1013,18 @@ end;
 
 function TRoutineAnalyzer.VaOf(Rva: Int64): UInt64;
 begin
-  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  {$IFOPT Q+}{$DEFINE ROUTAN_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE ROUTAN_RESTORE_R}{$R-}{$ENDIF}
   Result := FInput.ImageBase + UInt64(Rva);
-  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+  {$IFDEF ROUTAN_RESTORE_Q}{$Q+}{$UNDEF ROUTAN_RESTORE_Q}{$ENDIF}{$IFDEF ROUTAN_RESTORE_R}{$R+}{$UNDEF ROUTAN_RESTORE_R}{$ENDIF}
 end;
 
 function TRoutineAnalyzer.RvaOfVa(VA: UInt64): Int64;
 // Module-relative address of a VA. Wraps on purpose: an address below the base
 // comes out negative, which every caller treats as "not in the routine".
 begin
-  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  {$IFOPT Q+}{$DEFINE ROUTAN_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE ROUTAN_RESTORE_R}{$R-}{$ENDIF}
   Result := Int64(VA - FInput.ImageBase);
-  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+  {$IFDEF ROUTAN_RESTORE_Q}{$Q+}{$UNDEF ROUTAN_RESTORE_Q}{$ENDIF}{$IFDEF ROUTAN_RESTORE_R}{$R+}{$UNDEF ROUTAN_RESTORE_R}{$ENDIF}
 end;
 
 function TRoutineAnalyzer.InRoutine(Rva: Int64): Boolean;

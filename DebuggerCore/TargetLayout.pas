@@ -194,23 +194,23 @@ begin
   // -- and one such exception loses an entire `variables` response rather than
   // rejecting the single bad address. Wrapping yields an address the following
   // read rejects on its own, which is the wanted answer.
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE TGTLAY_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE TGTLAY_RESTORE_R}{$R-}{$ENDIF}
   Result := Base + UInt64(Int64(Delta));
-  {$Q+}{$R+}
+  {$IFDEF TGTLAY_RESTORE_Q}{$Q+}{$UNDEF TGTLAY_RESTORE_Q}{$ENDIF}{$IFDEF TGTLAY_RESTORE_R}{$R+}{$UNDEF TGTLAY_RESTORE_R}{$ENDIF}
 end;
 
 function TTargetLayout.DynArrayLengthAddr(DataPtr: UInt64): UInt64;
 begin
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE TGTLAY_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE TGTLAY_RESTORE_R}{$R-}{$ENDIF}
   Result := UInt64(Int64(DataPtr) + DynArrayLengthOffset);
-  {$Q+}{$R+}
+  {$IFDEF TGTLAY_RESTORE_Q}{$Q+}{$UNDEF TGTLAY_RESTORE_Q}{$ENDIF}{$IFDEF TGTLAY_RESTORE_R}{$R+}{$UNDEF TGTLAY_RESTORE_R}{$ENDIF}
 end;
 
 function TTargetLayout.DynArrayRefCountAddr(DataPtr: UInt64): UInt64;
 begin
-  {$Q-}{$R-}
+  {$IFOPT Q+}{$DEFINE TGTLAY_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE TGTLAY_RESTORE_R}{$R-}{$ENDIF}
   Result := UInt64(Int64(DataPtr) + DynArrayRefCountOffset);
-  {$Q+}{$R+}
+  {$IFDEF TGTLAY_RESTORE_Q}{$Q+}{$UNDEF TGTLAY_RESTORE_Q}{$ENDIF}{$IFDEF TGTLAY_RESTORE_R}{$R+}{$UNDEF TGTLAY_RESTORE_R}{$ENDIF}
 end;
 
 function TTargetLayout.Is64Bit: Boolean;

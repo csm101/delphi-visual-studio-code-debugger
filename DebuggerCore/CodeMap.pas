@@ -471,9 +471,9 @@ function TModuleCodeMap.ToModuleRva(ProviderRva: UInt64; out Rva: Cardinal): Boo
 // a module loaded BELOW the main executable is `Base - exeImageBase` modulo
 // 2^64, and the provider added it with the same wrap-around.
 begin
-  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  {$IFOPT Q+}{$DEFINE CODEMAP_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE CODEMAP_RESTORE_R}{$R-}{$ENDIF}
   var Relative: UInt64 := ProviderRva - FRvaShift;
-  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+  {$IFDEF CODEMAP_RESTORE_Q}{$Q+}{$UNDEF CODEMAP_RESTORE_Q}{$ENDIF}{$IFDEF CODEMAP_RESTORE_R}{$R+}{$UNDEF CODEMAP_RESTORE_R}{$ENDIF}
   Rva := 0;
   Result := Relative < FLimit;
   if Result then
@@ -484,9 +484,9 @@ function TModuleCodeMap.ToModuleEnd(ProviderEndRva: UInt64; StartRva: Cardinal):
 // A routine's exclusive end, held to [StartRva, image end]. An end below the
 // start is a damaged record: the routine is kept, empty.
 begin
-  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  {$IFOPT Q+}{$DEFINE CODEMAP_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE CODEMAP_RESTORE_R}{$R-}{$ENDIF}
   var Relative: UInt64 := ProviderEndRva - FRvaShift;
-  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+  {$IFDEF CODEMAP_RESTORE_Q}{$Q+}{$UNDEF CODEMAP_RESTORE_Q}{$ENDIF}{$IFDEF CODEMAP_RESTORE_R}{$R+}{$UNDEF CODEMAP_RESTORE_R}{$ENDIF}
   var Highest: UInt64 := FLimit;
   if Highest > High(Cardinal) then
     Highest := High(Cardinal);
@@ -627,9 +627,9 @@ end;
 function TModuleCodeMap.ToProviderRva(Rva: Cardinal): UInt64;
 // The reverse of ToModuleRva, with the same wrap-around.
 begin
-  {$OVERFLOWCHECKS OFF}{$RANGECHECKS OFF}
+  {$IFOPT Q+}{$DEFINE CODEMAP_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE CODEMAP_RESTORE_R}{$R-}{$ENDIF}
   Result := UInt64(Rva) + FRvaShift;
-  {$OVERFLOWCHECKS ON}{$RANGECHECKS ON}
+  {$IFDEF CODEMAP_RESTORE_Q}{$Q+}{$UNDEF CODEMAP_RESTORE_Q}{$ENDIF}{$IFDEF CODEMAP_RESTORE_R}{$R+}{$UNDEF CODEMAP_RESTORE_R}{$ENDIF}
 end;
 
 class function TModuleCodeMap.CreateEmpty(const ModuleName: string;

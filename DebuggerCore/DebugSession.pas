@@ -176,6 +176,9 @@ type
     FOnStopped: TSessionStoppedEvent;
     FOnExited:  TSessionExitedEvent;
     FOnOutput:  TSessionOutputEvent;
+    // The failure PumpGuarded reported last: one that recurs on every turn of
+    // the front end's loop is said once, not a hundred times a second.
+    FLastPumpFailure: string;
     FOnDllLoadedHook:           TSessionDllLoadedEvent;
     FOnModuleSymbolsLoadedHook: TSessionModuleSymbolsEvent;
     FOnBreakpointChanged:       TSessionBpChangedEvent;
@@ -464,6 +467,13 @@ type
     procedure Terminate;   // kill the target (dsTerminated)
     procedure StopDebugging; // detach an attached session, terminate a launched one
     procedure Pump;        // process one debug event; must run on the launch thread
+    /// <summary>Pump for a front end's main loop. An exception that escapes the
+    /// pump is reported as a debugger notice (once for as long as it stays the
+    /// same) and logged, instead of ending the caller's loop and with it the
+    /// adapter or the MCP server. Must run on the launch thread, like
+    /// Pump.</summary>
+    /// <returns>False when the pump raised, True otherwise.</returns>
+    function  PumpGuarded: Boolean;
 
     // State.
     function  State: TDebugSessionState;
@@ -1359,6 +1369,40 @@ begin
   RetryWaitingLineProbes;
   if FProfiler.Active then
     FProfiler.Pump;
+end;
+
+function TDebugSession.PumpGuarded: Boolean;
+// Every request of the two front ends answers with an error when its handler
+// raises, and the session goes on. The pump was the one stage of their loops
+// with nothing round it: an exception in the handling of a debug event, or in
+// the front end's own stop handler, left the loop and ended the process -- the
+// adapter with "Fatal: Integer overflow" on stderr, the MCP server likewise,
+// taking a launched debuggee with it. The cause is not swallowed here: it goes
+// to the user as a debugger notice and to the log with its stack.
+//
+// What this cannot do is finish what the pump was doing. A debug event whose
+// handler raised before continuing it leaves the debuggee suspended, and a stop
+// whose handler raised is not announced; the notice says so.
+begin
+  Result := True;
+  try
+    Pump;
+  except
+    on E: Exception do begin
+      Result := False;
+      var Failure := E.ClassName + ': ' + E.Message;
+      if Failure = FLastPumpFailure then
+        Exit;
+      FLastPumpFailure := Failure;
+      DapLog('EXCEPTION in the debug-event pump: ' + Failure);
+      if E.StackTrace <> '' then
+        DapLog('  raised at:'#13#10 + E.StackTrace);
+      HandleEngineNotice(Format('Delphi debugger: internal error while handling a debug event (%s). ' +
+        'The session is kept, but what the debugger was doing is incomplete: if the program no longer ' +
+        'responds, or a stop is not shown, stop the session and start it again. The debugger log has the details.',
+        [Failure]));
+    end;
+  end;
 end;
 
 procedure TDebugSession.RejudgeBreakpointsOfModulesThatBecameReady;
@@ -3091,9 +3135,9 @@ begin
     Addresses := Placement.SourceBreakpointAddresses(SourceFile, Line)
   else
     for var Rva in FDebugInfo.SourceLineToRvaCandidates(SourceFile, Line) do begin
-      {$Q-}
+      {$IFOPT Q+}{$DEFINE DBGSESS_RESTORE_Q}{$Q-}{$ENDIF}
       Addresses := Addresses + [Base + Rva];
-      {$Q+}
+      {$IFDEF DBGSESS_RESTORE_Q}{$Q+}{$UNDEF DBGSESS_RESTORE_Q}{$ENDIF}
     end;
   if Length(Addresses) = 0 then
     Exit;
@@ -4376,9 +4420,9 @@ var
       if Anchor = 0 then Continue;
       for var K := -16 to 32 do begin
         var Slot: UInt64 := 0;
-        {$Q-}{$R-}
+        {$IFOPT Q+}{$DEFINE DBGSESS_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE DBGSESS_RESTORE_R}{$R-}{$ENDIF}
         var SlotAddr := Anchor + UInt64(Int64(K) * Layout.PointerSize);
-        {$Q+}{$R+}
+        {$IFDEF DBGSESS_RESTORE_Q}{$Q+}{$UNDEF DBGSESS_RESTORE_Q}{$ENDIF}{$IFDEF DBGSESS_RESTORE_R}{$R+}{$UNDEF DBGSESS_RESTORE_R}{$ENDIF}
         if FDebugger.ReadProcessMemoryAt(SlotAddr, @Slot, Layout.PointerSize) and
            Consider(Slot, RequireExactClass) then
           Exit(True);
