@@ -1730,6 +1730,45 @@ spun a core for ever and kept its debuggee (fixed); the attach tools answer
 only after 30 s on a running program (not fixed, `KNOWN_UNKNOWNS.md`); the
 README said 46 tools where the server had 50.
 
+## Verified in increment 12: the sampling walkers
+
+2026-11-28, built ahead of its turn, in parallel with the coverage increments.
+`SampleWalk.pas` (`TStackSampler`, `TSampleModuleTable`, `IStackSampleTarget`),
+fixture `SampleWalkSample`, DevTool `SampleWalkCost`. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling walkers"; tests in
+`TEST_CATALOG.md`, "AJ" (26).
+
+One suspend, one context read, one copy of the stack, then a walk over the
+copy that reads nothing from the target once its modules' unwind data and
+code pages are cached.
+
+| | x64 | x86 |
+|---|---|---|
+| one sample of a running thread (suspend to resume, 7-8 frames) | 16 µs | 17 µs with `SuspendThread`, 39 µs with `Wow64SuspendThread` |
+| the walk alone, 11 / 126 frames | 0.8 / 7.7 µs | 0.6 / 5.5 µs |
+| the engine's walk, same stacks | 68 / 334 µs | 523 / 5 857 µs |
+
+Assumption 10 holds. The x64 walker agrees with `StackWalk64` on every walk
+(1 370 frames at 62 stops, 60 000 random suspensions). The x86 walker always
+contains the engine's walk and recovers the frames it loses.
+
+What was built differently from the sections above:
+
+- x86 unwinds every frame from its code, not only the top one: dcc32 makes
+  every routine without locals frameless, so a frameless-top rule loses a
+  caller for every such routine anywhere on the stack. The same loss is in
+  the debugger's own x86 call stack today; fixing it there is a separate
+  change.
+- x86 is symbol-free: the plan's "call-site test the engine already has"
+  needs the line table, which the sampler must not touch.
+- x86 has an oracle after all: the x64 build of the same fixture, checked by
+  dbghelp, shows the same chain stop for stop.
+- The capture needs no engine at all (handles only); the engine interface is
+  the pump thread's source of modules and threads.
+- `Wow64SuspendThread` stays the default. A plain `SuspendThread` is 21 µs
+  cheaper per sample and measured clean in 300 000 samples, but the window of
+  the 32-to-64-bit transition is not proven; to be decided at increment 13.
+
 ## Assumptions to measure
 
 After increment 0: 1, 2, 8, 15, 17 and 18 are settled as stated under

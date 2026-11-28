@@ -474,6 +474,20 @@ type
   );
   TRoutineAnalysisRules = set of TRoutineAnalysisRule;
 
+  /// <summary>Names the routine whose range holds an address.</summary>
+  /// <param name="Rva">Module-relative address.</param>
+  /// <returns>The name, or an empty string when no routine holds it.</returns>
+  TRoutineNameLookup = reference to function(Rva: Cardinal): string;
+
+  /// <summary>One piece of a routine as <c>.pdata</c> divides it: its body or
+  /// one of its funclets.</summary>
+  TRoutineCodePiece = record
+    /// <summary>First byte, module-relative.</summary>
+    BeginRva: Cardinal;
+    /// <summary>One past the last byte.</summary>
+    EndRva: Cardinal;
+  end;
+
   /// <summary>What an analyzer is built from.</summary>
   TRoutineAnalysisInput = record
     /// <summary>Machine mode of the module's code.</summary>
@@ -486,8 +500,21 @@ type
     /// relative to: the preferred base for a file, the load address for a
     /// live module.</summary>
     ImageBase: UInt64;
-    /// <summary>The module's code map. Not owned; must outlive the analyzer.</summary>
+    /// <summary>The module's code map. Not owned; must outlive the analyzer.
+    /// May be nil for an analyzer that is only ever asked about one routine
+    /// at a time through <c>AnalyzeAddressIn</c>; the next two fields then
+    /// say what the whole map would have said about the module.</summary>
     CodeMap: TModuleCodeMap;
+    /// <summary>Without a code map: every routine of the module whose name
+    /// contains <c>Ha</c>, as the whole map would hold it. That is the filter
+    /// the analysis applies to the map's own routines before it looks for the
+    /// few it must recognise by name (<c>Halt0</c>, the Delphi language
+    /// handler, the x86 exception stubs).</summary>
+    NamedRoutines: TArray<TCodeMapRoutine>;
+    /// <summary>Without a code map: the name of the routine whose range holds
+    /// an address, by the rule of <c>TModuleCodeMap.FindRoutine</c>; empty
+    /// when none does.</summary>
+    RoutineNameAt: TRoutineNameLookup;
     /// <summary>x64: location of the exception directory (<c>.pdata</c>).
     /// Leave both fields 0 to have it read from the PE header through
     /// <c>Reader</c>.</summary>
@@ -539,6 +566,10 @@ type
   private
     FInput:          TRoutineAnalysisInput;
     FMap:            TModuleCodeMap;
+    // The module's whole map as given at construction (nil without one). FMap
+    // is the map the routine being analysed is read from: the same, or the
+    // part AnalyzeAddressIn was handed.
+    FModuleMap:      TModuleCodeMap;
     FMode:           TZydisMachineMode;
     FIs64:           Boolean;
     FAvailable:      Boolean;
@@ -560,6 +591,8 @@ type
     FPdHandler:      TArray<Cardinal>;
     FPdData:         TArray<Cardinal>;
     FPdParent:       TArray<Integer>;
+    // Root function of each .pdata function, filled on first use (PiecesOfRoot).
+    FPdRoot:         TArray<Integer>;
     FDelphiHandlers: TDictionary<Cardinal, Boolean>;
     FUnmapped:       TArray<TUnmappedFunction>;
     FUnmappedBuilt:  Boolean;
@@ -694,6 +727,25 @@ type
     /// <returns>False on x86, without a decoder, and for an address no
     /// <c>.pdata</c> function holds.</returns>
     function CodeRegionOf(Rva: Cardinal; out RegionStart, RootStart: Cardinal): Boolean;
+    /// <summary>x64: every piece of the routine whose body starts at an
+    /// address -- that function of <c>.pdata</c> and each function whose root,
+    /// through nested funclets, it is.</summary>
+    /// <param name="RootStart">First byte of the body, as
+    /// <c>CodeRegionOf</c> reports it.</param>
+    /// <returns>The pieces, by ascending address; empty when <c>.pdata</c>
+    /// lists no function starting there.</returns>
+    function PiecesOfRoot(RootStart: Cardinal): TArray<TRoutineCodePiece>;
+    /// <summary>The verdict for an address inside ONE routine, given that
+    /// routine's part of the code map (<c>TModuleCodeMap.BuildAround</c>)
+    /// instead of the module's whole map. Identical to what
+    /// <c>AnalyzeAddress</c> answers with the whole map, for the addresses a
+    /// part exists for.</summary>
+    /// <param name="Part">The part: its routine 0 holds the address.</param>
+    /// <param name="Rva">Module-relative address.</param>
+    /// <returns>The verdict. <c>LineIndex</c> is an index into the PART's
+    /// records, or -1.</returns>
+    /// <exception cref="EArgumentException">The part does not hold the address.</exception>
+    function AnalyzeAddressIn(Part: TModuleCodeMap; Rva: Cardinal): TRoutineLine;
     /// <summary>Whether Zydis is loaded. False makes every analysis report
     /// "decoder unavailable".</summary>
     property Available: Boolean read FAvailable;
@@ -892,10 +944,11 @@ begin
   inherited Create;
   if not Assigned(Input.Reader) then
     raise EArgumentNilException.Create('TRoutineAnalyzer.Create: no byte reader');
-  if Input.CodeMap = nil then
-    raise EArgumentNilException.Create('TRoutineAnalyzer.Create: no code map');
+  if (Input.CodeMap = nil) and not Assigned(Input.RoutineNameAt) then
+    raise EArgumentNilException.Create('TRoutineAnalyzer.Create: no code map, and nothing that names a routine instead');
   FInput := Input;
   FMap   := Input.CodeMap;
+  FModuleMap := Input.CodeMap;
   FIs64  := Input.Mode = dmmLong64;
   if FIs64 then
     FMode := zmmLong64
@@ -1095,7 +1148,10 @@ begin
     FNoReturn := FNoReturn + [Rva];
   for var Rva in FInput.DelphiHandlerRvas do
     FDelphiHandlers.AddOrSetValue(Rva, True);
-  var Routines := FMap.Routines;
+  // Without a code map the caller supplies the routines this pass would keep.
+  var Routines := FInput.NamedRoutines;
+  if FModuleMap <> nil then
+    Routines := FModuleMap.Routines;
   for var I := 0 to High(Routines) do begin
     var Name := Routines[I].Name;
     if Pos('Ha', Name) = 0 then
@@ -1289,9 +1345,13 @@ begin
   if FDelphiHandlers.TryGetValue(HandlerRva, Result) then
     Exit;
   Result := False;
-  var Routine := FMap.FindRoutine(HandlerRva);
-  if Routine >= 0 then
-    Result := Pos('DelphiExceptionHandler', FMap.Routines[Routine].Name) > 0;
+  if FModuleMap = nil then
+    Result := Pos('DelphiExceptionHandler', FInput.RoutineNameAt(HandlerRva)) > 0
+  else begin
+    var Routine := FModuleMap.FindRoutine(HandlerRva);
+    if Routine >= 0 then
+      Result := Pos('DelphiExceptionHandler', FModuleMap.Routines[Routine].Name) > 0;
+  end;
   var SlotRva: Int64;
   if (not Result) and ThunkSlotAt(HandlerRva, SlotRva) then
     Result := Pos('DelphiExceptionHandler', ImportNameOfSlot(SlotRva)) > 0;
@@ -1378,6 +1438,13 @@ procedure TRoutineAnalyzer.BuildUnmapped;
 // directly follow it.
 begin
   if FUnmappedBuilt then
+    Exit;
+  // Which functions hold records outside every routine is a question about
+  // the whole module: an analyzer without the whole map knows none, and is
+  // never asked (AnalyzeAddressIn takes addresses inside a routine only).
+  if FMap <> FModuleMap then
+    Exit;
+  if FMap = nil then
     Exit;
   FUnmappedBuilt := True;
   if Length(FPdBegin) = 0 then
@@ -1630,6 +1697,48 @@ begin
   RegionStart := FPdBegin[Holder];
   RootStart   := FPdBegin[RootFunction(Holder)];
   Result := True;
+end;
+
+function TRoutineAnalyzer.PiecesOfRoot(RootStart: Cardinal): TArray<TRoutineCodePiece>;
+begin
+  Result := nil;
+  if (not FIs64) or (Length(FPdBegin) = 0) then
+    Exit;
+  var Root := FindPdataBeginningAt(RootStart);
+  if Root < 0 then
+    Exit;
+  // The root of every function, worked out once: one pass over .pdata.
+  if Length(FPdRoot) <> Length(FPdBegin) then begin
+    SetLength(FPdRoot, Length(FPdBegin));
+    for var I := 0 to High(FPdRoot) do
+      FPdRoot[I] := RootFunction(I);
+  end;
+  for var I := 0 to High(FPdRoot) do begin
+    if FPdRoot[I] <> Root then
+      Continue;
+    var Piece: TRoutineCodePiece;
+    Piece.BeginRva := FPdBegin[I];
+    Piece.EndRva   := FPdEnd[I];
+    Result := Result + [Piece];
+  end;
+end;
+
+function TRoutineAnalyzer.AnalyzeAddressIn(Part: TModuleCodeMap; Rva: Cardinal): TRoutineLine;
+begin
+  if (Part = nil) or (Part.FindRoutine(Rva) <> 0) then
+    raise EArgumentException.CreateFmt('TRoutineAnalyzer.AnalyzeAddressIn: the part does not hold $%x', [Rva]);
+  // Everything AnalyzeAddress reads of the map for an address inside a
+  // routine is that routine, the start of the next one and the routine's own
+  // records -- which is what the part holds. What it would read for an address
+  // OUTSIDE every routine (the file's other records, the functions .pdata
+  // lists beside the map's) is never reached from here.
+  var WholeMap := FMap;
+  FMap := Part;
+  try
+    Result := AnalyzeAddress(Rva);
+  finally
+    FMap := WholeMap;
+  end;
 end;
 
 { TRoutineAnalyzer: one routine }

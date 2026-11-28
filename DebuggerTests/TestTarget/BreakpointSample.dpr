@@ -46,6 +46,8 @@ program BreakpointSample;
 //              completes;
 //   -lib       loads BreakpointSampleLib.dll after reserving its preferred
 //              base, so that the loader has to relocate it;
+//   -locals    routines whose locals are not at rbp on x64: one without a
+//              frame pointer, and finally blocks run as funclets;
 //   -wait-debugger   first wait for a debugger to attach.
 //
 // Every instruction under a breakpoint in those scenarios starts by loading the
@@ -503,6 +505,98 @@ begin
     Halt(EXIT_WRONG_SUM);
 end;
 
+{ ------------------------------- locals where the frame is not at rbp -- }
+
+procedure NoteValue(Value: Integer);
+begin
+  GAcc := GStep + GAcc + Value;              // {BP:BS_NOTE_VALUE}
+end;
+
+// On x64 a routine with parameters and no locals has no frame pointer: its
+// prologue is `sub rsp, N` alone and its parameters are addressed through rsp.
+// rbp is still the CALLER's there. (It makes a call on purpose: without one it
+// would not even allocate, and a routine with no unwind data at all is one the
+// debugger declines to read locals of.)
+procedure FramelessTwo(First, Second: Integer);
+begin
+  NoteValue(First * Second);                 // {BP:BS_FRAMELESS_TWO}
+end;
+
+// A caller with a frame of its own, whose locals must not be what a stop in
+// FramelessTwo shows.
+procedure CallsFrameless(Seed: Integer);
+var
+  Left, Right: Integer;
+begin
+  Left  := Seed + 4;
+  Right := Seed + 9;
+  FramelessTwo(Left, Right);                 // {BP:BS_FRAMELESS_CALL}
+  GAcc := GStep + GAcc + Left + Right;
+end;
+
+// On x64 the finally block below exists a second time as a funclet, a function
+// of its own that the exception dispatch calls with the routine's frame in rdx.
+// A stop there must still show THIS routine's parameters and locals. The call
+// in the middle is on purpose: rdx is a volatile register.
+procedure FinallyWithLocals(Fail: Boolean; Seed: Integer);
+var
+  Before, After: Integer;
+begin
+  Before := Seed + 100;
+  After  := Seed + 200;
+  try
+    if Fail then
+      raise EAbort.Create('locals');
+  finally
+    GAcc := GStep + GAcc + Before;           // {BP:BS_FUNCLET_FIRST}
+    NoteValue(After);                        // {BP:BS_FUNCLET_CALL}
+    GAcc := GStep + GAcc + After + Seed;     // {BP:BS_FUNCLET_AFTER_CALL}
+  end;
+end;
+
+// The same shape one level down, so that the funclet of the OUTER activation
+// runs while the frame of the inner one -- the same routine -- is still on the
+// stack below it.
+procedure FinallyRecursing(Level: Integer);
+var
+  Mine: Integer;
+begin
+  Mine := Level * 10 + 1;
+  try
+    if Level > 0 then
+      FinallyRecursing(Level - 1)
+    else
+      raise EAbort.Create('deep');
+  finally
+    GAcc := GStep + GAcc + Mine;             // {BP:BS_FUNCLET_RECURSING}
+  end;
+end;
+
+procedure RunLocals;
+begin
+  GAcc := 0;
+  CallsFrameless(1);
+  FinallyWithLocals(False, 1);
+  try
+    FinallyWithLocals(True, 2);
+  except
+    on E: EAbort do
+      GAcc := GStep + GAcc;
+  end;
+  try
+    FinallyRecursing(2);
+  except
+    on E: EAbort do
+      GAcc := GStep + GAcc;                  // {BP:BS_LOCALS_DONE}
+  end;
+  // What the statements above compute untouched: thirteen additions of GStep,
+  // and the values added with them.
+  var Expected := 13 * GStep + (5 * 10) + (5 + 10) + (101 + 201 + 201 + 1) + (102 + 202 + 202 + 2) +
+    (1 + 11 + 21);
+  if GAcc <> Expected then
+    Halt(EXIT_WRONG_SUM);
+end;
+
 procedure WaitForADebugger;
 begin
   for var Round := 1 to 2000 do begin
@@ -534,6 +628,8 @@ begin
     RunFault
   else if FindCmdLineSwitch('lib') then
     RunLib
+  else if FindCmdLineSwitch('locals') then
+    RunLocals
   else
     Result := False;
 end;

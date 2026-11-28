@@ -1758,9 +1758,18 @@ end;
 
 function TMapFile.BackgroundIndexingPending: Boolean;
 begin
+  // "Pending" means a worker is running that will publish the index. With no
+  // worker -- nothing was loaded: the file does not exist, is empty or could
+  // not be mapped -- or with one that ended without publishing (cancelled, or
+  // failed), nothing is pending and nothing ever will be ready. Answering
+  // "pending" for those, as this did, had every caller that polls for the
+  // index wait for ever: the routine analysis never looked at the module.
+  // Read BEFORE the flag: a worker that publishes and ends between the two
+  // reads is then seen as ready, never as "ended without publishing".
+  var WorkerRuns := (FIndexThread <> nil) and not FIndexThread.Finished;
   FLock.Acquire;
   try
-    Result := not FPubsReady;
+    Result := (not FPubsReady) and WorkerRuns;
   finally
     FLock.Release;
   end;

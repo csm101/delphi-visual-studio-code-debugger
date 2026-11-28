@@ -3140,6 +3140,239 @@ test checks all six); attach on x86 and in a packaged application; a module
 whose only line provider is a MAP still being indexed at its load event
 (`Waiting`); a store that cannot be written while a collection runs.
 
+## AI. Engine defects fixed for 0.9.4
+
+Each was open in `KNOWN_UNKNOWNS.md`; each test fails with its fix taken out
+(the negative control is named with the test). Fixtures: `ProfilerSample`
+(`-raisecaught`, `-pkgloadeval`, `-pkgtake`), `BreakpointSample` (`-recurse`,
+`-locals`), the new `LowModuleSample` with `BreakpointSampleLib.dll`.
+
+- [x] **A detach at a first-chance exception stop leaves the exception to the
+      program** (`Detach_AtAFirstChanceExceptionStop_LeavesTheExceptionToTheProgram`,
+      `CodePatchTests.pas`, attach with the Delphi filter on, both bitnesses):
+      the program raises once and catches it; detached from at the stop, it
+      must end with code 0. Control (the held event released with
+      `DBG_CONTINUE`): exit code 3 on x64, 1 on x86 -- the `raise` returned
+      like a call.
+- [x] **The first question about a routine does not build the module's whole
+      code map** (`FirstQuestionAboutARoutine_BuildsItsPartOfTheMap_NotTheWholeMap`,
+      `BreakpointPlacementTests.pas`, a counting provider in front of the TD32
+      reader, both bitnesses): two verdicts and the copies of a line with no
+      call to `LineRecordTable` / `RoutineRanges`; a whole-module request then
+      builds the whole map. Control (the part switched off): two whole-table
+      calls for the first verdict.
+- [x] **The part of the map answers what the whole map answers**
+      (`PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures`):
+      for every line record of twelve fixture binaries (both bitnesses, a DLL,
+      a package) and of three 32-bit ones with their MAP as second routine
+      provider, and for the byte behind each record: the verdict with its
+      reason and block end, the plant decision with its reason, and the copies
+      of the line, from the part and from the whole map. Not vacuous: more
+      than 5 000 addresses, nearly all answered from a part, some only by the
+      whole map. Control (the part built without its first line record): the
+      block end of that record differs. The same comparison over a large image
+      is `DevTools\BreakpointPlanProbe -compare`.
+- [x] **A memory write over a planted breakpoint goes under it**
+      (`MemoryWrittenOverABreakpoint_GoesUnderIt_AndIsWhatTheBreakpointGivesBack`,
+      `CodePatchTests.pas`, both write entry points, both bitnesses): the `$CC`
+      stays in the target, readers of code see the byte written, the breakpoint
+      still stops on all five passes, and with the breakpoint removed the byte
+      is the one written. Control (the write not told to the breakpoint list):
+      the `$CC` is gone, no stop, and the removed breakpoint puts back the byte
+      it had saved.
+- [x] **A module loaded by an evaluation is reported to the session**
+      (`Package_LoadedByAnEvaluation_IsReportedToTheSession`, `-pkgloadeval`,
+      both bitnesses): after `LoadPackageForEval()` and one turn of the main
+      loop the package is in the module list once, and the breakpoint set in
+      its source before it existed stops when the program calls it. Control
+      (loads seen in a call not delivered): not listed, no stop.
+- [x] **Nothing is written at an unload**
+      (`Package_UnloadedByAnEvaluationThatTakesItsAddress_GetsNoByteOfTheOldMapping`,
+      `-pkgtake`, both bitnesses): with a breakpoint planted in the package, an
+      evaluation unloads it and puts zero-filled memory at its address; the
+      memory is still zero after the main loop has dealt with the unload, and
+      the program's own check passes. Control (the record removed by giving
+      its byte back): `$48` / `$68` written into the program's memory, exit
+      code 3.
+- [x] **A stop in a module mapped below the executable has its line**
+      (`StopInAModuleMappedBelowTheExecutable_HasItsSourceLine`,
+      `LowModuleSample` at `$60000000` with the DLL at `$3A000000`, both
+      bitnesses): every stop in the DLL has its line and routine name, a step
+      over lands on a line of the routine, the `finally` block stops on both
+      paths, exit code 0. Control (the old conversion): every stop "at line 0".
+      Not covered: the adapter's own build (overflow checking on), where the
+      forward conversion raised `EIntOverflow` for such a module.
+- [x] **A routine without a frame pointer shows its own parameter in every
+      activation** (`RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation`,
+      `-recurse`, both bitnesses): `Depth` is 3, 2, 1, 0 at the four stops and
+      0, 1, 2, 3 in the four frames of the innermost one. Control (the frame
+      base left at `rbp`): 5495392 everywhere, x64 only.
+- [x] **Stops in funclets and in routines without a frame pointer show the
+      routine's own locals** (`StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals`,
+      `-locals`, eleven stops, both bitnesses): parameters and locals at the
+      first line of a `finally` block run as a funclet (frame in `rdx`), behind
+      a call inside the block (frame kept in `rbx`), in the funclet as the
+      caller of a routine stopped in, and in the funclets of three activations
+      of one routine. Control (funclets left at `rbp`): fourteen wrong values
+      on x64.
+- [x] **A MAP reader with nothing to index is not "still indexing"**
+      (`IndexingPending_WithNoFileToIndex_IsFalse`,
+      `IndexingPending_WhileTheIndexIsBuilt_ThenFalseOnceItIsReady`,
+      `MapReaderTests.pas`): never loaded, a file that does not exist, an empty
+      file; and the real MAP is "not pending" only once its tables are there.
+      Control (the old answer): "a reader nothing was loaded into reports
+      indexing".
+- [x] **`WinDebuggerBase.pas` restores overflow checking to what it was**
+      (`WinDebuggerBase_RestoresOverflowCheckingToWhatItWas`,
+      `BugRegressionTests.pas`, `TCompilerSwitchTests`): read from the source,
+      since a compiled unit does not say which switches a statement was
+      compiled with -- every line that switches `Q` is one of the two forms
+      that save and restore it, and they pair up. Control (one pair written as
+      `{$Q-}` / `{$Q+}`): both lines named.
+
+- [x] **The `end;` of a routine with an implicit finally stops on the plain
+      path only, on both bitnesses**
+      (`EndOfARoutineWithAnImplicitFinally_StopsWhereTheCompilerPutItsLine`,
+      `BreakpointPlacementTests.pas`): one stop for two calls of
+      `ImplicitFinally`, one of them left by an exception. A decision, not a
+      fix (`DAP_DEBUGGER_ARCHITECTURE.md`, "Breakpoints"): the test pins what
+      is, and found that x86 behaves the same -- two stops had been expected
+      there.
+
+Not covered: a leaf routine with no unwind data still shows no locals; a
+funclet whose prologue is not the one dcc64 gives a finally block is left as
+before.
+
+## AJ. Sampling walkers (PROFILER_COVERAGE_PLAN.md increment 12)
+
+`DebuggerTests\SampleWalkTests.pas`, fixture `TSampleWalkTests`. Protocol-free.
+Debuggee `DebuggerTests\TestTarget\SampleWalkSample.dpr` (both bitnesses, built
+by `build_samplewalk_fixture.bat`, which `build_target.bat` calls), plus
+`TestHost.exe` + `TestSubject.bpl` and `ProfilerSample -pkg` for the packages.
+Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling walkers". The live tests
+run on both bitnesses, collect their failures, and write their totals to the
+worker's console log as `[SampleWalk] ...` lines.
+
+The oracle differs by bitness. On x64 it is dbghelp's `StackWalk64` as the
+engine runs it (`IStackSampleTarget.ReferenceWalk`), frame for frame. On x86
+the engine's walk loses the frames these walkers exist to find, so what is
+required is: every frame of the engine walk is in the sampling walk, in order;
+the fixture's own routines on the stack are the chain the source says; and that
+chain is, stop for stop, the one the x64 run shows.
+
+Negative controls. Every rule of the walkers has a switch
+(`TSampleModuleTable.Rules`); a test takes its rule away and requires a
+DIFFERENT walk, in the same run. The rules without a switch were controlled by
+editing the source (`SampleWalk.pas`), rebuilding the runner and seeing the
+named test fail, then restoring the unit (same SHA-256): `Frame.Esp` without
+what the `ret` removes; a `jmp` inside the function taken for a tail call; the
+taken side of a conditional jump never tried; the `finally` exit not
+recognised; code of no module taken for a leaf any number of times; the stack
+pointer of a machine frame mis-read; a stack pointer outside the stack not
+discarded.
+
+Rules on a made-up image (code, function table, unwind information and a stack
+laid out by hand; no process):
+
+- [x] **x64 prologue** (`X64_InsideAPrologue_OnlyWhatHasRunIsUndone`): before
+      the `push`, after it, in the body. Control: `swrPrologueOffset`.
+- [x] **x64 epilogue** (`X64_InsideAnEpilogue_TheRestOfItIsRun`): on the `pop`,
+      on the `ret`, on the `jmp` of a tail call; a `jmp` that stays inside the
+      function is not one. Control: `swrEpilogue`; source edit for the last.
+- [x] **x64 chained unwind information** (`X64_ChainedUnwindInformation_IsFollowed`).
+      Control: `swrChainedInfo`.
+- [x] **x64 frame register** (`X64_FrameRegister_GivesTheStackPointer`): RSP
+      moved by an alloca. Control: `swrFrameRegister`.
+- [x] **x64 register saved by a store** (`X64_SavedRegister_IsRestoredForTheCaller`):
+      the caller finds its frame through the restored RBP. Control:
+      `swrSavedRegisters`.
+- [x] **x64 machine frame** (`X64_MachineFrame_IsCrossed`). Control:
+      `swrMachineFrame`; source edit.
+- [x] **x64 leaf and code of no module** (`X64_NoFunctionEntry_IsALeaf_AndUnknownCodeTwiceEndsTheWalk`).
+      Control: `swrLeaf`; source edit.
+- [x] **The copy** (`StackBeyondTheCopy_EndsTheWalk_UnlessItMayBeRead`):
+      `sweStackCopyEnd`, `sweStackRange`, `ReadBeyondCopy`, `StackBytesNeeded`,
+      `sweMaxFrames`.
+- [x] **The table** (`Table_AWarmWalkReadsNothing_AndAnUnloadedModuleIsForgotten`):
+      100 warm walks read nothing; `RemoveModule`, `AddModule` at the same
+      address (read again), `SyncModules`.
+- [x] **x86 framed routine at every point of its life** (`X86_FramedRoutine_AtEveryPointOfItsLife_NamesItsCaller`):
+      on `push ebp`, on `mov ebp, esp`, in the body, on `pop ebp`, on `ret`.
+      Control: `swrCodePath`.
+- [x] **x86 routine without a frame** (`X86_RoutineWithoutAFrame_NamesItsCaller`):
+      registers pushed; EBP used as a scratch register. Control: `swrCodePath`.
+- [x] **x86 routines without a frame below the top, one with `ret 8`**
+      (`X86_RoutineWithoutAFrameBelowTheTop_KeepsItsCaller`). Controls:
+      `swrCodePath`, `swrCodePathBelowTop`; source edit for the `ret 8`.
+- [x] **x86 call that removes its arguments** (`X86_CallThatRemovesItsArguments_IsCountedFromTheCalleesRet`).
+      Control: `swrCalleePop`.
+- [x] **x86 slot that holds no return address** (`X86_SlotThatHoldsNoReturnAddress_IsNotBelieved`).
+      Control: `swrSlotValidation`.
+- [x] **x86 paths that do not go straight to a `ret`** (`X86_PathsThatDoNotGoStraightToARet`):
+      an indirect jump (falls back on the link), a loop left by a conditional
+      jump, the dcc32 `finally` exit. Controls: `swrCodePath`; source edits.
+- [x] **x86 link outside every module** (`X86_LinkOutsideEveryModule_BreaksTheChain`).
+      Control: `swrLinkValidation`.
+
+Live, at stops:
+
+- [x] **Every thread at every stop of the fixture** (`Stops_EveryThreadAtEveryStop_X64AgreesWithStackWalk64_X86NamesTheSameChains`):
+      62 stops, 250 walks per bitness -- deep recursion (151 frames of
+      `Descend`), three leaves without a frame, a `finally` block run plainly
+      and as an x64 funclet under an exception dispatch (machine frame), a
+      routine called from it, `except` blocks, comparers called back by
+      `TList.Sort` and `TArray.Sort`, a callback from `EnumSystemLocales`. x64:
+      250 of 250 identical to `StackWalk64`. x86: 56 identical, 194 with frames
+      the engine walk lacks, none the other way; same chains as x64 at all 62
+      stops.
+- [x] **Threads parked in the kernel** (`Stops_ThreadsParkedInTheKernel_AreWalkedFromTheWaitToTheirStart`):
+      `WaitForSingleObject` and `Sleep`; only system frames above the fixture's
+      routine, the thread's start under it.
+- [x] **Inside a package** (`Stops_InsideAPackage_AreWalkedIntoTheHost`):
+      `TestHost.exe` + `TestSubject.bpl`, top frame in the package, the host
+      further down.
+- [x] **Package loaded, unloaded, loaded again** (`Stops_PackageLoadedUnloadedLoadedAgain_TheTableFollows`):
+      `ProfilerSample -pkg`; stops inside the package's initialization at each
+      load; after the unload the table knows nothing of the mapping.
+- [x] **Code under a breakpoint** (`Code_UnderABreakpoint_IsReadAsTheProgramsOwn`):
+      a `$CC` on the `ret` of an epilogue, the thread on the `pop` before it.
+      Control: a table that reads raw memory loses the stack.
+
+Live, where a debugger never stops:
+
+- [x] **Single-stepped** (`SingleStepped_ThroughProloguesEpiloguesAndLeaves_EveryInstructionIsWalkedRight`):
+      116 (x64) and 133 (x86) instructions from `SW_STEP_START` to
+      `SW_STEP_END`, into every call, `System.Move` included. x64: every walk
+      identical to `StackWalk64`; controls `swrEpilogue` (6 walks differ) and
+      `swrPrologueOffset` (12). x86: the chain the source says at every
+      instruction; controls `swrCodePath` (134 of 134 differ) and
+      `swrCodePathBelowTop` (129).
+- [x] **Random suspensions** (`RandomSuspensions_OfARunningThread_AreWalkedRight`):
+      1 500 samples in each of three modes (`-spin leaf`, `rtl`, `syscall`) per
+      bitness. x64: all identical to `StackWalk64` of the same suspended
+      thread. Both: all show the chain the source says. x86 controls: without
+      `swrCodePath` 1 281 / 1 264 / 150 samples lose it, without
+      `swrCodePathBelowTop` 759 (mode `rtl`).
+- [x] **WOW64 context after a plain `SuspendThread`** (`Win32_PlainSuspendThread_GivesAContextAsGoodAsWow64SuspendThread`):
+      3 000 samples each way of a thread that enters the kernel on every pass;
+      all show the chain, none discarded.
+
+The capture:
+
+- [x] **A copy smaller than the stack** (`Capture_CopySmallerThanTheStack_EndsAtTheCopyWithACorrectPrefix`):
+      512 bytes at the bottom of the recursion; a correct beginning,
+      `sweStackCopyEnd`, and the whole walk again with `ReadBeyondCopy`.
+- [x] **A stack pointer outside the stack** (`Capture_StackPointerOutsideTheStack_IsDiscardedAndCounted`).
+      Control: source edit.
+
+Not covered: chained unwind information and `RUNTIME_FUNCTION_INDIRECT` on a
+live stack (no walked frame had either); version 2 unwind information beyond
+the twelve frames the fixture run meets; a stack deeper than the default copy
+on a real application; an x86 call of unknown effect that leaves a stale return
+address exactly in the slot a miscounted path names; a WOW64 thread suspended
+inside the few instructions of its 32-to-64-bit transition; two threads using
+one table at once (the lock is there, no test contends for it).
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

@@ -13,16 +13,24 @@ unit LiveCodeAnalysis;
 //     on x64 a `finally` block exists inline and again as a funclet the
 //     exception dispatch calls, and a breakpoint has to sit in both.
 //
-// Nothing is built until it is asked for, and then per module: the code map of
-// a module on the first question about an address in it, and the analysis of a
-// routine on the first question about an address in that routine. A verdict is
-// kept for as long as the module stays loaded. A module's map and analyzer go
-// when it unloads (ForgetModule) -- the loader maps, unmaps and maps again at
-// the same address, so anything keyed by address must not survive an unload.
+// Nothing is built until it is asked for. Per module, on the first question
+// about an address in it: the routine analyzer. Per address: the analysis of
+// the ONE routine that holds it, from the part of the module's code map that
+// routine needs (TModuleCodeMap.BuildAround) -- whenever the module's provider
+// can supply such a part, which a TD32 reader can. The module's WHOLE code map
+// is built only when a question needs it: an address outside every routine of
+// the provider, or every record of the module (ConfirmedLineRecords). A
+// verdict is kept for as long as the module stays loaded. What was built for a
+// module goes when it unloads (ForgetModule) -- the loader maps, unmaps and
+// maps again at the same address, so anything keyed by address must not
+// survive an unload.
 //
-// What the first question about a large module costs is the code map, not the
-// analysis: about 0.4 s and 90 MB for an image with 2.8 million line records,
-// against a few milliseconds for the routine. It is paid on the calling thread.
+// The whole map of a large module is about 0.4 s and 90 MB for an image with
+// 2.8 million line records; up to 0.9.3 the first question about a module paid
+// it, on the calling thread. A part costs a tenth of a millisecond. The two
+// give the same verdicts: a part is built only for an address the whole map
+// puts inside a routine of the provider, and holds exactly what the whole map
+// holds about that routine.
 //
 // The unit knows no session and no engine class. Bytes come through a reader
 // (the session passes IDebugTarget.ReadCodeMemoryAt, so the analysis sees the
@@ -94,6 +102,17 @@ type
     AnalyzerSetupMs: Double;
     /// <summary>Addresses judged so far (each analysed its routine once).</summary>
     VerdictCount: Integer;
+    /// <summary>Whether the module's WHOLE code map has been built. False
+    /// while every question so far could be answered from the part of it that
+    /// one routine needs; the three counts above that describe the map are 0
+    /// then.</summary>
+    WholeMapBuilt: Boolean;
+    /// <summary>Verdicts worked out from the part of the map one routine needs.</summary>
+    AnswersFromAPart: Integer;
+    /// <summary>Verdicts worked out from the whole map.</summary>
+    AnswersFromTheWholeMap: Integer;
+    /// <summary>Time spent building parts, in milliseconds, all of them together.</summary>
+    PartBuildMs: Double;
   end;
 
   /// <summary>What a sweep for the CONFIRMED line records of a module found
@@ -152,6 +171,21 @@ type
       SecondPending: Boolean;
       MapBuildMs:    Double;
       SetupMs:       Double;
+      // The providers the whole map is built from, kept for the moment it is
+      // needed (EnsureWholeMap); Second is nil when there is none to use.
+      LineProvider:    ILineRecordProvider;
+      RoutineProvider: IRoutineRangeProvider;
+      Second:          IRoutineRangeProvider;
+      RvaShift:        UInt64;
+      // Set when one provider supplies both tables AND can supply the part of
+      // them one routine needs: the whole map is then not built until a
+      // question needs it, and Map stays nil meanwhile.
+      Window:          ICodeMapWindowProvider;
+      // The whole map was asked for: Map nil after that means "not usable".
+      WholeMapTried:   Boolean;
+      PartAnswers:     Integer;
+      WholeAnswers:    Integer;
+      PartBuildMs:     Double;
       destructor Destroy; override;
     end;
   private
@@ -168,18 +202,24 @@ type
     FKnownRelocated: TList<UInt64>;
     FZydisDllPath: string;
     FPathResolver: TCodeMapPathResolver;
+    FBuildWholeMapsAtOnce: Boolean;
+    FAlwaysTryAPart:       Boolean;
     procedure SetPathResolver(const Value: TCodeMapPathResolver);
     procedure Log(const Text: string);
     function  FindState(VA: UInt64): TModuleState;
     function  StateFor(VA: UInt64): TModuleState;
     function  BuildState(const Info: TLiveModuleInfo; const ProviderKey: string): TModuleState;
+    function  NewAnalyzer(State: TModuleState): TRoutineAnalyzer;
+    function  EnsureWholeMap(State: TModuleState): Boolean;
+    function  CopiesFromTheWholeMap(State: TModuleState; Rva: Cardinal): TArray<UInt64>;
+    function  CopiesFromParts(State: TModuleState; Rva: Cardinal): TArray<UInt64>;
     function  ReadImageHeader(Base: UInt64; out Is64: Boolean; out HeaderBase: UInt64;
       out SizeOfImage: Cardinal): Boolean;
     function  Defer(Base: UInt64): Boolean;
     function  IsRelocated(Base, HeaderBase: UInt64): Boolean;
     function  IsIndexing(const Provider: IInterface): Boolean;
     function  WouldBeCompleteNow(const Info: TLiveModuleInfo): Boolean;
-    function  VerdictOf(State: TModuleState; Rva: Cardinal): TRoutineLine;
+    function  VerdictOf(State: TModuleState; Rva: Cardinal; out Line: TRoutineLine): Boolean;
     function  AnalyzeLocked(VA: UInt64; out Line: TRoutineLine; out State: TModuleState): Boolean;
     function  EntryIsUnproven(State: TModuleState; const Line: TRoutineLine): Boolean;
   public
@@ -313,6 +353,19 @@ type
     /// built so far (what is known about relocation stays), so that the next
     /// question about a module gets a map with resolved paths.</summary>
     property PathResolver: TCodeMapPathResolver read FPathResolver write SetPathResolver;
+    /// <summary>True builds a module's whole code map at the first question
+    /// about it, as releases up to 0.9.3 did. False, the default, answers a
+    /// question about one address from the part of the map its routine needs
+    /// whenever the module's provider can supply that part, and builds the
+    /// whole map only for a question that needs it. The answers are the same;
+    /// the switch exists to measure the difference and to prove that they
+    /// are. Set before the first question.</summary>
+    property BuildWholeMapsAtOnce: Boolean read FBuildWholeMapsAtOnce write FBuildWholeMapsAtOnce;
+    /// <summary>For the tests and tools that compare the two ways of answering:
+    /// True answers from a part of the map whenever one exists for the
+    /// address, even once the module's whole map has been built (which is
+    /// then the cheaper source, and the one used by default).</summary>
+    property AlwaysTryAPart: Boolean read FAlwaysTryAPart write FAlwaysTryAPart;
   end;
 
 implementation
@@ -588,46 +641,106 @@ begin
   end;
 
   try
-    Result.SecondPending := SecondPending;
-    Result.Verdicts      := TDictionary<Cardinal, TRoutineLine>.Create;
-    Result.Map := TModuleCodeMap.Build(Info.Name, LineProvider, RoutineProvider,
-      Info.RvaShift, Size, FPathResolver, Second);
-    Result.MapBuildMs := Result.Map.BuildMs;
-    // A table a provider could not enumerate in full is not a code map: a
-    // record missing from it reads as "outside every routine", a routine
-    // missing from it as a gap. Such a map is not used. The state is kept
-    // WITHOUT it (the providers are not indexing, so asking again would give
-    // the same), which the next change of the module's providers undoes.
-    if not Result.Map.Complete then begin
-      Log(Format('code analysis: %s: the providers could not enumerate everything (lines %s, routines %s), ' +
-        'not analysed', [Info.Name, BoolToStr(Result.Map.LinesComplete, True),
-        BoolToStr(Result.Map.RoutinesComplete, True)]));
-      FreeAndNil(Result.Map);
-      FreeAndNil(Result.Verdicts);
+    Result.SecondPending   := SecondPending;
+    Result.Verdicts        := TDictionary<Cardinal, TRoutineLine>.Create;
+    Result.LineProvider    := LineProvider;
+    Result.RoutineProvider := RoutineProvider;
+    Result.Second          := Second;
+    Result.RvaShift        := Info.RvaShift;
+
+    // One provider for both tables that can also supply the part of them one
+    // routine needs: the whole map waits until a question needs it. What a
+    // breakpoint asks -- is this address the start of an instruction, where
+    // else was this line emitted -- is answered from the routine alone.
+    var LinesPart, RoutinesPart: ICodeMapWindowProvider;
+    if (not FBuildWholeMapsAtOnce) and
+       Supports(LineProvider, ICodeMapWindowProvider, LinesPart) and
+       Supports(RoutineProvider, ICodeMapWindowProvider, RoutinesPart) and (LinesPart = RoutinesPart) then begin
+      Result.Window := LinesPart;
+      var Clock := TStopwatch.StartNew;
+      Result.Analyzer := NewAnalyzer(Result);
+      Result.SetupMs  := Clock.Elapsed.TotalMilliseconds;
+      Log(Format('code analysis: %s at $%x: answered routine by routine (analyzer %.0f ms, decoder %s); the ' +
+        'whole code map is built when a question needs it',
+        [Info.Name, Info.Base, Result.SetupMs, BoolToStr(Result.Analyzer.Available, True)]));
       Exit;
     end;
-
-    var Clock := TStopwatch.StartNew;
-    var Input := Default(TRoutineAnalysisInput);
-    if Is64 then
-      Input.Mode := dmmLong64
-    else
-      Input.Mode := dmmLegacy32;
-    Input.Reader       := FReader;
-    Input.ImageBase    := Info.Base;
-    Input.CodeMap      := Result.Map;
-    Input.ZydisDllPath := FZydisDllPath;
-    Result.Analyzer := TRoutineAnalyzer.Create(Input);
-    Result.SetupMs  := Clock.Elapsed.TotalMilliseconds;
+    EnsureWholeMap(Result);
   except
     Result.Free;
     raise;
   end;
+end;
+
+function TLiveCodeAnalysis.NewAnalyzer(State: TModuleState): TRoutineAnalyzer;
+// The module's analyzer: over its whole map when that exists, else over what
+// the provider says about the module as a whole -- the routines the analysis
+// recognises by name, and the name of the routine at an address -- which is
+// all an analysis of ONE routine reads of the rest of the map.
+begin
+  var Input := Default(TRoutineAnalysisInput);
+  if State.Is64 then
+    Input.Mode := dmmLong64
+  else
+    Input.Mode := dmmLegacy32;
+  Input.Reader       := FReader;
+  Input.ImageBase    := State.Base;
+  Input.CodeMap      := State.Map;
+  Input.ZydisDllPath := FZydisDllPath;
+  if State.Map = nil then begin
+    var Window := State.Window;
+    var Shift  := State.RvaShift;
+    var Size   := State.Size;
+    Input.NamedRoutines := TModuleCodeMap.RoutinesOfProviderNamedLike(Window, Shift, Size, 'Ha');
+    Input.RoutineNameAt :=
+      function(Rva: Cardinal): string
+      begin
+        Result := TModuleCodeMap.RoutineNameOfProviderAt(Window, Shift, Size, Rva);
+      end;
+  end;
+  Result := TRoutineAnalyzer.Create(Input);
+end;
+
+function TLiveCodeAnalysis.EnsureWholeMap(State: TModuleState): Boolean;
+// The module's whole code map, built the first time something needs it: a
+// question about an address outside every routine of the provider (the body of
+// an anonymous method, a unit's final `end.`), or about every record of the
+// module (line probes). False when the module has none that can be used.
+begin
+  if State.Map <> nil then
+    Exit(True);
+  if State.WholeMapTried or (State.LineProvider = nil) or (State.RoutineProvider = nil) then
+    Exit(False);
+  State.WholeMapTried := True;
+  State.Map := TModuleCodeMap.Build(State.Name, State.LineProvider, State.RoutineProvider,
+    State.RvaShift, State.Size, FPathResolver, State.Second);
+  State.MapBuildMs := State.Map.BuildMs;
+  // The analyzer made for the parts read the module through the provider; the
+  // one that goes with the whole map reads the map.
+  FreeAndNil(State.Analyzer);
+  // A table a provider could not enumerate in full is not a code map: a
+  // record missing from it reads as "outside every routine", a routine
+  // missing from it as a gap. Such a map is not used. The state is kept
+  // WITHOUT it (the providers are not indexing, so asking again would give
+  // the same), which the next change of the module's providers undoes.
+  if not State.Map.Complete then begin
+    Log(Format('code analysis: %s: the providers could not enumerate everything (lines %s, routines %s), ' +
+      'not analysed', [State.Name, BoolToStr(State.Map.LinesComplete, True),
+      BoolToStr(State.Map.RoutinesComplete, True)]));
+    FreeAndNil(State.Map);
+    FreeAndNil(State.Verdicts);
+    State.Window := nil;
+    Exit(False);
+  end;
+  var Clock := TStopwatch.StartNew;
+  State.Analyzer := NewAnalyzer(State);
+  State.SetupMs  := State.SetupMs + Clock.Elapsed.TotalMilliseconds;
   Log(Format('code analysis: %s at $%x: %d line records, %d routines (%d from a second provider), ' +
     'map %.0f ms, analyzer %.0f ms, decoder %s',
-    [Info.Name, Info.Base, Length(Result.Map.Lines), Length(Result.Map.Routines),
-     Result.Map.SecondProviderRoutineCount, Result.MapBuildMs, Result.SetupMs,
-     BoolToStr(Result.Analyzer.Available, True)]));
+    [State.Name, State.Base, Length(State.Map.Lines), Length(State.Map.Routines),
+     State.Map.SecondProviderRoutineCount, State.MapBuildMs, State.SetupMs,
+     BoolToStr(State.Analyzer.Available, True)]));
+  Result := True;
 end;
 
 function TLiveCodeAnalysis.StateFor(VA: UInt64): TModuleState;
@@ -664,14 +777,41 @@ begin
     FModules.Add(Result);
 end;
 
-function TLiveCodeAnalysis.VerdictOf(State: TModuleState; Rva: Cardinal): TRoutineLine;
+function TLiveCodeAnalysis.VerdictOf(State: TModuleState; Rva: Cardinal; out Line: TRoutineLine): Boolean;
+// False when the module turns out to have no code map that can be used.
 begin
-  if State.Verdicts.TryGetValue(Rva, Result) then
-    Exit;
-  Result := State.Analyzer.AnalyzeAddress(Rva);
+  if State.Verdicts.TryGetValue(Rva, Line) then
+    Exit(True);
+  // From the part of the map the address's routine needs, when the whole map
+  // is not there and the address is inside a routine of the provider. The
+  // part is exactly what the whole map holds about that routine, so the
+  // verdict is the one the whole map gives; for any other address
+  // (BuildAround answers nil) the whole map is built and asked.
+  var FromAPart := False;
+  if (State.Window <> nil) and ((State.Map = nil) or FAlwaysTryAPart) then begin
+    var Part := TModuleCodeMap.BuildAround(State.Name, State.Window, State.RvaShift, State.Size, Rva);
+    if Part <> nil then
+      try
+        State.PartBuildMs := State.PartBuildMs + Part.BuildMs;
+        Line := State.Analyzer.AnalyzeAddressIn(Part, Rva);
+        // An index into the part, which is gone: no index.
+        Line.LineIndex := -1;
+        FromAPart := True;
+        Inc(State.PartAnswers);
+      finally
+        Part.Free;
+      end;
+  end;
+  if not FromAPart then begin
+    if not EnsureWholeMap(State) then
+      Exit(False);
+    Line := State.Analyzer.AnalyzeAddress(Rva);
+    Inc(State.WholeAnswers);
+  end;
   // "Unreadable" can be a passing state (a page not committed yet).
-  if Result.Reason <> lvrUnreadable then
-    State.Verdicts.AddOrSetValue(Rva, Result);
+  if Line.Reason <> lvrUnreadable then
+    State.Verdicts.AddOrSetValue(Rva, Line);
+  Result := True;
 end;
 
 function TLiveCodeAnalysis.AnalyzeLocked(VA: UInt64; out Line: TRoutineLine;
@@ -683,14 +823,13 @@ begin
   // (Not while a second routine provider is still awaited: the verdict of
   // a record it would have given a routine to is worth working out again.)
   State := FindState(VA);
-  if (State <> nil) and (State.Map <> nil) and (not State.SecondPending) and
+  if (State <> nil) and (State.Analyzer <> nil) and (not State.SecondPending) and
      State.Verdicts.TryGetValue(Cardinal(VA - State.Base), Line) then
     Exit(True);
   State := StateFor(VA);
-  if (State = nil) or (State.Map = nil) then
+  if (State = nil) or (State.Analyzer = nil) then
     Exit(False);
-  Line := VerdictOf(State, Cardinal(VA - State.Base));
-  Result := True;
+  Result := VerdictOf(State, Cardinal(VA - State.Base), Line);
 end;
 
 function TLiveCodeAnalysis.TryAnalyzeAddress(VA: UInt64; out Line: TRoutineLine): Boolean;
@@ -709,6 +848,10 @@ function TLiveCodeAnalysis.EntryIsUnproven(State: TModuleState; const Line: TRou
 // routine provider only: its entry is a name in a MAP, which nothing in the
 // binary proves to be code.
 begin
+  // Without the whole map the verdict came from a part, and a part exists only
+  // for a routine of the first provider.
+  if State.Map = nil then
+    Exit(False);
   var Routine := State.Map.FindRoutine(Line.Rva);
   Result := (Routine >= 0) and State.Map.Routines[Routine].FromSecondProvider;
 end;
@@ -879,7 +1022,8 @@ begin
       WhyNot := 'that address is inside a module, not the start of one';
       Exit(False);
     end;
-    if State.Map = nil then begin
+    // Every record of the module, or any set of them: this needs the whole map.
+    if not EnsureWholeMap(State) then begin
       WhyNot := 'its debug information cannot supply line records together with routine ranges';
       Exit(False);
     end;
@@ -950,7 +1094,7 @@ begin
       WhyNot := 'that address is inside a module, not the start of one';
       Exit(False);
     end;
-    if State.Map = nil then begin
+    if not EnsureWholeMap(State) then begin
       WhyNot := 'its debug information cannot supply line records together with routine ranges';
       Exit(False);
     end;
@@ -987,31 +1131,98 @@ begin
   FLock.Enter;
   try
     var State := FindState(VA);
-    if (State = nil) or (State.Map = nil) then
+    if (State = nil) or (State.Analyzer = nil) then
       State := StateFor(VA);
-    if (State = nil) or (State.Map = nil) or (not State.Is64) or
+    if (State = nil) or (State.Analyzer = nil) or (not State.Is64) or
        (not State.Analyzer.Available) then
       Exit;
-    var Map := State.Map;
     var Rva := Cardinal(VA - State.Base);
-    var LineIndex := Map.FindLine(Rva);
-    if LineIndex < 0 then
-      Exit;
-    var Region, Root: Cardinal;
-    if not State.Analyzer.CodeRegionOf(Rva, Region, Root) then
-      Exit;
-    var Lines := Map.Lines;
-    // Pieces of the routine already served: the one the record itself is in,
-    // then each piece a copy was taken from.
+    if (State.Window <> nil) and ((State.Map = nil) or FAlwaysTryAPart) then
+      Result := CopiesFromParts(State, Rva)
+    else
+      Result := CopiesFromTheWholeMap(State, Rva);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TLiveCodeAnalysis.CopiesFromTheWholeMap(State: TModuleState; Rva: Cardinal): TArray<UInt64>;
+begin
+  Result := nil;
+  var Map := State.Map;
+  var LineIndex := Map.FindLine(Rva);
+  if LineIndex < 0 then
+    Exit;
+  var Region, Root: Cardinal;
+  if not State.Analyzer.CodeRegionOf(Rva, Region, Root) then
+    Exit;
+  var Lines := Map.Lines;
+  // Pieces of the routine already served: the one the record itself is in,
+  // then each piece a copy was taken from.
+  var Served: TArray<Cardinal> := [Region];
+  for var Sibling in Map.LinesAt(Lines[LineIndex].FileIndex, Lines[LineIndex].Line) do begin
+    if Sibling = LineIndex then
+      Continue;
+    var SiblingRegion, SiblingRoot: Cardinal;
+    if not State.Analyzer.CodeRegionOf(Lines[Sibling].Rva, SiblingRegion, SiblingRoot) then
+      Continue;
+    // Another routine holding the same line (a generic instantiated twice)
+    // is not a copy of this one.
+    if SiblingRoot <> Root then
+      Continue;
+    var Seen := False;
+    for var Piece in Served do
+      if Piece = SiblingRegion then
+        Seen := True;
+    if Seen then
+      Continue;
+    Served := Served + [SiblingRegion];
+    Result := Result + [State.Base + Lines[Sibling].Rva];
+  end;
+end;
+
+function TLiveCodeAnalysis.CopiesFromParts(State: TModuleState; Rva: Cardinal): TArray<UInt64>;
+// The same answer without the whole map. A copy lies in another piece of the
+// SAME routine, and .pdata says which functions those pieces are: the records
+// of the line are looked for in them, instead of among every record of the
+// file. What is found is put through the selection the whole map's answer goes
+// through, in the same order (ascending address).
+var
+  Siblings: TList<Cardinal>;
+  At: TArray<TCodeMapLine>;
+
+  // The other records of the same file and line in one piece of the routine.
+  procedure CollectFrom(const Piece: TRoutineCodePiece);
+  begin
+    for var Line in TModuleCodeMap.LinesOfProviderIn(State.Window, State.RvaShift, State.Size, Piece.BeginRva,
+                                                     Piece.EndRva) do begin
+      if (Line.FileIndex <> At[0].FileIndex) or (Line.Line <> At[0].Line) or (Line.Rva = Rva) then
+        Continue;
+      if not Siblings.Contains(Line.Rva) then
+        Siblings.Add(Line.Rva);
+    end;
+  end;
+
+begin
+  Result := nil;
+  if Rva = High(Cardinal) then
+    Exit;
+  At := TModuleCodeMap.LinesOfProviderIn(State.Window, State.RvaShift, State.Size, Rva, Rva + 1);
+  if Length(At) = 0 then
+    Exit;
+  var Region, Root: Cardinal;
+  if not State.Analyzer.CodeRegionOf(Rva, Region, Root) then
+    Exit;
+  Siblings := TList<Cardinal>.Create;
+  try
+    for var Piece in State.Analyzer.PiecesOfRoot(Root) do
+      CollectFrom(Piece);
+    Siblings.Sort;
     var Served: TArray<Cardinal> := [Region];
-    for var Sibling in Map.LinesAt(Lines[LineIndex].FileIndex, Lines[LineIndex].Line) do begin
-      if Sibling = LineIndex then
-        Continue;
+    for var SiblingRva in Siblings do begin
       var SiblingRegion, SiblingRoot: Cardinal;
-      if not State.Analyzer.CodeRegionOf(Lines[Sibling].Rva, SiblingRegion, SiblingRoot) then
+      if not State.Analyzer.CodeRegionOf(SiblingRva, SiblingRegion, SiblingRoot) then
         Continue;
-      // Another routine holding the same line (a generic instantiated twice)
-      // is not a copy of this one.
       if SiblingRoot <> Root then
         Continue;
       var Seen := False;
@@ -1021,10 +1232,10 @@ begin
       if Seen then
         Continue;
       Served := Served + [SiblingRegion];
-      Result := Result + [State.Base + Lines[Sibling].Rva];
+      Result := Result + [State.Base + SiblingRva];
     end;
   finally
-    FLock.Leave;
+    Siblings.Free;
   end;
 end;
 
@@ -1083,20 +1294,28 @@ begin
   try
     Result := nil;
     for var State in FModules do begin
-      if State.Map = nil then
+      // A module that can be answered for: with its whole map, or routine by
+      // routine without it.
+      if State.Analyzer = nil then
         Continue;
       var Item := Default(TLiveModuleStats);
       Item.Name             := State.Name;
       Item.Base             := State.Base;
       Item.Is64             := State.Is64;
       Item.DecoderAvailable := State.Analyzer.Available;
-      Item.LineCount        := Length(State.Map.Lines);
-      Item.RoutineCount     := Length(State.Map.Routines);
-      Item.SecondProviderRoutineCount := State.Map.SecondProviderRoutineCount;
+      Item.WholeMapBuilt    := State.Map <> nil;
+      if State.Map <> nil then begin
+        Item.LineCount      := Length(State.Map.Lines);
+        Item.RoutineCount   := Length(State.Map.Routines);
+        Item.SecondProviderRoutineCount := State.Map.SecondProviderRoutineCount;
+      end;
       Item.ProviderCount    := State.ProviderCount;
       Item.MapBuildMs       := State.MapBuildMs;
       Item.AnalyzerSetupMs  := State.SetupMs;
       Item.VerdictCount     := State.Verdicts.Count;
+      Item.AnswersFromAPart       := State.PartAnswers;
+      Item.AnswersFromTheWholeMap := State.WholeAnswers;
+      Item.PartBuildMs      := State.PartBuildMs;
       Result := Result + [Item];
     end;
   finally

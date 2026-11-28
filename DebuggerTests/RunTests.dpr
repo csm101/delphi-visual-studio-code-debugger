@@ -89,7 +89,9 @@ uses
   CoverageCollector in '..\DebuggerCore\CoverageCollector.pas',
   CoverageReport  in '..\DebuggerCore\CoverageReport.pas',
   ProfilerHost    in '..\DebuggerCore\ProfilerHost.pas',
-  CoverageCollectorTests in 'CoverageCollectorTests.pas';
+  CoverageCollectorTests in 'CoverageCollectorTests.pas',
+  SampleWalk      in '..\DebuggerCore\SampleWalk.pas',
+  SampleWalkTests in 'SampleWalkTests.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because

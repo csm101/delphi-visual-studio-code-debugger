@@ -96,6 +96,8 @@ type
     [Test] procedure Package_LoadedUnloadedLoadedAgain_IsArmedAtEachLoadAndKeepsItsHits;
     [Test] procedure ModuleRelocatedAfterItsLoadEvent_IsArmedAtItsEntryPoint;
     [Test] procedure Package_UnloadedByAnEvaluationThenReloaded_IsArmedAgain;
+    [Test] procedure Package_LoadedByAnEvaluation_IsReportedToTheSession;
+    [Test] procedure Package_UnloadedByAnEvaluationThatTakesItsAddress_GetsNoByteOfTheOldMapping;
 
     // --- 7. the debugger's own calls ---
     [Test] procedure Evaluation_ThatRunsProbedLines_LeavesThemUnrecordedAndArmed;
@@ -106,10 +108,12 @@ type
     [Test] procedure Detach_AtAPauseStop_ReleasesTheHeldEvent_AndTheQueuedTrapsAreRewound;
     [Test] procedure Terminate_AtAPauseStop_EndsTheProcessWithoutWaiting;
     [Test] procedure Detach_WithASoftwareBreakpointExceptionQueued_HandsItToTheProgram;
+    [Test] procedure Detach_AtAFirstChanceExceptionStop_LeavesTheExceptionToTheProgram;
 
     // --- 9. readers and writers of code ---
     [Test] procedure CodeReaders_SeeTheProgramUnderAnArmedProbe;
     [Test] procedure MemoryWrittenOverAProbe_IsTheProgramsAndABreakpointPlantedThereFires;
+    [Test] procedure MemoryWrittenOverABreakpoint_GoesUnderIt_AndIsWhatTheBreakpointGivesBack;
     [Test] procedure ProgramRewritesAProbedByte_ReadersShowItsByte_AndABreakpointThereFires;
 
     // --- 10. the requests (x86 only: the second routine provider) ---
@@ -2137,6 +2141,126 @@ begin
   AssertNoProblems;
 end;
 
+// How often the session lists the package, and where.
+function PackageListed(Session: TDebugSession; out Base: UInt64): Integer;
+begin
+  Result := 0;
+  Base := 0;
+  for var Module in Session.GetModules do
+    if SameText(Module.Name, PACKAGE_NAME) then begin
+      Inc(Result);
+      Base := Module.Base;
+    end;
+end;
+
+procedure TCodePatchTests.Package_LoadedByAnEvaluation_IsReportedToTheSession;
+// The debugger's own call LOADS the package (an evaluation of
+// LoadPackageForEval). The load event is read by the pump of the synthetic
+// call, not by the main loop, and nothing told the session: the module was not
+// in its list, its symbols were never loaded, and a breakpoint in its source --
+// set before the package existed, waiting for exactly this -- stayed unbound
+// while the program ran the line. The main loop now does at its next turn what
+// it does at any load event.
+begin
+  var PackageSource := RepoRoot + 'DebuggerTests\TestPackage\' + PACKAGE_SOURCE;
+  var PackageLine := LineContaining(PackageSource, 'persistent-pkg-widget');
+  Assert.IsTrue(PackageLine > 0, 'the line of the package was not found in ' + PackageSource);
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := StoppedAtEntry(Binary, '-pkgloadeval');
+    try
+      // In the package's source, before the package exists.
+      Session.SetBreakpoints(PACKAGE_SOURCE, LineSpecs([PackageLine]));
+      SetLines(Session, LineSpecs([MarkerLine('PS_PKGLOAD_BEFORE'), MarkerLine('PS_PKGLOAD_DONE')]));
+      Assert.IsTrue(RunToNextStop(Session) and (CurrentLine(Session) = MarkerLine('PS_PKGLOAD_BEFORE')),
+        Binary.Caption + ': did not stop before the load: ' + HowItEnded);
+      var Base: UInt64;
+      Check(PackageListed(Session, Base) = 0, Binary.Caption + ': the package is loaded already: the test ' +
+        'exercises nothing');
+
+      var Value := Session.Evaluate('LoadPackageForEval()');
+      Check(Value.Success and Value.Value.StartsWith('11 '), Format('%s: LoadPackageForEval() evaluated to "%s" (%s)',
+        [Binary.Caption, Value.Value, Value.ErrorText]));
+      // One turn of the main loop: that is where the load is dealt with.
+      Session.Pump;
+      Check((PackageListed(Session, Base) = 1) and (Base <> 0), Format('%s: the session lists %s %d time(s) after ' +
+        'the evaluation loaded it', [Binary.Caption, PACKAGE_NAME, PackageListed(Session, Base)]));
+
+      // The program now calls a routine of the package: the breakpoint in it.
+      var Stopped := RunToNextStop(Session);
+      var Frames := Session.GetCallStack;
+      var InThePackage := Stopped and (Length(Frames) > 0) and SameText(Frames[0].ModuleName, PACKAGE_NAME) and
+        (CurrentLine(Session) = PackageLine);
+      Check(InThePackage, Format('%s: the breakpoint in the package the evaluation loaded did not stop (stopped: %s, ' +
+        'line %d, %s)', [Binary.Caption, BoolToStr(Stopped, True), CurrentLine(Session), HowItEnded]));
+      if InThePackage then
+        Stopped := RunToNextStop(Session);
+      Check(Stopped and (CurrentLine(Session) = MarkerLine('PS_PKGLOAD_DONE')),
+        Binary.Caption + ': did not stop behind the call into the package: ' + HowItEnded);
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCodePatchTests.Package_UnloadedByAnEvaluationThatTakesItsAddress_GetsNoByteOfTheOldMapping;
+// A breakpoint is planted in the package. The debugger's own call then unloads
+// the package AND puts zero-filled memory of the program's at the same address
+// (an evaluation of DropPackageAndTakeItsAddress). The unload is dealt with at
+// the next turn of the main loop -- when the address holds something else. The
+// breakpoint's record must simply go: "removing" it by writing its saved byte
+// put one byte of the old mapping's code into the program's new memory. The
+// program checks that its memory is still all zero.
+begin
+  var PackageSource := RepoRoot + 'DebuggerTests\TestPackage\' + PACKAGE_SOURCE;
+  var PackageLine := LineContaining(PackageSource, 'persistent-pkg-widget');
+  Assert.IsTrue(PackageLine > 0, 'the line of the package was not found in ' + PackageSource);
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Package := TModuleFile.Create(ExtractFilePath(Binary.Exe) + PACKAGE_NAME, PACKAGE_SOURCE);
+    var Session := StoppedAtEntry(Binary, '-pkgtake');
+    try
+      var Records := Package.RvasOfLine(PackageLine);
+      Assert.IsTrue(Length(Records) > 0, Binary.Caption + ': the package line has no record');
+      Session.SetBreakpoints(PACKAGE_SOURCE, LineSpecs([PackageLine]));
+      SetLines(Session, LineSpecs([MarkerLine('PS_PKGTAKE_LOADED'), MarkerLine('PS_PKGTAKE_DONE')]));
+      Assert.IsTrue(RunToNextStop(Session) and (CurrentLine(Session) = MarkerLine('PS_PKGTAKE_LOADED')),
+        Binary.Caption + ': did not stop after the load: ' + HowItEnded);
+      var Base: UInt64;
+      Assert.IsTrue(PackageListed(Session, Base) = 1, Binary.Caption + ': the package is not loaded');
+      var PlantedAt := Base + Records[0];
+      // Not vacuous: there is a breakpoint byte in the package.
+      Check(RawByte(Session, PlantedAt) = INT3, Format('%s: no breakpoint is planted in the package at $%x (the byte ' +
+        'is $%x)', [Binary.Caption, PlantedAt, RawByte(Session, PlantedAt)]));
+
+      var Value := Session.Evaluate('DropPackageAndTakeItsAddress()');
+      Check(Value.Success and Value.Value.StartsWith('13 '), Format('%s: DropPackageAndTakeItsAddress() evaluated ' +
+        'to "%s" (%s): the program could not take the address', [Binary.Caption, Value.Value, Value.ErrorText]));
+      Check(RawByte(Session, PlantedAt) = 0, Format('%s: the program''s new memory does not start out zero at $%x',
+        [Binary.Caption, PlantedAt]));
+      // One turn of the main loop: that is where the unload is dealt with.
+      Session.Pump;
+      Check(PackageListed(Session, Base) = 0, Binary.Caption + ': the session still lists the package');
+      Check(RawByte(Session, PlantedAt) = 0, Format('%s: the byte $%x was written into the program''s memory at $%x, ' +
+        'where the unloaded package had a breakpoint', [Binary.Caption, RawByte(Session, PlantedAt), PlantedAt]));
+
+      Assert.IsTrue(RunToNextStop(Session) and (CurrentLine(Session) = MarkerLine('PS_PKGTAKE_DONE')),
+        Binary.Caption + ': did not stop behind the evaluation: ' + HowItEnded);
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program found its memory changed, or did not end: ' + HowItEnded);
+    finally
+      EndSession(Session);
+      Package.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
 { 7. the debugger's own calls }
 
 procedure TCodePatchTests.Evaluation_ThatRunsProbedLines_LeavesThemUnrecordedAndArmed;
@@ -2242,7 +2366,8 @@ begin
   CloseHandle(Info.hProcess);
 end;
 
-function AttachTo(const Binary: TTargetBinary; Pid: DWORD): TDebugSession;
+// Filters: which exceptions the session stops at; none unless a test asks.
+function AttachTo(const Binary: TTargetBinary; Pid: DWORD; Filters: TExceptionFilters = []): TDebugSession;
 begin
   Result := TDebugSession.Create;
   try
@@ -2254,7 +2379,7 @@ begin
     Opts.MapPath     := Binary.Map;
     Opts.RsmPath     := Binary.Rsm;
     Opts.SourceRoot  := Binary.SourceRoot;
-    Opts.ExceptionFilters    := Default(TExceptionFilters);
+    Opts.ExceptionFilters    := Filters;
     Opts.ExceptionFiltersSet := True;
     Result.Attach(Pid, False, Opts);   // killOnDetach = False: a clean detach
     // The attach is complete once its events have been read.
@@ -2520,6 +2645,43 @@ begin
   AssertNoProblems;
 end;
 
+procedure TCodePatchTests.Detach_AtAFirstChanceExceptionStop_LeavesTheExceptionToTheProgram;
+// The session stops at a Delphi exception the program is about to handle -- a
+// first-chance stop, whose event has to be completed as "not handled" for the
+// program's handler to run -- and detaches from there. The detach completed
+// the event as HANDLED: the `raise` returned like a call, the handler never
+// ran and the program carried on behind the raise. The program tells which of
+// the two happened by its exit code.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Process: TWaitingProcess;
+    Assert.IsTrue(Process.Start(Binary, '-raisecaught'), Binary.Caption + ': CreateProcess failed');
+    try
+      var Session := AttachTo(Binary, Process.Info.dwProcessId, [efDelphi]);
+      try
+        // The program waits a second after the attach, then raises.
+        PumpUntilStoppedOrExited(Session, 15000);
+        Check((Session.State = dsStopped) and (GWatch.LastReason = srException),
+          Format('%s: the session did not stop at the exception (state %d, reason %d, %s): the test exercised nothing',
+            [Binary.Caption, Ord(Session.State), Ord(GWatch.LastReason), HowItEnded]));
+        Session.Detach;
+      finally
+        Session.Free;
+      end;
+      var ExitCode: DWORD;
+      var Ended := Process.WaitForTheEnd(ExitCode);
+      Check(Ended, Binary.Caption + ': the detached program did not end');
+      if Ended then
+        Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x): the exception it was stopped ' +
+          'at did not reach its handler', [Binary.Caption, Integer(ExitCode), ExitCode]));
+    finally
+      Process.Close;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
 { 9. readers of code }
 
 // The direct calls from one routine of the fixture into another, from the
@@ -2702,6 +2864,74 @@ begin
       SetLines(Session, LineSpecs([Site.LineA]));
       Check(RawByte(Session, Site.VaA) = INT3, Format('%s: the breakpoint on the written byte is not planted (the ' +
         'byte is $%x)', [Binary.Caption, RawByte(Session, Site.VaA)]));
+      var Ended: Boolean;
+      var Stops := RunToTheEnd(Session, Ended);
+      Check(CountOf(Stops, Site.LineA) = LAYER_PASSES, Format('%s: the breakpoint stopped %d time(s) on %d passes (%s)',
+        [Binary.Caption, CountOf(Stops, Site.LineA), LAYER_PASSES, LinesText(Stops)]));
+      Check(Ended, Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+      Sample.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCodePatchTests.MemoryWrittenOverABreakpoint_GoesUnderIt_AndIsWhatTheBreakpointGivesBack;
+// A memory write (a user's memory editor, DAP writeMemory) over an address
+// where a breakpoint is planted. The write told only the patch map; the
+// breakpoint list heard nothing. Two things followed: the $CC was gone from the
+// target while the record still said "planted", so the breakpoint stopped
+// firing; and the record kept the byte it had saved, which it later wrote back
+// over what the user had written.
+//
+// The write goes UNDER the breakpoint now: the $CC stays, readers of code see
+// the new byte, and that byte is what comes back when the breakpoint goes.
+const
+  REWRITE_MARKER: array[Boolean] of string = ('PS_REWRITE1_32', 'PS_REWRITE1_64');
+  CLC = $F8;
+  STC = $F9;
+  NOP = $90;
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Sample := TModuleFile.Create(Binary.Exe, SAMPLE_SOURCE);
+    var Session := StoppedAtEntry(Binary);
+    try
+      // 1. A line the default run never executes: the CLC of Rewritable1. A
+      //    breakpoint on it, STC written over it, the breakpoint removed.
+      var QuietLine := MarkerLine(REWRITE_MARKER[Is64]);
+      var QuietRecords := Sample.RvasOfLine(QuietLine);
+      Assert.IsTrue(Length(QuietRecords) = 1, Binary.Caption + ': the CLC line should have one record');
+      var QuietVA := Session.Debugger.ImageBase + QuietRecords[0];
+      Check(Sample.ProgramByte(QuietRecords[0]) = CLC, Binary.Caption + ': the line is not a CLC');
+      SetLines(Session, LineSpecs([QuietLine]));
+      Check(RawByte(Session, QuietVA) = INT3, Binary.Caption + ': the breakpoint on the CLC is not planted');
+      var Written: Byte := STC;
+      Check(Session.Debugger.WriteMemoryAt(QuietVA, @Written, 1), Binary.Caption + ': the memory write failed');
+      Check(RawByte(Session, QuietVA) = INT3, Format('%s: after a memory write over the planted breakpoint the byte ' +
+        'in the target is $%x: the breakpoint is gone while its record says planted',
+        [Binary.Caption, RawByte(Session, QuietVA)]));
+      Check(CodeByte(Session, QuietVA) = STC, Format('%s: a reader of code sees $%x where $%x was written',
+        [Binary.Caption, CodeByte(Session, QuietVA), STC]));
+      SetLines(Session, nil);
+      Check(RawByte(Session, QuietVA) = STC, Format('%s: with the breakpoint removed the byte is $%x: what the user ' +
+        'wrote ($%x) was replaced by the byte the breakpoint had saved before the write',
+        [Binary.Caption, RawByte(Session, QuietVA), STC]));
+
+      // 2. A line the program runs five times. A breakpoint on it; a byte
+      //    written over it and the program's own byte written back, through
+      //    the other write entry point; the breakpoint must still be there.
+      var Site := LayerSite(Session, Sample);
+      SetLines(Session, LineSpecs([Site.LineA]));
+      Check(RawByte(Session, Site.VaA) = INT3, Binary.Caption + ': the breakpoint on the line is not planted');
+      Written := NOP;
+      Check(Session.Debugger.WriteMemoryPartial(Site.VaA, @Written, 1) = 1, Binary.Caption + ': the partial write failed');
+      Check(CodeByte(Session, Site.VaA) = NOP, Binary.Caption + ': a reader of code does not see the byte written');
+      Written := Site.ByteA;
+      Check(Session.Debugger.WriteMemoryPartial(Site.VaA, @Written, 1) = 1, Binary.Caption + ': the partial write failed');
+      Check(RawByte(Session, Site.VaA) = INT3, Format('%s: after the writes the byte under the breakpoint is $%x',
+        [Binary.Caption, RawByte(Session, Site.VaA)]));
       var Ended: Boolean;
       var Stops := RunToTheEnd(Session, Ended);
       Check(CountOf(Stops, Site.LineA) = LAYER_PASSES, Format('%s: the breakpoint stopped %d time(s) on %d passes (%s)',

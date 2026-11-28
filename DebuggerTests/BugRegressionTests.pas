@@ -153,6 +153,19 @@ type
     procedure Test_Bug11_SortedRvas_GloballySortedAcrossProviders;
   end;
 
+  // WinDebuggerBase.pas switches overflow checking off round the few
+  // statements whose arithmetic wraps on purpose. Written as `{$Q-}` ...
+  // `{$Q+}`, each pair switched it ON for the rest of the unit in a build that
+  // compiles with it OFF (the test runner, the MCP server, the DevTools):
+  // from the first pair down, the unit was a different unit from the one the
+  // build asked for. The state is saved and restored instead.
+  [TestFixture]
+  TCompilerSwitchTests = class
+  public
+    [Test]
+    procedure WinDebuggerBase_RestoresOverflowCheckingToWhatItWas;
+  end;
+
 implementation
 
 uses
@@ -863,8 +876,53 @@ begin
   Assert.IsTrue(FClient.WaitForTerminated(30000), 'target did not terminate');
 end;
 
+{ TCompilerSwitchTests }
+
+procedure TCompilerSwitchTests.WinDebuggerBase_RestoresOverflowCheckingToWhatItWas;
+// Read from the source: a compiled unit does not say which switches each of
+// its statements was compiled with. Every line that switches overflow checking
+// must be one of the two forms that save the state and put it back.
+const
+  SWITCH_OFF = '{$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}';
+  PUT_BACK   = '{$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}';
+begin
+  var Path := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\..\..\DebuggerCore\WinDebuggerBase.pas');
+  Assert.IsTrue(FileExists(Path), 'source not found: ' + Path);
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    var Problems := '';
+    var Open := False;
+    var Pairs := 0;
+    for var I := 0 to Lines.Count - 1 do begin
+      var Text := Lines[I].Trim;
+      // A comment that mentions a directive is not one.
+      if Text.StartsWith('//') then
+        Continue;
+      var Switches := Text.Contains('{$Q') or Text.ToUpper.Contains('{$OVERFLOWCHECKS');
+      if not Switches then
+        Continue;
+      if (Text = SWITCH_OFF) and not Open then
+        Open := True
+      else if (Text = PUT_BACK) and Open then begin
+        Open := False;
+        Inc(Pairs);
+      end else
+        Problems := Problems + Format('line %d: "%s"; ', [I + 1, Text]);
+    end;
+    Assert.AreEqual('', Problems, 'WinDebuggerBase.pas switches overflow checking without saving and restoring ' +
+      'the state, or the pairs do not match: ' + Problems);
+    Assert.IsFalse(Open, 'the last switch-off in WinDebuggerBase.pas is never put back');
+    // Not vacuous: the unit does have such statements.
+    Assert.IsTrue(Pairs > 0, 'no overflow-checking pair found in WinDebuggerBase.pas: the test reads nothing');
+  finally
+    Lines.Free;
+  end;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TBugRegressionTests);
   TDUnitX.RegisterTestFixture(TDebugInfoSetTests);
+  TDUnitX.RegisterTestFixture(TCompilerSwitchTests);
 
 end.

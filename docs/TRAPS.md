@@ -76,6 +76,11 @@ absurdly.
 - **`SkipIfNoRsm(reason)` skips ONLY the mono scenario** when `NO_RSM=1`; BPL and
   RSM-on mono still execute. A green `NO_RSM` run does not prove those
   capabilities work without RSM.
+- **A line a test writes to the console does not start at column 0.** The
+  DUnitX console logger leaves its own progress on the line, so `Writeln` from
+  a test (the `[SampleWalk] ...` totals) lands behind it in
+  `Win64\Debug\RunTests_shard*.log`. Search for the tag, not for `^tag`: the
+  anchored search silently found two thirds of the lines.
 - **Kill blocking processes yourself.** A live adapter session holds
   `VisualStudioCodeDelphiDebugger.exe` and fails the build with F2039, so only the
   runner rebuilds and the adapter under test is stale. Idle
@@ -100,6 +105,23 @@ absurdly.
 - **The adapter builds `-$Q+ -$R+`; `RunTests.cfg` and DevTools do not.** A defect
   that exists only under overflow/range checking passes the suite. Pin the
   directive in the unit source for arithmetic on debuggee-supplied addresses.
+  Measured cost: `RvaToVA` (`FImageBase + Rva`) raised `EIntOverflow` in the
+  adapter for every address of a module mapped under the executable, where
+  the sum wraps on purpose, and the suite -- which compiled that line with
+  `Q-` -- showed breakpoints there binding and firing.
+- **Switch overflow checking off with the save-and-restore pair, never with
+  `{$Q-}` ... `{$Q+}`.** The bare pair switches checking ON for the rest of
+  the unit in a build that compiles with it off, so the unit below the first
+  pair is not the unit the build asked for. `WinDebuggerBase.pas` uses
+  `{$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}` ...
+  `{$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}`
+  (`WinDebuggerBase_RestoresOverflowCheckingToWhatItWas` reads the source for
+  it); seven other units of `DebuggerCore` still carry bare pairs
+  (`KNOWN_UNKNOWNS.md`).
+- **A source file created by an editing tool can arrive with LF line ends.**
+  Every Delphi source here is CRLF, and `.gitattributes` only fixes that at a
+  checkout. Check a new file with `file <path>` and convert it
+  (`perl -pi -e 's/\r?\n/\r\n/'`) before the first build.
 - **After any unit move, re-verify all four builds**: DAP (`.cfg` + `.dpr`
   in-clauses + `.dproj`), `scripts/build_mcp.bat`, `RunTests`/`build_runner`, and DevTools
   `build_all.bat` flags.
@@ -219,9 +241,29 @@ absurdly.
   stop timeouts, with a message that said nothing about the defect. Readers
   used inside such a test return a sentinel (`RawByte`, `CodeByte` in
   `CodePatchTests.pas`: -1) and let the checks report.
+- **On x86 the engine's stop-time walk is not an oracle above a routine without
+  a frame.** It follows saved-EBP links, and the return address into the caller
+  of a frameless routine is in no link -- dcc32 leaves every routine without
+  locals frameless, optimization off included. Compared frame for frame with a
+  walk that finds those frames, 194 of 250 walks of `SampleWalkSample` "differ"
+  and none is a defect of the new walk. Compare by containment (every engine frame present, in
+  order), and get the truth from the source's call chain or from the x64 build
+  of the same fixture, which dbghelp does check (`SampleWalkTests.pas`).
+- **Time a microsecond-scale operation in rounds and report the median round.**
+  One mean over a loop, on a machine that is also building, made a 61-frame
+  walk slower than a 126-frame one. `SampleWalkCost -frames` does seven rounds.
 - **State which half is proven and which is only guarded.** Some fixes cannot be
   reproduced in the fixtures; say so rather than letting a green suite imply
   coverage.
+- **A comparison is only as sharp as what the fixtures make it depend on.**
+  `PartOfTheMap_AnswersWhatTheWholeMapAnswers_ForEveryRecordOfTheFixtures`
+  compares two ways of judging some 25 000 addresses. With the part built
+  WITHOUT the module's named routines (the routines that never return, the
+  x86 exception stubs) it still passed: no verdict of a fixture record depends
+  on them. A control that removes an input must be followed by one that
+  shows the comparison can fail at all (the part without its first line
+  record: 11 differences) -- and what the fixtures cannot show goes to a
+  large image (`BreakpointPlanProbe -compare`).
 - **When asserting a recovered stack frame, assert the LINE as well as the routine
   name.** An earlier unsound attempt produced the right routine at the `finally`
   line (81) instead of the call line (79).
@@ -322,7 +364,10 @@ absurdly.
   landed AFTER the write it was supposed to precede — the x64 build did not, so
   the test failed on one bitness only and looked like a WOW64 hardware
   divergence. `DataBpWriteWatched` keeps a throwaway statement ahead of the
-  watched write for exactly this reason.
+  watched write for exactly this reason. The same adjustment makes a stop on
+  the first statement of a routine WITHOUT a frame report the next line on x86
+  and its own line on x64: a test that maps the stop line back to a marker
+  finds none on one bitness (`SW_STEP_START` in `SampleWalkSample`).
 - **`Win32_ExceptionStop_NamesClassAndMessage` needs `-run-exception-test`**;
   without the argument the target exits without raising and the test passes
   vacuously.
@@ -869,16 +914,15 @@ absurdly.
   relocation is that its entry point was reached
   (`TWinDebugger.WatchModuleRelocation`). A check of the header alone left such
   a module unanalysed for the whole session.
-- **A stop in a module mapped BELOW the main image has no line.**
-  `TWinDebugger.VAToRva` answers 0 for an address under the main image's base,
-  so `ReportStopped` finds no file and no line there, while the breakpoint
-  itself binds and fires (the forward direction wraps correctly). A relocated
-  fixed-base DLL lands low on x64, above the executable on x86: a test that
-  counts stops in such a module by LINE passes on one bitness and fails on the
-  other, or from one run to the next. Tell the stops apart by address
-  (`ModuleRelocatedAfterItsLoadEvent_IsJudgedAgainAtItsEntryPoint`). Not fixed
-  with the breakpoint work that found it: `VAToRva` has 35 call sites, and what
-  a wrapped RVA does to each has not been looked at.
+- **Where a DLL lands relative to the executable is the loader's choice --
+  pin both ends when a test needs it.** A relocated fixed-base DLL lands under
+  the executable on x64 and above it on x86, so the defect "no source line at
+  a stop in a module mapped below the main image" (fixed in 0.9.4: the
+  engine's RVAs wrap for such a module, and `VAToRva` answered 0) showed on
+  one bitness only, or from one run to the next. `LowModuleSample.exe` has a
+  fixed base high up (`{$IMAGEBASE $60000000}`, `{$DYNAMICBASE OFF}`) and
+  loads a DLL whose fixed base is lower, without taking that address first:
+  below the executable on both bitnesses, every run.
 - **A breakpoint event can be queued behind the stop being reported.** Several
   threads that execute one `$CC` within the same microseconds each get an
   event, and the debugger sees them one at a time: by the time the second is
@@ -886,11 +930,24 @@ absurdly.
   instruction. Any code that classifies a breakpoint event by "is a record
   planted there NOW" takes it for foreign. The main loop reports it as a hit of
   its own; the synthetic-call pump has to recognise it too.
-- **Do not read the depth of a recursion off a parameter in a test.** On x64 a
-  small routine with a parameter and no locals has no frame pointer
-  (`sub rsp, N` only), and `Evaluate` of its parameter at its first line gave a
-  constant wrong value in `BreakpointSample` (`Recurse`, `Depth`). Count the
-  frames of the routine in the call stack instead.
+- **A leaf routine shows no locals on x64 -- do not read a parameter of one
+  in a test.** A compiled routine with parameters, no locals and no call has
+  no prologue and no unwind data; the engine declines to read its frame, and
+  an evaluation of its parameter fails. One call inside it is enough to give
+  it a `sub rsp` and make it a routine without a frame pointer, whose
+  parameters ARE read since 0.9.4 (`FramelessTwo` in `BreakpointSample` calls
+  `NoteValue` for that reason; before 0.9.4 such a parameter read a constant
+  wrong value out of the caller's frame).
+- **An evaluated integer is rendered `3  (0x3)`**, the decimal value, two
+  spaces, the hexadecimal one in parentheses. A test that compares the value
+  of an `Evaluate` with `'3'` fails on a correct answer; cut at the two
+  spaces first (`ValueIn` in `BreakpointPlacementTests.pas`), or compare with
+  `StartsWith('3 ')` as `CodePatchTests.pas` does.
+- **A statement behind a `raise` in the same routine is not compiled.** The
+  compiler knows a `raise` does not return and says so only with a hint about
+  an unused assignment (H2077). A fixture that has to notice a `raise` that
+  DID return (an exception a debugger dismissed) must raise from a routine of
+  its own and check behind the call (`RaiseOnce` in `ProfilerSample`).
 - **An instruction resumed from its second byte can run without a trace.**
   `mov eax, [rip+d32]` (`8B 05 ..`) decodes from its second byte as
   `add eax, imm32`, the same length: the program carries on with a wrong

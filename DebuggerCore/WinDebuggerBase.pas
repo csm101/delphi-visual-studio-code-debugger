@@ -19,7 +19,8 @@ uses
   Disassembler,        // IDisassembler: exact instruction lengths for stepping
   ZydisDisassembler,   // the only backend today; reached ONLY through the seam
   X86Decode,   // TCallSiteAnswer: the call-site verdict seam (x86 supplies it)
-  CodePatchMap;        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
+  CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
+  SampleWalk;          // IStackSampleTarget: what a stack sampler needs from the engine
 
 type
   // One unwound frame before symbolication: where the code is and where its
@@ -30,6 +31,14 @@ type
     PC:       UInt64;
     FramePtr: UInt64;
     Origin:   TFrameOrigin;   // which mechanism produced it (diagnostic)
+    // x64 only, for the address a frame's locals are relative to when that is
+    // not its rbp (TWinDebugger.AdjustFrameBasesForLocals): the frame's stack
+    // pointer, rdx as the thread has it (meaningful in frame 0 only), and the
+    // non-volatile registers as unwound for the frame -- the ones a funclet
+    // keeps its routine's frame in. Zero on x86.
+    StackPtr: UInt64;
+    Rdx:      UInt64;
+    NonVolatile: array[0..6] of UInt64;   // rbx, rsi, rdi, r12, r13, r14, r15
   end;
 
   // One entry of a module's export directory, kept sorted by RVA so an address
@@ -104,6 +113,22 @@ type
     StepOffOnly: Boolean;
   end;
 
+  // A module event the pump of a synthetic call saw (an evaluation that loads
+  // or frees a library). The main loop is not running then; it does what such
+  // an event means at its next turn, in the order the events came.
+  TModuleEventSeenInCall = record
+    IsLoad: Boolean;
+    Base:   UInt64;
+    // Of a load: taken from the event's file handle while it was valid.
+    Name:   string;
+    Path:   string;
+    // Of a load: the call that made it returned normally, so the module's
+    // entry point has run and its image is relocated.
+    CallReturned: Boolean;
+    // Which synthetic call saw it (TWinDebugger.FSyntheticCallSeq).
+    CallSeq: Cardinal;
+  end;
+
   /// <summary>One page of the target, read once for the duration of a stack
   /// walk (TWinDebugger.StackWalkRead), with the program's bytes where a
   /// breakpoint is planted or a probe is armed.</summary>
@@ -118,7 +143,8 @@ type
     Data:   array[0..$FFF] of Byte;
   end;
 
-  TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget)
+  TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
+    IStackSampleTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -408,9 +434,11 @@ type
     // (CodePatchMap.pas): the one-shot probes of a collection. Empty, and one
     // integer comparison per breakpoint event, until something arms a probe.
     FPatchMap:           TCodePatchMap;
-    // Load addresses of modules unloaded while a synthetic call ran: handled
+    // Modules loaded and unloaded while a synthetic call ran, in order: handled
     // in full (session included) at the next turn of the main loop.
-    FUnloadsSeenInCall:  TList<UInt64>;
+    FModuleEventsSeenInCall: TList<TModuleEventSeenInCall>;
+    // Counts the synthetic calls, to tell the events of one from another's.
+    FSyntheticCallSeq:   Cardinal;
     // Addresses already named in the notice about a breakpoint instruction the
     // debugger did not plant (NoticeForeignBreakpointInstruction).
     FForeignInt3Noticed: TList<UInt64>;
@@ -456,6 +484,42 @@ type
     // about: a breakpoint record (planted or not, refused ones excepted) or an
     // entry of the patch map (armed or a tombstone).
     function  HeldAByteOfOurs(VA: UInt64): Boolean;
+    // A memory write that covers addresses where a breakpoint is planted. The
+    // bytes written there become the PROGRAM's bytes -- what every record at
+    // the address restores -- and the $CC stays in the target, so the
+    // breakpoint keeps firing. BufferKeepingPlantedInt3 returns what to write
+    // (Buf itself when no breakpoint is in the span, else a copy in Patched
+    // with $CC at each planted address); AdoptBytesWrittenUnderBreakpoints
+    // then records the first Written bytes of the caller's buffer.
+    function  BufferKeepingPlantedInt3(VA: UInt64; Buf: Pointer; Size: NativeUInt;
+      var Patched: TBytes): Pointer;
+    procedure AdoptBytesWrittenUnderBreakpoints(VA: UInt64; Buf: Pointer; Written: NativeUInt);
+    // x64. The offsets of a routine's parameters and locals are relative to
+    // its rbp -- when it has one. Two kinds of frame do not: a routine whose
+    // prologue only allocates (`sub rsp`; its parameters are addressed
+    // through rsp, and rbp is still the caller's), and a funclet (a finally
+    // block run by the exception dispatch, which receives its routine's frame
+    // in rdx). For those the frame's FrameRBP is replaced by the address the
+    // same offsets work from. Frames[I] was built from Raws[I].
+    procedure AdjustFrameBasesForLocals(var Frames: TArray<TStackFrame>;
+      const Raws: TArray<TRawStackFrame>);
+    // The routine at EntryVA allocates its frame without setting rbp:
+    // [push of non-volatile registers other than rbp]* then `sub rsp, imm`.
+    function  RoutineHasNoFramePointer(EntryVA: UInt64): Boolean;
+    // Pc lies in a finally funclet of the routine at RoutineEntryVA: a
+    // function of its own in .pdata that the routine's scope table names.
+    function  FuncletHolding(Pc, RoutineEntryVA: UInt64; out FuncletVA: UInt64): Boolean;
+    // Where the funclet at FuncletVA has its routine's frame once its prologue
+    // has run. KeptFrom: the first address at which that holds (the end of
+    // the instruction that saves rdx, or of the prologue when nothing does).
+    // Register >= 0: index into TRawStackFrame.NonVolatile. HasSlot: at
+    // [funclet's rbp + SlotDisp]. Neither: still in rdx, as long as nothing
+    // in the block changed it.
+    function  DecodeFuncletFrameKeeping(FuncletVA: UInt64; out KeptFrom: UInt64;
+      out Register: Integer; out HasSlot: Boolean; out SlotDisp: Integer): Boolean;
+    // The address the locals of the stopped thread's top frame are relative
+    // to: what the stack walk worked out for frame 0, else the thread's rbp.
+    function  TopFrameLocalsBase(const Ctx: TContext): UInt64;
     // Suspends every thread of a running process and waits until each has
     // really stopped (SuspendThread only asks: the GetThreadContext that
     // follows returns once the thread is suspended). The handles of the
@@ -536,7 +600,9 @@ type
     procedure ArmPendingRearm(Tid: DWORD; VA: UInt64; StepOffOnly: Boolean);
     procedure CompletePendingRearm(Tid: DWORD; ThreadIsAlive: Boolean; const Why: string);
     // The module at Base is mapped but not yet relocated: watch its entry point.
-    procedure WatchModuleRelocation(const Name: string; Base: UInt64);
+    // LoadedBefore: its load is over (its entry point has run), so it is
+    // relocated by definition.
+    procedure WatchModuleRelocation(const Name: string; Base: UInt64; LoadedBefore: Boolean);
     // A one-shot at a watched entry point fired: tell the host, and plant what
     // it re-posts before the module's first instruction runs.
     procedure ModuleReachedItsEntryPoint(EntryVA: UInt64);
@@ -860,11 +926,20 @@ type
     procedure HandleException(const Ev: TDebugEvent; out ContinueStatus: DWORD);
     procedure HandleLoadDll(const Ev: TDebugEvent);
     procedure HandleUnloadDll(const Ev: TDebugEvent);
+    // Name and path of the module of a load event, from the event's file
+    // handle, which is closed here.
+    procedure TakeLoadedModulePath(const Ev: TDebugEvent; out Name, Path: string);
+    // Everything a load does, by base: HandleLoadDll, and the loads a
+    // synthetic call's pump saw (LoadedBefore True for those whose call
+    // returned: the module's entry point has run).
+    procedure NoteLoadedModule(Base: UInt64; const Name, Path: string; LoadedBefore: Boolean);
     // Everything an unload does, by base: HandleUnloadDll, and the unloads a
-    // synthetic call's pump saw (DeliverUnloadsSeenInCalls, at the next turn
-    // of the main loop).
+    // synthetic call's pump saw.
     procedure ForgetUnloadedModule(Base: UInt64);
-    procedure DeliverUnloadsSeenInCalls;
+    // A load or unload event read by the pump of a synthetic call: queued.
+    procedure NoteModuleEventSeenInCall(const Ev: TDebugEvent);
+    // The queued events, in order, at the next turn of the main loop.
+    procedure DeliverModuleEventsSeenInCalls;
     procedure ReportStopped(Reason: TStopReason; VA: UInt64);
     // Thread whose pending event must be released to resume (see FStopEventTid).
     function  ResumeTid: DWORD;
@@ -1088,6 +1163,25 @@ type
     procedure ClearProbeHits;
     /// <summary>ICodePatchTarget: the map's counters.</summary>
     function  CodePatchStats: TCodePatchStats;
+    // IStackSampleTarget (SampleWalk.pas). All of it runs on the thread that
+    // pumps the debug events; the handles it returns can be used elsewhere.
+    /// <summary>IStackSampleTarget: the process handle, 0 without a live
+    /// process.</summary>
+    function  SampleProcessHandle: THandle;
+    /// <summary>IStackSampleTarget: True for an x64 target.</summary>
+    function  SampleTargetIs64Bit: Boolean;
+    /// <summary>IStackSampleTarget: the modules mapped now, the main image
+    /// first.</summary>
+    function  SampleModules: TArray<TSampleModuleInfo>;
+    /// <summary>IStackSampleTarget: the threads known now.</summary>
+    function  SampleThreads: TArray<TSampleThreadRef>;
+    /// <summary>IStackSampleTarget: the program's bytes at an address, without
+    /// planted breakpoints and armed code patches.</summary>
+    function  ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>IStackSampleTarget: the engine's own walk (WalkRawFrames) of a
+    /// thread that is not running, as raw addresses with the origin of each
+    /// frame: the oracle of the sampling walkers.</summary>
+    function  ReferenceWalk(Thread: THandle; MaxFrames: Integer; out Origins: TArray<string>): TArray<UInt64>;
     function  GetOnExceptionLogged: TOnExceptionLogged; procedure SetOnExceptionLogged(const V: TOnExceptionLogged);
     // Method-style accessors for the read-only properties -- needed for
     // IDebugTarget. Declared as functions; the field-backed property
@@ -1546,7 +1640,7 @@ begin
   FFinalizerCache := TDictionary<string, UInt64>.Create;
   FPatchMap := TCodePatchMap.Create(PatchMemoryAccess);
   FForeignInt3Noticed := TList<UInt64>.Create;
-  FUnloadsSeenInCall := TList<UInt64>.Create;
+  FModuleEventsSeenInCall := TList<TModuleEventSeenInCall>.Create;
   InitializeCriticalSection(FQueueLock);
   FFirstBreak             := False;
   FRunning                := False;
@@ -1586,7 +1680,7 @@ begin
   FStringArenas.Free;
   FFinalizerCache.Free;
   FForeignInt3Noticed.Free;
-  FUnloadsSeenInCall.Free;
+  FModuleEventsSeenInCall.Free;
   FPatchMap.Free;
   DeleteCriticalSection(FQueueLock);
   inherited;
@@ -1748,9 +1842,23 @@ begin
   Result := FRemoteScratch;
 end;
 
+// The engine's RVA space is ONE space anchored at the main image, and it is
+// taken modulo 2^64: a module's providers answer shifted by
+// `Base - exeImageBase` (TModuleSymbolLoader.ModuleRvaRange), which for a
+// module mapped BELOW the executable is a difference that wraps. Both
+// conversions therefore wrap, on purpose and in every build: an address under
+// the image base has an RVA like any other (a fixed-base DLL the loader had to
+// move lands low on x64; so does any DLL without a dynamic base under an
+// executable that has one).
+//
+// VAToRva used to answer 0 for such an address, so a stop there had no source
+// line, a step did not know its line, and frames had no name; and RvaToVA
+// raised EIntOverflow for it in a build with overflow checking (the adapter).
 function TWinDebugger.RvaToVA(Rva: UInt64): UInt64;
 begin
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
   Result := FImageBase + Rva;
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
 end;
 
 function TWinDebugger.TargetLayout: TTargetLayout;
@@ -1760,10 +1868,9 @@ end;
 
 function TWinDebugger.VAToRva(VA: UInt64): UInt64;
 begin
-  if VA >= FImageBase then
-    Result := VA - FImageBase
-  else
-    Result := 0;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  Result := VA - FImageBase;
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
 end;
 
 function TWinDebugger.NearestInstructionBoundaryBefore(VA: UInt64;
@@ -1782,8 +1889,9 @@ begin
   // LIVES in packages. An address no provider covers -- kernel32, ntdll --
   // still fails at RvaToFunctionStart and stays undecidable, which is what
   // preserves the OS tail; that was already true before the range test existed.
-  if VA <= FImageBase then
-    Exit(False);
+  // (The image base itself is a header, and has no byte before it in the
+  // image. An address BELOW it is in a module mapped under the executable,
+  // whose RVA wraps -- see RvaToVA.)
   var TargetRva := VAToRva(VA);
   if TargetRva = 0 then
     Exit(False);
@@ -2163,7 +2271,7 @@ end;
 function TWinDebugger.FunctionEntryOf(VA: UInt64; out EntryVA: UInt64): Boolean;
 begin
   EntryVA := 0;
-  if (FDebugInfo = nil) or (VA <= FImageBase) then
+  if (FDebugInfo = nil) or (VA = FImageBase) then
     Exit(False);
   var FuncRva: UInt64;
   if not FDebugInfo.RvaToFunctionStart(VAToRva(VA), FuncRva) then
@@ -3156,9 +3264,9 @@ begin
     var BP := Primary;
     BP.VA        := CopyVA;
     // Same RVA space as the primary's, whatever module it is in.
-    {$Q-}
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
     BP.Rva       := Primary.Rva + (CopyVA - Primary.VA);
-    {$Q+}
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
     BP.OrigByte  := 0;
     BP.IsPlanted := False;
     BP.Refused   := False;
@@ -3861,9 +3969,9 @@ begin
       // matching RET pops exactly that pointer, so the stepped frame resumes at
       // CurSP + PointerSize. A hit below that is a deeper recursive incarnation
       // returning to the same site.
-      {$Q-}
+      {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
       FStepResumeSP := CurSP + UInt64(TargetLayout.PointerSize);
-      {$Q+}
+      {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
       PlantStepBp(RetTop);
       ContinueDebugEvent(FProcessId, Tid, DBG_CONTINUE);
       Exit;
@@ -3975,9 +4083,9 @@ begin
     // The matching RET pops at least one target pointer, so a hit at or below
     // the current stack pointer belongs to a deeper incarnation of a recursive
     // callee returning to the very same site.
-    {$Q-}
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
     Plan.MinResumeSP := Regs.StackPtr + UInt64(TargetLayout.PointerSize);
-    {$Q+}
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
     Exit(True);
   end;
 
@@ -3997,9 +4105,9 @@ begin
   // Exact, because the decoder just produced the length -- which makes this
   // MORE reliable than the source-level step-over's return-address arithmetic,
   // not less.
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
   Plan.ResumeVA := Regs.Pc + UInt64(Insns[0].Length);
-  {$Q+}
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
   if not AddressIsExecutable(Plan.ResumeVA) then
     Exit(Refuse(Format('the address after the instruction at $%x ($%x) is not ' +
       'executable memory; refusing to plant a breakpoint there',
@@ -4695,7 +4803,7 @@ end;
 // image at its load event (ImageBase <> the address it is mapped at) is never
 // rewritten by the loader, so reading the image later does not tell "not yet
 // relocated" from "relocated".
-procedure TWinDebugger.WatchModuleRelocation(const Name: string; Base: UInt64);
+procedure TWinDebugger.WatchModuleRelocation(const Name: string; Base: UInt64; LoadedBefore: Boolean);
 begin
   var HeaderBase: UInt64;
   var EntryRva: Cardinal;
@@ -4704,9 +4812,9 @@ begin
   if HeaderBase = Base then
     Exit;
   // A module that was already there when the session attached finished
-  // loading long ago.
-  if FAttached and not FFirstBreak then begin
-    DapLog(Format('LoadDll: %s was moved off its base $%x before the attach: relocated', [Name, HeaderBase]));
+  // loading long ago; so did one loaded by a synthetic call that has returned.
+  if (FAttached and not FFirstBreak) or LoadedBefore then begin
+    DapLog(Format('LoadDll: %s was moved off its base $%x before the debugger saw it: relocated', [Name, HeaderBase]));
     if Assigned(FOnModuleRelocated) then
       try
         FOnModuleRelocated(Base);
@@ -5971,7 +6079,7 @@ begin
   DiscardSyntheticCallLeftovers;
   // Every patched mapping is gone; what the probes recorded stays readable.
   FPatchMap.ProcessGone;
-  FUnloadsSeenInCall.Clear;
+  FModuleEventsSeenInCall.Clear;
   ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   // The program's last output goes out before the exit is reported.
   DrainDebuggeeStdio;
@@ -6016,28 +6124,35 @@ begin
   ContinueDebugEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
 end;
 
-procedure TWinDebugger.HandleLoadDll(const Ev: TDebugEvent);
+procedure TWinDebugger.TakeLoadedModulePath(const Ev: TDebugEvent; out Name, Path: string);
 var
-  Base, ImageSize: UInt64;
-  Name, Path: string;
   Buf: array[0..MAX_PATH - 1] of Char;
-  PathLen: DWORD;
 begin
-  Base      := UInt64(Ev.LoadDll.lpBaseOfDll);
-  Name      := '';
-  Path      := '';
-
-  if Ev.LoadDll.hFile <> 0 then begin
-    PathLen := GetFinalPathNameByHandle(Ev.LoadDll.hFile, Buf, MAX_PATH, 0);
-    if PathLen > 0 then begin
-      SetString(Path, PChar(@Buf[0]), PathLen);
-      if Path.StartsWith('\\?\') then
-        Path := Path.Substring(4);
-      Name := LowerCase(ExtractFileName(Path));
-    end;
-    CloseHandle(Ev.LoadDll.hFile);
+  Name := '';
+  Path := '';
+  if Ev.LoadDll.hFile = 0 then
+    Exit;
+  var PathLen := GetFinalPathNameByHandle(Ev.LoadDll.hFile, Buf, MAX_PATH, 0);
+  if PathLen > 0 then begin
+    SetString(Path, PChar(@Buf[0]), PathLen);
+    if Path.StartsWith('\\?\') then
+      Path := Path.Substring(4);
+    Name := LowerCase(ExtractFileName(Path));
   end;
+  CloseHandle(Ev.LoadDll.hFile);
+end;
 
+procedure TWinDebugger.HandleLoadDll(const Ev: TDebugEvent);
+begin
+  var Name, Path: string;
+  TakeLoadedModulePath(Ev, Name, Path);
+  NoteLoadedModule(UInt64(Ev.LoadDll.lpBaseOfDll), Name, Path, False);
+end;
+
+procedure TWinDebugger.NoteLoadedModule(Base: UInt64; const Name, Path: string; LoadedBefore: Boolean);
+var
+  ImageSize: UInt64;
+begin
   ImageSize := ReadImageSizeOf(Base);
 
   // dbghelp must learn about this module too, not just our own MAP/RSM/TD32
@@ -6056,7 +6171,7 @@ begin
     FDllBases.AddOrSetValue(Name, Base);
     FDllSizes.AddOrSetValue(Name, ImageSize);
     DapLog(Format('LoadDll: %s base=$%x size=$%x', [Name, Base, ImageSize]));
-    WatchModuleRelocation(Name, Base);
+    WatchModuleRelocation(Name, Base, LoadedBefore);
     // Wrap callback so an exception in the host (e.g. exotic MAP/RSM in a
     // third-party BPL) doesn't tear down the whole debug loop. The host is
     // responsible for logging causes; the loop must keep dispatching events.
@@ -6076,23 +6191,63 @@ begin
   ForgetUnloadedModule(UInt64(Ev.UnloadDll.lpBaseOfDll));
 end;
 
-// A module unloaded while a synthetic call ran (an evaluation that frees a
-// library, a getter that unloads a package). The call's pump only drops the
-// mapping's code patches; everything else an unload does -- the engine's module
-// tables, the breakpoints in its range, the session's module record, its
+// A module loaded or unloaded while a synthetic call ran (an evaluation that
+// loads or frees a library, a getter that unloads a package). The call's pump
+// only drops an unloaded mapping's code patches and queues the event;
+// everything else it means -- the engine's module tables, dbghelp, the
+// breakpoints in the range, the session's module record, its symbols, its
 // analysis and line-probe requests -- happens here, at the next turn of the
-// main loop and before its next event. Without it the session kept a record of
-// a mapping that was gone: a reload at another address got a second record,
-// and a lookup by name found the stale one (an arming attempt at an address
-// nothing was mapped at, measured under parallel load).
-procedure TWinDebugger.DeliverUnloadsSeenInCalls;
+// main loop and before its next event, in the order the events came.
+//
+// Without the unloads the session kept a record of a mapping that was gone: a
+// reload at another address got a second record, and a lookup by name found
+// the stale one (an arming attempt at an address nothing was mapped at,
+// measured under parallel load). Without the loads the session never heard of
+// the module at all: no symbols for it, a breakpoint in its source that stayed
+// unbound although its code was running, frames in it without a name.
+procedure TWinDebugger.DeliverModuleEventsSeenInCalls;
 begin
-  var Bases := FUnloadsSeenInCall.ToArray;
-  FUnloadsSeenInCall.Clear;
-  for var Base in Bases do begin
-    DapLog(Format('UnloadDll seen inside a synthetic call, handled now: base=$%x', [Base]));
-    ForgetUnloadedModule(Base);
+  var Events := FModuleEventsSeenInCall.ToArray;
+  FModuleEventsSeenInCall.Clear;
+  for var Seen in Events do begin
+    if not Seen.IsLoad then begin
+      DapLog(Format('UnloadDll seen inside a synthetic call, handled now: base=$%x', [Seen.Base]));
+      ForgetUnloadedModule(Seen.Base);
+      Continue;
+    end;
+    DapLog(Format('LoadDll seen inside a synthetic call, handled now: %s base=$%x', [Seen.Name, Seen.Base]));
+    NoteLoadedModule(Seen.Base, Seen.Name, Seen.Path, Seen.CallReturned);
+    // What the host re-posted for the module is planted now, as at a load
+    // event of the main loop.
+    DrainBreakpointCommands;
   end;
+end;
+
+procedure TWinDebugger.NoteModuleEventSeenInCall(const Ev: TDebugEvent);
+begin
+  var Seen := Default(TModuleEventSeenInCall);
+  if Ev.dwDebugEventCode = UNLOAD_DLL_DEBUG_EVENT then begin
+    Seen.Base := UInt64(Ev.UnloadDll.lpBaseOfDll);
+    // The patches of that mapping are bytes that are gone: dropped at once.
+    FPatchMap.ModuleUnloaded(Seen.Base);
+    // A module this queue still holds the LOAD of was never told to anyone:
+    // the two events cancel.
+    for var I := FModuleEventsSeenInCall.Count - 1 downto 0 do begin
+      if FModuleEventsSeenInCall[I].Base <> Seen.Base then
+        Continue;
+      if not FModuleEventsSeenInCall[I].IsLoad then
+        Break;
+      FModuleEventsSeenInCall.Delete(I);
+      Exit;
+    end;
+    FModuleEventsSeenInCall.Add(Seen);
+    Exit;
+  end;
+  Seen.IsLoad  := True;
+  Seen.Base    := UInt64(Ev.LoadDll.lpBaseOfDll);
+  Seen.CallSeq := FSyntheticCallSeq;
+  TakeLoadedModulePath(Ev, Seen.Name, Seen.Path);
+  FModuleEventsSeenInCall.Add(Seen);
 end;
 
 procedure TWinDebugger.ForgetUnloadedModule(Base: UInt64);
@@ -6129,7 +6284,13 @@ begin
   if Name = '' then
     Exit;
 
-  // Remove any breakpoints that fall inside this module's VA range
+  // Remove any breakpoints that fall inside this module's VA range. The RECORD
+  // goes and nothing is written (not DeleteBreakpointRecord, which gives the
+  // program's byte back): the mapping the byte was saved from is going or
+  // gone. For an unload seen inside a synthetic call this runs after the call,
+  // and the range can hold something else by then -- memory the same call
+  // allocated there, another module -- into which the saved byte of every
+  // breakpoint of the old mapping was written.
   DllBase := Base;
   var DllSize: UInt64 := 0;
   FDllSizes.TryGetValue(Name, DllSize);
@@ -6138,7 +6299,7 @@ begin
   while I >= 0 do begin
     var BP := FBreakpoints[I];
     if (BP.VA >= DllBase) and ((DllEnd = DllBase) or (BP.VA < DllEnd)) then
-      DeleteBreakpointRecord(I);
+      FBreakpoints.Delete(I);
     Dec(I);
   end;
   // A refusal is announced once per address and per LOAD: the same module can
@@ -7388,11 +7549,11 @@ var
   Ev: TDebugEvent;
   ContStatus: DWORD;
 begin
-  // Unloads a synthetic call saw, before anything else: before the commands
-  // (a repost they cause is planted below) and before the next event (the
-  // module may be loaded again).
-  if FUnloadsSeenInCall.Count > 0 then
-    DeliverUnloadsSeenInCalls;
+  // Module events a synthetic call saw, before anything else: before the
+  // commands (a repost they cause is planted below) and before the next event
+  // (the module may be loaded again).
+  if FModuleEventsSeenInCall.Count > 0 then
+    DeliverModuleEventsSeenInCalls;
   ProcessCommandQueue;
 
   if not WaitForDebugEvent(Ev, 10) then begin
@@ -7463,7 +7624,7 @@ begin
         @StackWalkReadMemory, @SymFunctionTableAccess64, @SymGetModuleBase64, nil) do begin
       if SF.AddrPC.Offset = 0 then
         Break;
-      var Raw: TRawStackFrame;
+      var Raw := Default(TRawStackFrame);
       Raw.Origin := foDbgHelpWhole;
       Raw.PC := SF.AddrPC.Offset;
       // StackWalk64 updates Ctx to the unwound register state for THIS frame;
@@ -7474,6 +7635,17 @@ begin
         Raw.FramePtr := Ctx.Rbp
       else
         Raw.FramePtr := SF.AddrFrame.Offset;
+      // The same unwound state gives what a frame WITHOUT an rbp of its own
+      // is addressed through (AdjustFrameBasesForLocals).
+      Raw.StackPtr := Ctx.Rsp;
+      Raw.Rdx      := Ctx.Rdx;
+      Raw.NonVolatile[0] := Ctx.Rbx;
+      Raw.NonVolatile[1] := Ctx.Rsi;
+      Raw.NonVolatile[2] := Ctx.Rdi;
+      Raw.NonVolatile[3] := Ctx.R12;
+      Raw.NonVolatile[4] := Ctx.R13;
+      Raw.NonVolatile[5] := Ctx.R14;
+      Raw.NonVolatile[6] := Ctx.R15;
       Result := Result + [Raw];
       if Length(Result) >= MaxFrames then
         Break;
@@ -7528,9 +7700,9 @@ begin
   if (TargetLayout.PointerSize = 4) and ((VA shr 32) = $FFFFFFFF) and (VA and $80000000 <> 0) then
     VA := VA and $FFFFFFFF;
   while Got < Size do begin
-    {$Q-}
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
     var At := VA + Got;
-    {$Q+}
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
     var PageVA := At and not (PAGE_SIZE - 1);
     var Slot := Integer((PageVA shr 12) and UInt64(High(FWalkPages)));
     if (not FWalkPages[Slot].Loaded) or (FWalkPages[Slot].Tag <> PageVA) then begin
@@ -7553,6 +7725,293 @@ begin
     Inc(Got, Count);
   end;
   Result := True;
+end;
+
+function TWinDebugger.RoutineHasNoFramePointer(EntryVA: UInt64): Boolean;
+var
+  Code: array[0..23] of Byte;
+begin
+  Result := False;
+  // Read as code: a breakpoint or a probe on the entry must not hide it.
+  var Got := Integer(ReadCodeMemoryAt(EntryVA, @Code[0], SizeOf(Code)));
+  var At := 0;
+  // Non-volatile registers other than rbp pushed first: rbx, rsi, rdi, r12..r15.
+  while At + 8 <= Got do begin
+    if Code[At] in [$53, $56, $57] then
+      Inc(At)
+    else if (Code[At] = $41) and (Code[At + 1] in [$54..$57]) then
+      Inc(At, 2)
+    else
+      Break;
+  end;
+  if At + 8 > Got then
+    Exit;
+  // sub rsp, imm8 / sub rsp, imm32 -- with no `push rbp` before it.
+  Result := (Code[At] = $48) and (Code[At + 1] in [$83, $81]) and (Code[At + 2] = $EC);
+end;
+
+function TWinDebugger.FuncletHolding(Pc, RoutineEntryVA: UInt64; out FuncletVA: UInt64): Boolean;
+const
+  UNW_FLAG_EHANDLER  = $01;
+  UNW_FLAG_UHANDLER  = $02;
+  UNW_FLAG_CHAININFO = $04;
+  MAX_SCOPE_ENTRIES  = 256;
+begin
+  Result    := False;
+  FuncletVA := 0;
+  if (Pc = 0) or (RoutineEntryVA = 0) or (Pc <= RoutineEntryVA) then
+    Exit;
+  // dbghelp hands back a pointer into a buffer of its own that the next
+  // lookup may reuse: what is needed is copied before the second call.
+  var Holder: PRuntimeFunctionEntry := SymFunctionTableAccess64(FProcess, Pc);
+  if Holder = nil then
+    Exit;
+  var HolderBegin := Holder.BeginAddress;
+  var ModBase: UInt64 := SymGetModuleBase64(FProcess, Pc);
+  if (ModBase = 0) or (RoutineEntryVA < ModBase) then
+    Exit;
+  // The routine's own function, or one that does not start inside it.
+  if ModBase + HolderBegin <= RoutineEntryVA then
+    Exit;
+  var Root: PRuntimeFunctionEntry := SymFunctionTableAccess64(FProcess, RoutineEntryVA);
+  if (Root = nil) or (ModBase + Root.BeginAddress <> RoutineEntryVA) then
+    Exit;
+  var UnwindVA := ModBase + Root.UnwindInfoAddress;
+  var Header: array[0..3] of Byte;
+  if not ReadProcessMemoryAt(UnwindVA, @Header[0], SizeOf(Header)) then
+    Exit;
+  var Version := Header[0] and 7;
+  if (Version <> 1) and (Version <> 2) then
+    Exit;
+  var Flags := Header[0] shr 3;
+  if (Flags and UNW_FLAG_CHAININFO <> 0) or (Flags and (UNW_FLAG_EHANDLER or UNW_FLAG_UHANDLER) = 0) then
+    Exit;
+  // The unwind codes are padded to an even number of 2-byte slots; then the
+  // language handler's RVA, then its data: the scope table
+  // (docs/EH_FORMAT_NOTES.md). Only its numbers are compared here, with the
+  // start of a function .pdata lists inside this very routine.
+  var Slots := (UInt64(Header[2]) + 1) and not UInt64(1);
+  var TableVA := UnwindVA + 4 + Slots * 2 + 4;
+  var Count: Cardinal := 0;
+  if (not ReadProcessMemoryAt(TableVA, @Count, SizeOf(Count))) or (Count = 0) or (Count > MAX_SCOPE_ENTRIES) then
+    Exit;
+  for var I := 0 to Integer(Count) - 1 do begin
+    var Entry: array[0..3] of Cardinal;   // Begin, End, Handler, Target
+    if not ReadProcessMemoryAt(TableVA + 4 + UInt64(I) * 16, @Entry[0], SizeOf(Entry)) then
+      Exit;
+    // Handler 0: try..finally, Target its funclet.
+    if (Entry[2] <> 0) or (Entry[3] <> HolderBegin) then
+      Continue;
+    FuncletVA := ModBase + HolderBegin;
+    Exit(True);
+  end;
+end;
+
+function TWinDebugger.DecodeFuncletFrameKeeping(FuncletVA: UInt64; out KeptFrom: UInt64;
+  out Register: Integer; out HasSlot: Boolean; out SlotDisp: Integer): Boolean;
+// The prologue dcc64 gives a finally funclet, and what follows it:
+//
+//     push rbp
+//     [push rbx / rsi / rdi / r12..r15]*
+//     [sub rsp, N]
+//     mov  rbp, rsp                 ; the funclet's OWN frame
+//     [mov rbx, rdx]                ; when the block makes a call: the
+//     [mov [rbp+d], rdx]            ; routine's frame, kept where it survives
+//
+// With neither of the last two the block uses rdx itself throughout
+// (`mov eax, [rdx+3Ch]`): nothing in it was expected to change rdx.
+var
+  Code: array[0..39] of Byte;
+begin
+  Result   := False;
+  KeptFrom := 0;
+  Register := -1;
+  HasSlot  := False;
+  SlotDisp := 0;
+  var Got := Integer(ReadCodeMemoryAt(FuncletVA, @Code[0], SizeOf(Code)));
+  // The longest shape decoded below is well inside this.
+  if (Got < 32) or (Code[0] <> $55) then
+    Exit;
+  var At := 1;
+  for var Push := 1 to 7 do begin
+    if Code[At] in [$53, $56, $57] then
+      Inc(At)
+    else if (Code[At] = $41) and (Code[At + 1] in [$54..$57]) then
+      Inc(At, 2)
+    else
+      Break;
+  end;
+  if (Code[At] = $48) and (Code[At + 1] = $83) and (Code[At + 2] = $EC) then
+    Inc(At, 4)
+  else if (Code[At] = $48) and (Code[At + 1] = $81) and (Code[At + 2] = $EC) then
+    Inc(At, 7);
+  // mov rbp, rsp, in either encoding.
+  var SetsRbp := (Code[At] = $48) and
+    (((Code[At + 1] = $8B) and (Code[At + 2] = $EC)) or ((Code[At + 1] = $89) and (Code[At + 2] = $E5)));
+  if not SetsRbp then
+    Exit;
+  Inc(At, 3);
+  Result   := True;
+  KeptFrom := FuncletVA + UInt64(At);
+
+  // mov [rbp+disp], rdx
+  if (Code[At] = $48) and (Code[At + 1] = $89) and (Code[At + 2] = $55) then begin
+    HasSlot  := True;
+    SlotDisp := ShortInt(Code[At + 3]);
+    KeptFrom := FuncletVA + UInt64(At) + 4;
+    Exit;
+  end;
+  if (Code[At] = $48) and (Code[At + 1] = $89) and (Code[At + 2] = $95) then begin
+    HasSlot  := True;
+    SlotDisp := PInteger(@Code[At + 3])^;
+    KeptFrom := FuncletVA + UInt64(At) + 7;
+    Exit;
+  end;
+  // mov <non-volatile register>, rdx: `89 /r` with rdx as the source, or
+  // `8B /r` with rdx as the r/m operand. Index as TRawStackFrame.NonVolatile.
+  if (Code[At] = $48) and (Code[At + 1] = $89) then
+    case Code[At + 2] of
+      $D3: Register := 0;   // rbx
+      $D6: Register := 1;   // rsi
+      $D7: Register := 2;   // rdi
+    end
+  else if (Code[At] = $48) and (Code[At + 1] = $8B) then
+    case Code[At + 2] of
+      $DA: Register := 0;
+      $F2: Register := 1;
+      $FA: Register := 2;
+    end
+  else if (Code[At] = $49) and (Code[At + 1] = $89) and (Code[At + 2] in [$D4..$D7]) then
+    Register := 3 + (Code[At + 2] - $D4)          // r12..r15
+  else if (Code[At] = $4C) and (Code[At + 1] = $8B) then
+    case Code[At + 2] of
+      $E2: Register := 3;
+      $EA: Register := 4;
+      $F2: Register := 5;
+      $FA: Register := 6;
+    end;
+  if Register >= 0 then
+    KeptFrom := FuncletVA + UInt64(At) + 3;
+end;
+
+procedure TWinDebugger.AdjustFrameBasesForLocals(var Frames: TArray<TStackFrame>;
+  const Raws: TArray<TRawStackFrame>);
+// docs/DAP_DEBUGGER_ARCHITECTURE.md, "Local variable readout", "Frames whose
+// locals are not at rbp".
+
+  // The address inside the frame's code to look functions up with: frame 0 is
+  // AT its pc; every other frame's pc is a return address, which can be the
+  // first byte of whatever follows the call.
+  function LookupPc(Index: Integer): UInt64;
+  begin
+    Result := Frames[Index].IP;
+    if (Index > 0) and (Result > 0) then
+      Dec(Result);
+  end;
+
+  // The frames further out that are activations of the same routine standing
+  // in its BODY (not in one of its funclets): the candidates for "the frame
+  // this funclet was called for".
+  function BodyFramesOf(Index: Integer): TArray<Integer>;
+  begin
+    Result := nil;
+    for var Outer := Index + 1 to High(Frames) do begin
+      if Outer > High(Raws) then
+        Break;
+      if (Frames[Outer].FuncEntryVA <> Frames[Index].FuncEntryVA) or (Raws[Outer].FramePtr = 0) then
+        Continue;
+      var Ignored: UInt64;
+      if FuncletHolding(LookupPc(Outer), Frames[Outer].FuncEntryVA, Ignored) then
+        Continue;
+      Result := Result + [Outer];
+    end;
+  end;
+
+  // The routine's frame as seen from a funclet of it; 0 when it cannot be told.
+  function RoutineFrameSeenFromFunclet(Index: Integer; FuncletVA: UInt64): UInt64;
+  begin
+    Result := 0;
+    var KeptFrom: UInt64;
+    var Register, SlotDisp: Integer;
+    var HasSlot: Boolean;
+    if not DecodeFuncletFrameKeeping(FuncletVA, KeptFrom, Register, HasSlot, SlotDisp) then
+      Exit;
+    var Raw := Raws[Index];
+    var Candidate: UInt64 := 0;
+    var Certain := False;
+    if (Index = 0) and (Frames[0].IP < KeptFrom) then begin
+      // Still in the prologue: nothing has touched rdx since the call.
+      Candidate := Raw.Rdx;
+      Certain   := True;
+    end
+    else if Register >= 0 then begin
+      Candidate := Raw.NonVolatile[Register];
+      Certain   := True;
+    end
+    else if HasSlot then begin
+      // The funclet's own rbp is this frame's frame pointer by now.
+      var SlotVA := Raw.FramePtr;
+      {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+      SlotVA := SlotVA + UInt64(Int64(SlotDisp));
+      {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+      Certain := ReadProcessMemoryAt(SlotVA, @Candidate, SizeOf(Candidate));
+    end
+    else if Index = 0 then begin
+      // Kept in rdx by the block itself: right for as long as nothing in the
+      // block changed it, which is checked below unless the block has not
+      // started yet.
+      Candidate := Raw.Rdx;
+      Certain   := Frames[0].IP = KeptFrom;
+    end;
+    if Certain and (Candidate <> 0) then
+      Exit(Candidate);
+    // Not certain: accepted when it IS the frame of an activation of the
+    // routine further out on this stack. Failing that, that activation itself
+    // -- the nearest one, which is the right one unless the routine recurses
+    // and an inner activation is still below the one being unwound.
+    var Bodies := BodyFramesOf(Index);
+    for var Body in Bodies do
+      if (Candidate <> 0) and (Raws[Body].FramePtr = Candidate) then
+        Exit(Candidate);
+    if Length(Bodies) > 0 then
+      Result := Raws[Bodies[0]].FramePtr;
+  end;
+
+begin
+  if not TargetLayout.Is64Bit then
+    Exit;
+  for var I := 0 to High(Frames) do begin
+    if (I > High(Raws)) or (Frames[I].FuncEntryVA = 0) then
+      Continue;
+    // No rbp of its own: the offsets are the same as in a routine that has
+    // one, counted from where its `push rbp` WOULD have left the stack
+    // pointer -- eight bytes under the frame's stack pointer.
+    if RoutineHasNoFramePointer(Frames[I].FuncEntryVA) then begin
+      if Raws[I].StackPtr > 8 then
+        Frames[I].FrameRBP := Raws[I].StackPtr - 8;
+      Continue;
+    end;
+    var FuncletVA: UInt64;
+    if not FuncletHolding(LookupPc(I), Frames[I].FuncEntryVA, FuncletVA) then
+      Continue;
+    var RoutineFrame := RoutineFrameSeenFromFunclet(I, FuncletVA);
+    if RoutineFrame = 0 then
+      Continue;
+    DapLog(Format('Frame %d at $%x is in a funclet ($%x) of the routine at $%x: locals from the ' +
+      'routine''s frame $%x, not $%x', [I, Frames[I].IP, FuncletVA, Frames[I].FuncEntryVA, RoutineFrame,
+      Frames[I].FrameRBP]));
+    Frames[I].FrameRBP := RoutineFrame;
+  end;
+end;
+
+function TWinDebugger.TopFrameLocalsBase(const Ctx: TContext): UInt64;
+begin
+  Result := Ctx.Rbp;
+  if not TargetLayout.Is64Bit then
+    Exit;
+  var Frames := GetStackFrames(FStoppedTid);
+  if (Length(Frames) > 0) and (Frames[0].IP = Ctx.Rip) and (Frames[0].FrameRBP <> 0) then
+    Result := Frames[0].FrameRBP;
 end;
 
 // Walk the call stack of an arbitrary thread. While stopped at a debug event the
@@ -7616,6 +8075,8 @@ begin
   // HandleLoadDll -- this sweep sees only what exists right now.
   EnsureSymInitialized;
 
+  // The raw frame each reported frame was built from, for the frame bases.
+  var Raws: TArray<TRawStackFrame> := nil;
   for var Raw in WalkRawFrames(TH, SeedRip, SeedRsp, SeedRbp, MAX_FRAMES) do begin
     if Raw.PC = 0 then
       Break;
@@ -7642,9 +8103,11 @@ begin
     // address or it resolves the walker's bad one.
     SymbolicateAddress(Frame.IP, {AtReturnAddress=}Length(Result) > 0, Frame);
     Result := Result + [Frame];
+    Raws   := Raws + [Raw];
     if Length(Result) >= MAX_FRAMES then
       Break;
   end;
+  AdjustFrameBasesForLocals(Result, Raws);
 
   // Defensive (F15): StackWalk64 sometimes cannot unwind a real-world worker thread
   // at all -- Oracle/OCI, thread-pool, or COM threads whose TOP frame lacks usable
@@ -7666,6 +8129,12 @@ begin
     if FDebugInfo.RvaToFunctionStart(Rva0, FuncRva0) then
       Frame.FuncEntryVA := RvaToVA(FuncRva0);
     Result := Result + [Frame];
+    var SeedRaw := Default(TRawStackFrame);
+    SeedRaw.PC       := SeedRip;
+    SeedRaw.FramePtr := SeedRbp;
+    SeedRaw.StackPtr := SeedRsp;
+    SeedRaw.Rdx      := Ctx.Rdx;
+    AdjustFrameBasesForLocals(Result, [SeedRaw]);
     DapLog(Format('GetStackFrames(TID=%d): StackWalk yielded 0 frames; synthesized frame0 RIP=$%x', [TID, SeedRip]));
   end;
 
@@ -8142,9 +8611,9 @@ begin
      (Mbi.Protect and PAGE_GUARD <> 0) then
     Exit;
 
-  {$Q-}
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
   AvailInRegion := (UInt64(Mbi.BaseAddress) + Mbi.RegionSize) - VA;
-  {$Q+}
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
   ReadLen := Size;
   if UInt64(ReadLen) > AvailInRegion then
     ReadLen := AvailInRegion;   // truncate at the region boundary -- trap 2
@@ -8167,18 +8636,67 @@ var
   OldProt, Dummy: DWORD;
 begin
   if FProcess = 0 then Exit(False);
+  // Where a breakpoint is planted its $CC is written, not the caller's byte.
+  var Patched: TBytes := nil;
+  var ToWrite := BufferKeepingPlantedInt3(VA, Buf, Size, Patched);
   // Make the page writable, even if it was read-only.
   VirtualProtectEx(FProcess, Pointer(VA), Size, PAGE_READWRITE, OldProt);
   W := 0;
-  Result := WriteProcessMemory(FProcess, Pointer(VA), Buf, Size, W) and
+  Result := WriteProcessMemory(FProcess, Pointer(VA), ToWrite, Size, W) and
     (W = Size);
   VirtualProtectEx(FProcess, Pointer(VA), Size, OldProt, Dummy);
+  // The caller's bytes are the program's now, under the breakpoints as well.
+  AdoptBytesWrittenUnderBreakpoints(VA, Buf, W);
   // A write over code that carries probes replaces their bytes: from now on
   // those bytes are the program's, and the patch map must not believe it
   // still holds them (a breakpoint planted there later would adopt a $CC that
   // is not in the target).
   if (W > 0) and (FPatchMap.ArmedCount > 0) then
     FPatchMap.Overwritten(VA, W);
+end;
+
+// A write over a planted breakpoint used to tell nobody: the record kept the
+// byte it had saved and later restored it over what the user had written, and
+// until then the breakpoint was gone from the target while its record said
+// "planted". The $CC belongs to the address for as long as a record is planted
+// there, so the write goes UNDER it: the target keeps the $CC and the records
+// take the new byte as the program's.
+function TWinDebugger.BufferKeepingPlantedInt3(VA: UInt64; Buf: Pointer; Size: NativeUInt;
+  var Patched: TBytes): Pointer;
+begin
+  Result := Buf;
+  if (Buf = nil) or (Size = 0) then
+    Exit;
+  for var I := 0 to FBreakpoints.Count - 1 do begin
+    var BP := FBreakpoints[I];
+    if (not BP.IsPlanted) or (BP.VA < VA) or (BP.VA - VA >= Size) then
+      Continue;
+    if Patched = nil then begin
+      SetLength(Patched, Size);
+      Move(Buf^, Patched[0], Size);
+      Result := @Patched[0];
+    end;
+    Patched[BP.VA - VA] := $CC;
+  end;
+end;
+
+procedure TWinDebugger.AdoptBytesWrittenUnderBreakpoints(VA: UInt64; Buf: Pointer;
+  Written: NativeUInt);
+begin
+  if (Buf = nil) or (Written = 0) then
+    Exit;
+  for var I := 0 to FBreakpoints.Count - 1 do begin
+    var BP := FBreakpoints[I];
+    if (not BP.IsPlanted) or (BP.VA < VA) or (BP.VA - VA >= Written) then
+      Continue;
+    var NewByte := PByte(NativeUInt(Buf) + NativeUInt(BP.VA - VA))^;
+    if BP.OrigByte = NewByte then
+      Continue;
+    DapLog(Format('Memory written under the breakpoint at $%x: its saved byte $%x -> $%x',
+      [BP.VA, BP.OrigByte, NewByte]));
+    BP.OrigByte := NewByte;
+    FBreakpoints[I] := BP;
+  end;
 end;
 
 // See IDebugTarget.WriteMemoryPartial: same mechanism as WriteMemoryAt (make
@@ -8196,11 +8714,14 @@ var
 begin
   Result := 0;
   if (FProcess = 0) or (Size = 0) then Exit;
+  var Patched: TBytes := nil;
+  var ToWrite := BufferKeepingPlantedInt3(VA, Buf, Size, Patched);
   VirtualProtectEx(FProcess, Pointer(VA), Size, PAGE_READWRITE, OldProt);
   W := 0;
-  WriteProcessMemory(FProcess, Pointer(VA), Buf, Size, W);
+  WriteProcessMemory(FProcess, Pointer(VA), ToWrite, Size, W);
   VirtualProtectEx(FProcess, Pointer(VA), Size, OldProt, Dummy);
   Result := NativeUInt(W);
+  AdoptBytesWrittenUnderBreakpoints(VA, Buf, W);
   // As in WriteMemoryAt: the bytes written are the program's now.
   if (W > 0) and (FPatchMap.ArmedCount > 0) then
     FPatchMap.Overwritten(VA, W);
@@ -8675,6 +9196,9 @@ begin
       CallDeadline := FAutoCallDeadline;
   end;
   var Aborted := False;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  Inc(FSyntheticCallSeq);   // wraps
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
   Inc(FProgramOutputHoldDepth);
   try
     while True do begin
@@ -8912,22 +9436,16 @@ begin
         FThreadNames.Remove(Ev.dwThreadId);
       end;
 
-      // A module unloaded by the call. The patches of that mapping are bytes
-      // that are gone: dropped now. The rest of what an unload does -- the
-      // engine's tables, the session's module record -- is the main loop's,
-      // at its next turn (DeliverUnloadsSeenInCalls). A module the call loads
-      // again at the same address before it ends is still there: its pending
-      // unload is cancelled, and the records of the first mapping, which say
-      // the same, stay.
-      if Ev.dwDebugEventCode = UNLOAD_DLL_DEBUG_EVENT then begin
-        FPatchMap.ModuleUnloaded(UInt64(Ev.UnloadDll.lpBaseOfDll));
-        FUnloadsSeenInCall.Add(UInt64(Ev.UnloadDll.lpBaseOfDll));
-      end
-      else if Ev.dwDebugEventCode = LOAD_DLL_DEBUG_EVENT then begin
-        FUnloadsSeenInCall.Remove(UInt64(Ev.LoadDll.lpBaseOfDll));
-        if Ev.LoadDll.hFile <> 0 then
-          CloseHandle(Ev.LoadDll.hFile);
-      end;
+      // A module the call loaded or unloaded. The patches of an unloaded
+      // mapping are bytes that are gone: dropped now. Everything else such an
+      // event means -- the engine's tables, the session's module record, its
+      // symbols and breakpoints -- is the main loop's, at its next turn
+      // (DeliverModuleEventsSeenInCalls), in the order the events came. A
+      // module unloaded and loaded again at the same address is a NEW mapping
+      // (no byte of ours is in it): both events are delivered.
+      if (Ev.dwDebugEventCode = UNLOAD_DLL_DEBUG_EVENT) or
+         (Ev.dwDebugEventCode = LOAD_DLL_DEBUG_EVENT) then
+        NoteModuleEventSeenInCall(Ev);
 
       // The injected call exited the whole process: nothing to restore.
       if Ev.dwDebugEventCode = EXIT_PROCESS_DEBUG_EVENT then begin
@@ -8945,6 +9463,15 @@ begin
     for var KV in PendingSkips do
       RearmInt3At(KV.Value);
     PendingSkips.Free;
+    // A module this call loaded has finished loading only if the call
+    // returned: a call cut short can have left the loader half-way.
+    for var I := 0 to FModuleEventsSeenInCall.Count - 1 do begin
+      var Seen := FModuleEventsSeenInCall[I];
+      if (not Seen.IsLoad) or (Seen.CallSeq <> FSyntheticCallSeq) then
+        Continue;
+      Seen.CallReturned := Result;
+      FModuleEventsSeenInCall[I] := Seen;
+    end;
     // The probes the call ran through go back, after the breakpoints: where a
     // breakpoint holds the byte again the probe takes the program's byte from
     // it and writes nothing.
@@ -9193,6 +9720,8 @@ begin
     CloseHandle(KV.Value);
   FThreads.Clear;
   FThreadNames.Clear;
+  // Module events of a process that is no longer debugged are nobody's.
+  FModuleEventsSeenInCall.Clear;
   if FProcess <> 0 then begin
     CloseHandle(FProcess);
     FProcess := 0;
@@ -9235,7 +9764,8 @@ begin
     // the detached target is left in a state no debugger is listening for:
     //   1) Restore every planted INT3 to its original byte.
     //   2) If we are stopped on a held debug event (BP the client never
-    //      resumed), release it with DBG_CONTINUE.
+    //      resumed), release it with the status that stop asked for
+    //      (FPendingContinueStatus: "not handled" at an exception stop).
     //   3) Clear every armed DR7 slot on every thread -- a detached target
     //      with a watchpoint still armed keeps trapping into a debugger that
     //      is no longer there to catch it.
@@ -9304,7 +9834,16 @@ begin
       // ContinueDebugEvent for the reported thread fails, the event stays
       // outstanding, nothing more is delivered, the drain below reads nothing
       // and every trap queued behind the stop reaches the detached program.
-      ReleasePendingEvent(DBG_CONTINUE);
+      //
+      // Released with the status the stop asked for, CONSUMED like every other
+      // resume: at a first-chance exception stop that is "not handled", so the
+      // exception goes on to the program's own handler. DBG_CONTINUE there
+      // dismissed it -- a Delphi `raise` the program was about to handle
+      // returned as if it had not been executed, and the program carried on
+      // behind it.
+      var ContStatus := FPendingContinueStatus;
+      FPendingContinueStatus := DBG_CONTINUE;
+      ReleasePendingEvent(ContStatus);
     end;
     DrainQueuedEventsBeforeDetach(Trapped);
     if not DebugActiveProcessStop(FProcessId) then
@@ -9603,6 +10142,79 @@ end;
 function TWinDebugger.CodePatchStats: TCodePatchStats;
 begin
   Result := FPatchMap.Stats;
+end;
+
+{ IStackSampleTarget }
+
+function TWinDebugger.SampleProcessHandle: THandle;
+begin
+  Result := 0;
+  if not FHasExited then
+    Result := FProcess;
+end;
+
+function TWinDebugger.SampleTargetIs64Bit: Boolean;
+begin
+  Result := TargetLayout.Is64Bit;
+end;
+
+function TWinDebugger.SampleModules: TArray<TSampleModuleInfo>;
+begin
+  Result := nil;
+  if (FProcess = 0) or FHasExited then
+    Exit;
+  var Main: TSampleModuleInfo;
+  Main.Base := FImageBase;
+  Main.Size := FImageSize;
+  Main.Name := '';
+  Result := [Main];
+  for var KV in FDllBases do begin
+    var Item: TSampleModuleInfo;
+    Item.Base := KV.Value;
+    Item.Size := 0;
+    FDllSizes.TryGetValue(KV.Key, Item.Size);
+    Item.Name := KV.Key;
+    Result := Result + [Item];
+  end;
+end;
+
+function TWinDebugger.SampleThreads: TArray<TSampleThreadRef>;
+begin
+  Result := nil;
+  for var KV in FThreads do begin
+    var Item: TSampleThreadRef;
+    Item.ThreadId := KV.Key;
+    Item.Handle   := KV.Value;
+    Result := Result + [Item];
+  end;
+end;
+
+function TWinDebugger.ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+begin
+  Result := (FProcess <> 0) and (not FHasExited) and ReadCodeExact(VA, Buf, Size);
+end;
+
+function TWinDebugger.ReferenceWalk(Thread: THandle; MaxFrames: Integer;
+  out Origins: TArray<string>): TArray<UInt64>;
+var
+  // FillStackWalkContext wants a CONTEXT it can write; only the seeds are used.
+  Ctx: TContext;
+begin
+  Result  := nil;
+  Origins := nil;
+  if (FProcess = 0) or FHasExited or (Thread = 0) then
+    Exit;
+  EnsureSymInitialized;
+  var SeedPc, SeedSp, SeedFp: UInt64;
+  if not FillStackWalkContext(Thread, Ctx, SeedPc, SeedSp, SeedFp) then
+    Exit;
+  var Raw := WalkRawFrames(Thread, SeedPc, SeedSp, SeedFp, MaxFrames);
+  SetLength(Result, Length(Raw));
+  SetLength(Origins, Length(Raw));
+  for var I := 0 to High(Raw) do begin
+    Result[I]  := Raw[I].PC;
+    Origins[I] := FrameOriginName(Raw[I].Origin);
+  end;
 end;
 
 { IDebugTarget event accessors }
@@ -10952,7 +11564,9 @@ begin
   var FuncRva: UInt64 := 0;
   FDebugInfo.RvaToFunctionStart(Rva, FuncRva);
   // Rva is the stopped PC -> drives lexical-block scope filtering of locals.
-  Result := GetLocalValuesForFrame(Ctx.Rbp, RvaToVA(FuncRva), FuncNm, Rva);
+  // The frame base is rbp unless the frame has none of its own (a routine
+  // without a frame pointer, a funclet): TopFrameLocalsBase.
+  Result := GetLocalValuesForFrame(TopFrameLocalsBase(Ctx), RvaToVA(FuncRva), FuncNm, Rva);
 end;
 
 procedure TWinDebugger.SetActiveFrame(FrameRBP, FuncEntryVA: UInt64;
@@ -11007,7 +11621,7 @@ begin
   if not GetThreadContext(TH, Ctx) then Exit;
   var FuncRva: UInt64 := 0;
   FDebugInfo.RvaToFunctionStart(VAToRva(Ctx.Rip), FuncRva);
-  Result := ParamAddr(Ctx.Rbp, RvaToVA(FuncRva));
+  Result := ParamAddr(TopFrameLocalsBase(Ctx), RvaToVA(FuncRva));
 end;
 
 end.

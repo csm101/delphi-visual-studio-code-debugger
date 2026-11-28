@@ -807,10 +807,14 @@ registry, accumulation of several runs and processes into one session, and
 the reference project read from its binaries. Increment 7 is done: coverage
 stage 1 over MCP, eight new tools (58 in all), a collection armed with a
 launch or attach (`profile`) or started on a live session, text-table answers.
-Suite on the branch: 1613 found / 1609 pass / 0 fail / 4 ignored. Next:
-increment 8, the collection lifecycle (`profile_run`, `appendTo`, reference).
-In parallel: the sampling walkers (increment 12) and the open defects of the
-released engine for 0.9.4.
+Increment 12, the sampling walkers, is done too, ahead of its turn (own x64
+and x86 stack walkers over a copied stack: a sample costs 16-17 µs). Ten open
+defects of the released engine are fixed for 0.9.4 (list in the commit
+`e260514`; among them the first breakpoint in a large module, 0.5 s -> 65 ms,
+and locals in frameless routines and funclets on x64). Next: increment 8, the
+collection lifecycle (`profile_run`, `appendTo`, reference). In parallel: the
+debugger's own x86 call stack, which loses the caller of every frameless
+routine, rebuilt on the sampling walker's x86 unwind (for 0.9.4).
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

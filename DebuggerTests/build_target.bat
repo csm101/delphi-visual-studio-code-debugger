@@ -107,6 +107,14 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug BreakpointSampleLib.d
 set BPLIB64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug BreakpointSampleLib.dpr 2>&1
 set BPLIB32_ERR=%errorlevel%
+rem A host with a FIXED image base high in the address space (set in its
+rem source), which loads the same DLL without taking its address first: the DLL
+rem is then mapped BELOW the executable, on both bitnesses and in every run.
+rem For what the debugger does with an address under the main image's base.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug LowModuleSample.dpr 2>&1
+set LOWMOD64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug LowModuleSample.dpr 2>&1
+set LOWMOD32_ERR=%errorlevel%
 rem Line-probe fixture: a program that keeps its OWN record of which marked
 rem lines ran, so that what the one-shot probes recorded can be compared with it
 rem line for line; a long run of never-executed lines for two threads to meet
@@ -186,8 +194,16 @@ rem debug info; built here too so `build_target.bat` alone leaves every test
 rem debuggee present.
 call "%~dp0..\DevTools\build_exc_fixture.bat"
 set EXCFIX_ERR=%errorlevel%
+rem Sampling-walker fixture: call chains the tests know by heart (recursion,
+rem leaves without a frame, finally and except, callbacks from the RTL and the
+rem OS, threads parked in the kernel, an area single-stepped through) and a
+rem thread that never stops running. Both bitnesses, by its own script so that
+rem it can be rebuilt alone; separate target for the usual reason.
+call "%~dp0build_samplewalk_fixture.bat"
+set SWSAMPLE_ERR=%errorlevel%
 if not "%TT_ERR%"=="0" exit /b %TT_ERR%
 if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
+if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
 if not "%DLL_ERR%"=="0" exit /b %DLL_ERR%
 if not "%EXE_ERR%"=="0" exit /b %EXE_ERR%
 if not "%TDS_ERR%"=="0" exit /b %TDS_ERR%
@@ -211,6 +227,8 @@ if not "%BPSAMPLE64_ERR%"=="0" exit /b %BPSAMPLE64_ERR%
 if not "%BPSAMPLE32_ERR%"=="0" exit /b %BPSAMPLE32_ERR%
 if not "%BPLIB64_ERR%"=="0" exit /b %BPLIB64_ERR%
 if not "%BPLIB32_ERR%"=="0" exit /b %BPLIB32_ERR%
+if not "%LOWMOD64_ERR%"=="0" exit /b %LOWMOD64_ERR%
+if not "%LOWMOD32_ERR%"=="0" exit /b %LOWMOD32_ERR%
 if not "%PROFSAMPLE64_ERR%"=="0" exit /b %PROFSAMPLE64_ERR%
 if not "%PROFSAMPLE32_ERR%"=="0" exit /b %PROFSAMPLE32_ERR%
 if not "%COVPKG64_ERR%"=="0" exit /b %COVPKG64_ERR%
