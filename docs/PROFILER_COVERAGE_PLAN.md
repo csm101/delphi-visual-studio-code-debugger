@@ -1857,10 +1857,11 @@ replaced by the cost of the local walk, to be measured at the end of increment
 1. **Release coverage stage 1 on its own?** After increment 8 a coverage
    session tells which lines ran and nothing more. The code is needed either
    way; the question is only whether it ships before increment 11 gives it hit
-   counts. Recommended: yes, it already answers "what is untested".
+   counts. **Decided 2026-11-28: yes**, a release after increment 8.
 2. **Lines that cannot take a cheap counting probe** read `1+` by default, with
    `exactCounts` on request. The alternative is exact always, at one debug
-   event per pass through such a line.
+   event per pass through such a line. **Decided 2026-11-28: `1+` by default,
+   `exactCounts` on request.**
 3. **Sampling after coverage has its counts**, as planned here, or before the
    trampoline work (increments 12 and 13 moved ahead of 9)? It is independent
    and small.
@@ -1878,7 +1879,8 @@ replaced by the cost of the local walk, to be measured at the end of increment
    JSON.
 7. **The runtime as a DLL loaded into the target**, as now preferred, or mapped
    by the debugger without the loader knowing. Open until increment 1 has
-   reported; needed by increment 14.
+   reported; needed by increment 14. **Decided 2026-11-28: a DLL loaded by the
+   Windows loader.**
 8. **The default scope** is the source root of the session. A project whose
    units live in several trees then needs `include` every time, unless the
    default is widened to the project's own search paths as DDK reports them.

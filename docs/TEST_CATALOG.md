@@ -3262,7 +3262,7 @@ different meaning than when these tests were written: until 0.9.4 it followed
 the saved-EBP links and lost the frames these walkers exist to find (required
 then: every frame of the engine walk is in the sampling walk, in order, and
 the sampling walk has more somewhere); since 0.9.4 it is built on the x86
-walker (section AJ), so the two must be IDENTICAL -- which shows that the
+walker (section AK), so the two must be IDENTICAL -- which shows that the
 engine adds and loses nothing around the walker, not that the walker is right.
 The walk that must differ is now a table without `swrCodePath` over the same
 stacks: the saved-EBP links alone.
@@ -3393,7 +3393,7 @@ address exactly in the slot a miscounted path names; a WOW64 thread suspended
 inside the few instructions of its 32-to-64-bit transition; two threads using
 one table at once (the lock is there, no test contends for it).
 
-## AJ. The call stack of a 32-bit target with routines that have no frame (0.9.4)
+## AK. The call stack of a 32-bit target with routines that have no frame (0.9.4)
 
 `DebuggerTests\X86CallStackTests.pas`, fixture `TX86CallStackTests`: protocol-free
 (`TDebugSession` driven directly) except the last test, which goes through the
@@ -3498,7 +3498,7 @@ stepped over, now found by the code path first),
 `Win32_CallStack_*`, `Win32_StepOut*`, the raw stack scan, the frame-selection
 and evaluation tests of both frontends.
 
-Changed in section AI by the same work (`SampleWalkTests.pas`): the x86
+Changed in section AJ by the same work (`SampleWalkTests.pas`): the x86
 comparisons with the engine's walk. That walk used to lose frames, and the
 tests required "every engine frame is in the sampling walk, in order" and "at
 least one walk has a frame the engine lacks". It is now built on the walker

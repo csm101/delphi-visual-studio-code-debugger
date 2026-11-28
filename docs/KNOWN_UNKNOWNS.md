@@ -1988,9 +1988,10 @@ fixed.
 
 Found 2026-11-28 (profiler plan, increment 7). The engine consumes the attach
 break, so `attach_to_process` on a running program waits out its timer and
-answers `state: running` after about 30 s (measured 30 047 ms). Two ways out,
-both change what agents see today: the attach really stops (a pause after
-attaching), or it answers at once with `running`. Not decided. Documented in
+answers `state: running` after about 30 s (measured 30 047 ms). The owner
+decided (2026-11-28) that the attach stops: the program is paused after the
+attach and the tool answers at once with the stop, as the Delphi IDE and
+Visual Studio do. Not built yet; scheduled with increment 8. Documented in
 `MCP_SERVER.md` and `TRAPS.md`.
 
 ## Profiler and code coverage — what the plan still assumes
