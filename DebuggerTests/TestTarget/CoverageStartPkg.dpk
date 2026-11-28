@@ -1,0 +1,16 @@
+﻿package CoverageStartPkg;
+
+// The runtime package CoverageStartSample.exe requires STATICALLY (the
+// executable is built with runtime packages and names this one): the loader
+// maps it before the executable's entry point, and the executable's start-up
+// initializes its units. See CoverageStartSample.dpr for what the tests read.
+
+{$RUNONLY}
+
+requires
+  rtl;
+
+contains
+  CoverageStartPkgUnit in 'CoverageStartPkgUnit.pas';
+
+end.

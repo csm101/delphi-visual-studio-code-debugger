@@ -142,7 +142,7 @@ What happens, in order:
    skipped;
 6. computes the zip's SHA-256;
 7. renders the template, substituting the version, the hash, the MCP tool count
-   (read from `MCPDebugger\McpToolSchemas.pas`) and your "What's new";
+   (the `MakeTool('…')` entries of `MCPDebugger\*ToolSchemas.pas`) and your "What's new";
 8. refuses to continue if any `{{PLACEHOLDER}}` survived;
 9. creates the **draft** release and uploads the zip and the VSIX;
 10. opens the Marketplace management page and the folder holding the VSIX, for

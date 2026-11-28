@@ -84,7 +84,12 @@ uses
   ProfileStore    in '..\DebuggerCore\ProfileStore.pas',
   ProfileSessions in '..\DebuggerCore\ProfileSessions.pas',
   ProfileReference in '..\DebuggerCore\ProfileReference.pas',
-  ProfileStoreTests in 'ProfileStoreTests.pas';
+  ProfileStoreTests in 'ProfileStoreTests.pas',
+  SourceTreeIndex in '..\DebuggerCore\SourceTreeIndex.pas',
+  CoverageCollector in '..\DebuggerCore\CoverageCollector.pas',
+  CoverageReport  in '..\DebuggerCore\CoverageReport.pas',
+  ProfilerHost    in '..\DebuggerCore\ProfilerHost.pas',
+  CoverageCollectorTests in 'CoverageCollectorTests.pas';
 
 const
   // Tests that cannot run while another RunTests worker is executing, because

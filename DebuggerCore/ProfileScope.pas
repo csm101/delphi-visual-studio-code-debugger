@@ -170,8 +170,16 @@ type
     /// <summary>Number of routines in scope.</summary>
     RoutineCount: Integer;
     /// <summary>Line records the lists select that are NOT in scope because
-    /// they lie outside every routine range. Reported, never measured.</summary>
+    /// they lie outside every routine range.</summary>
     SelectedOutsideRoutineCount: Integer;
+    /// <summary>One flag per entry of <c>TModuleCodeMap.Lines</c>: the record
+    /// is one of those <c>SelectedOutsideRoutineCount</c> counts. Not in
+    /// scope, since nothing measured there can be keyed by a routine; a line
+    /// collector may still measure the ones the routine analysis PROVES to be
+    /// code (on x64 the body of an anonymous method, whose entry only
+    /// <c>.pdata</c> knows), and must leave the others alone: some point at
+    /// data.</summary>
+    OutsideRoutines: TArray<Boolean>;
   end;
 
   /// <summary>An include / exclude scope, parsed once and applied to any
@@ -719,6 +727,7 @@ begin
     raise EArgumentNilException.Create('TProfileScope.Evaluate: no code map');
   Result := Default(TModuleScope);
   SetLength(Result.Lines, Length(Map.Lines));
+  SetLength(Result.OutsideRoutines, Length(Map.Lines));
   SetLength(Result.Routines, Length(Map.Routines));
   if ModuleMatches(FExclude, Map.ModuleName) then
     Exit;
@@ -750,6 +759,7 @@ begin
       Continue;
     if Line.RoutineIndex < 0 then begin
       Inc(Result.SelectedOutsideRoutineCount);
+      Result.OutsideRoutines[I] := True;
       Continue;
     end;
     Result.Lines[I] := True;

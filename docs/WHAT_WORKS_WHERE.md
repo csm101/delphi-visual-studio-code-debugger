@@ -38,6 +38,7 @@ Configurations:
 | `DebuggerTests.TDebuggerTestsBpl` (the same suite against `TestHost.exe` + `TestSubject.bpl`) | C | fixture, every run |
 | `DebugSessionTests.TWin32RunControlTests` (~54 tests; many run BOTH bitnesses in one test) | B, and one test in D | fixture, every run |
 | `Win32_Bpl_BreakpointInPackage_FiresWithLocals` | D | fixture, every run |
+| `McpE2ETests.TMcpCoverageTests` (coverage through the MCP server: `ProfilerSample.exe`, `CoverageStartSample.exe`, `TestHost.exe` + `TestSubject.bpl`), `CoverageCollectorTests` | A, B, C, D | fixture, every run |
 | Hydra2 (real ERP client, multi-BPL) — 64-bit run 2026-07-17, 32-bit run 2026-08-03 | C, D | live, one-off |
 | `AppContainer` (real 32-bit VCL application) | B | live, one-off |
 | `Hydra2SingleEXE` (real single-exe build, 497 MB x86 / x64) | A, B | live (x64) + static analysis |
@@ -78,6 +79,13 @@ same holds for B: `dcc32` builds the identical sources.
 | Per-thread stepping (others frozen) | yes | — | — | — |
 | Interface local labelled with its concrete class | yes | yes | yes | — |
 | Reading a `threadvar` | no | no | no | no |
+| Coverage (which lines ran), collection armed with the launch | yes | yes | yes | yes |
+| Coverage, collection started on the live session (`profile_start`) | yes | yes | — | — |
+| Coverage of code that runs before the main block | yes\* | yes\* | — | — |
+| Coverage read while the program is stopped | — | — | yes | yes |
+| Coverage of a package unloaded and loaded again | n/a | n/a | yes | yes |
+| Coverage in an attached process | yes | — | — | — |
+| Coverage of an anonymous method's body | yes | yes\* | — | — |
 
 Notes on the starred cells:
 
@@ -99,6 +107,22 @@ Notes on the starred cells:
   x64 control at the same marker). The starred x86 cell on the expression row is
   the same fact seen from the other side: the NAME parses everywhere, and where
   the value cannot be justified the result carries the reason.
+* **Coverage before the main block.** Measured on `CoverageStartSample.exe`, an
+  executable built with runtime packages that statically requires a package
+  and statically imports a DLL that is not a package. Unit `initialization`
+  sections of the executable and of the package are seen by a collection
+  started at the entry stop; the start-up of the DLL only by one armed with
+  the launch — at the entry stop those lines read `0`
+  (`StartupCode_IsSeenFromTheEntryStop_AndADllsStartUpOnlyFromTheLaunch`).
+* **Coverage of an anonymous method, x86.** Its body gets a probe once the MAP
+  that names it is indexed (`profile_status` says `partial` until then). A
+  32-bit module without a MAP leaves it unmeasured: nothing in TD32 proves its
+  entry. On x64 `.pdata` does, and the body is listed under
+  `(outside routines)`.
+* **Coverage, everywhere.** Stage 1: a line ran or did not (`1+`), by line, not
+  by branch; the total is the lines the measured modules hold. The rows above
+  say where it was run, not that the figures are complete: see
+  `MCP_SERVER.md`, "Coverage: which lines ran", for what is not measured.
 * **`threadvar`.** Not resolved on any configuration — but it refuses with a
   reason instead of answering. It used to read the PE headers and report `0` for
   a variable holding `$5A5A5A5A`, on both bitnesses, with nothing marking the

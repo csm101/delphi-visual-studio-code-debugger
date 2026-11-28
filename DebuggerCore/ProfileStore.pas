@@ -177,6 +177,8 @@ type
     Stops: Integer;
     /// <summary>Calls the debugger made into the program during the run.</summary>
     SyntheticCalls: Integer;
+    /// <summary>Free text: how the run ended.</summary>
+    Note: string;
   end;
 
   /// <summary>Something the store noticed and recorded instead of using
@@ -315,6 +317,34 @@ type
     FromMeasured: Boolean;
   end;
 
+  /// <summary>One source line of one routine: a row of <c>coverage_line</c>
+  /// with the names a report groups it under.</summary>
+  TCoverageRoutineLineRow = record
+    /// <summary>The source file.</summary>
+    SourceFileId: Int64;
+    /// <summary>The routine's row.</summary>
+    MethodId: Int64;
+    /// <summary>Unit of the routine.</summary>
+    UnitName: string;
+    /// <summary>The routine as the debug information spells it, without the
+    /// unit (<c>TWidget.Create</c>).</summary>
+    RoutineName: string;
+    /// <summary>First source line of the routine in its own file; 0 when
+    /// unknown.</summary>
+    RoutineFirstLine: Integer;
+    /// <summary>Last source line of the routine in its own file; 0 when
+    /// unknown.</summary>
+    RoutineLastLine: Integer;
+    /// <summary>1-based source line.</summary>
+    Line: Integer;
+    /// <summary>Hits of the line in this routine.</summary>
+    Hits: Int64;
+    /// <summary>The LINE ran: some row of (file, line) has hits, in this
+    /// routine or in another one that holds the same line (a second
+    /// instantiation of a generic). The state every other query reports.</summary>
+    LineCovered: Boolean;
+  end;
+
   /// <summary>A source file as the store holds it.</summary>
   TStoreSourceFile = record
     /// <summary>Row id.</summary>
@@ -431,8 +461,11 @@ type
     /// <param name="State">Ready or Failed.</param>
     /// <param name="Stops">Stops the debugger reported during the run.</param>
     /// <param name="SyntheticCalls">Calls the debugger made into the program.</param>
+    /// <param name="HasExitCode">False when the run did not end with an exit
+    /// code of the program's own (the collection was stopped while it ran, the
+    /// debugger ended it or detached): no exit code is stored.</param>
     procedure EndRun(RunId: Int64; ExitCode: Integer; const State: string; Stops: Integer = 0;
-      SyntheticCalls: Integer = 0);
+      SyntheticCalls: Integer = 0; HasExitCode: Boolean = True);
     /// <summary>Every run, oldest first.</summary>
     function Runs: TArray<TStoreRun>;
 
@@ -507,6 +540,16 @@ type
     /// <summary>The lines with code of one source file, ascending.</summary>
     /// <param name="SourceFileId">The file.</param>
     function LinesOfFile(SourceFileId: Int64): TArray<TCoverageLineRow>;
+    /// <summary>The lines with code, routine by routine: by file, then by the
+    /// routine's first line, then by line.</summary>
+    /// <param name="SourceFileId">One file; 0 for every file.</param>
+    /// <param name="OnlyUncovered">Only lines that did not run (no row of the
+    /// same file and line has hits).</param>
+    function RoutineLines(SourceFileId: Int64 = 0; OnlyUncovered: Boolean = False): TArray<TCoverageRoutineLineRow>;
+    /// <summary>Records free text about how a run went.</summary>
+    /// <param name="RunId">The run.</param>
+    /// <param name="Note">The text; replaces the run's note.</param>
+    procedure SetRunNote(RunId: Int64; const Note: string);
     /// <summary>Everything noticed, oldest first.</summary>
     function Notices: TArray<TStoreNotice>;
     /// <summary>Rows of a table of this store; 0 when it does not exist.</summary>
@@ -1111,14 +1154,17 @@ begin
 end;
 
 procedure TProfileStore.EndRun(RunId: Int64; ExitCode: Integer; const State: string; Stops,
-  SyntheticCalls: Integer);
+  SyntheticCalls: Integer; HasExitCode: Boolean);
 begin
   RequireWritable;
   var Update := FDb.Prepare('UPDATE run SET ended_utc = :ended, exit_code = :code, state = :state, ' +
     'stops = :stops, synthetic_calls = :calls WHERE id = :id');
   try
     Update.BindText(':ended', NowUtc);
-    Update.BindInt64(':code', ExitCode);
+    if HasExitCode then
+      Update.BindInt64(':code', ExitCode)
+    else
+      Update.BindNull(':code');
     Update.BindText(':state', State);
     Update.BindInt64(':stops', Stops);
     Update.BindInt64(':calls', SyntheticCalls);
@@ -1133,7 +1179,7 @@ function TProfileStore.Runs: TArray<TStoreRun>;
 begin
   var List := TList<TStoreRun>.Create;
   var Query := FDb.Prepare('SELECT id, program, arguments, started_utc, ended_utc, state, exit_code, ' +
-    'server_pid, stops, synthetic_calls FROM run ORDER BY id');
+    'server_pid, stops, synthetic_calls, note FROM run ORDER BY id');
   try
     while Query.Step do begin
       var Run := Default(TStoreRun);
@@ -1148,6 +1194,7 @@ begin
       Run.ServerPid      := Cardinal(Query.ColumnInt64(7));
       Run.Stops          := Integer(Query.ColumnInt64(8));
       Run.SyntheticCalls := Integer(Query.ColumnInt64(9));
+      Run.Note           := Query.ColumnText(10);
       List.Add(Run);
     end;
     Result := List.ToArray;
@@ -2575,6 +2622,58 @@ begin
   finally
     Query.Free;
     List.Free;
+  end;
+end;
+
+function TProfileStore.RoutineLines(SourceFileId: Int64; OnlyUncovered: Boolean): TArray<TCoverageRoutineLineRow>;
+const
+  // The state of the LINE, whatever routine holds the row: an index probe on
+  // the table's own primary key.
+  LINE_RAN = 'EXISTS (SELECT 1 FROM coverage_line c2 WHERE c2.source_file_id = cl.source_file_id AND ' +
+    'c2.line = cl.line AND c2.hits > 0)';
+begin
+  var Sql := 'SELECT cl.source_file_id, cl.method_id, m.namespace, m.type_name, m.name, ' +
+    'COALESCE(m.source_start_line, 0), COALESCE(m.source_end_line, 0), cl.line, cl.hits, ' + LINE_RAN +
+    ' FROM coverage_line cl JOIN method m ON m.id = cl.method_id WHERE (:file = 0 OR cl.source_file_id = :file)';
+  if OnlyUncovered then
+    Sql := Sql + ' AND NOT ' + LINE_RAN;
+  Sql := Sql + ' ORDER BY cl.source_file_id, COALESCE(m.source_start_line, 0), cl.method_id, cl.line';
+  var List := TList<TCoverageRoutineLineRow>.Create;
+  var Query := FDb.Prepare(Sql);
+  try
+    Query.BindInt64(':file', SourceFileId);
+    while Query.Step do begin
+      var Row: TCoverageRoutineLineRow;
+      Row.SourceFileId     := Query.ColumnInt64(0);
+      Row.MethodId         := Query.ColumnInt64(1);
+      Row.UnitName         := Query.ColumnText(2);
+      Row.RoutineName      := Query.ColumnText(4);
+      if Query.ColumnText(3) <> '' then
+        Row.RoutineName    := Query.ColumnText(3) + '.' + Row.RoutineName;
+      Row.RoutineFirstLine := Integer(Query.ColumnInt64(5));
+      Row.RoutineLastLine  := Integer(Query.ColumnInt64(6));
+      Row.Line             := Integer(Query.ColumnInt64(7));
+      Row.Hits             := Query.ColumnInt64(8);
+      Row.LineCovered      := Query.ColumnInt64(9) <> 0;
+      List.Add(Row);
+    end;
+    Result := List.ToArray;
+  finally
+    Query.Free;
+    List.Free;
+  end;
+end;
+
+procedure TProfileStore.SetRunNote(RunId: Int64; const Note: string);
+begin
+  RequireWritable;
+  var Update := FDb.Prepare('UPDATE run SET note = :note WHERE id = :id');
+  try
+    Update.BindTextOrNull(':note', Note);
+    Update.BindInt64(':id', RunId);
+    Update.Execute;
+  finally
+    Update.Free;
   end;
 end;
 

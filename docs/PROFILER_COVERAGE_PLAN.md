@@ -1680,6 +1680,56 @@ What was built differently from the sections above:
 - Assumption 11's fallback is not a drop-in: `sqlite3.dll` is `cdecl` on x86
   where `winsqlite3.dll` is `stdcall` (measured).
 
+## Verified in increment 7: coverage stage 1 over MCP
+
+2026-11-28. `CoverageCollector.pas` (`TCoverageCollector`), `ProfilerHost.pas`
+(`TProfilerHost`), `CoverageReport.pas` (the text tables), `SourceTreeIndex.pas`,
+`McpProfilerTools.pas`, `McpProfilerToolSchemas.pas`; fixtures
+`CoverageStartSample` with a static package and a static DLL. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Coverage collector"; tools in `MCP_SERVER.md`;
+tests in `TEST_CATALOG.md`, "AH". Suite: 1613 found / 1609 pass / 0 fail /
+4 ignored (20 new).
+
+**What an agent can do now.** Arm a collection with any launch or attach tool
+(`profile`) or start it on a live session (`profile_start`), stop it
+(`profile_stop`), and ask `coverage_summary`, `coverage_uncovered`,
+`profile_annotate_source`, `profile_report`, `profile_sessions`,
+`profile_status`. Query tools answer text tables whose header says what the
+total is and that `N+` means "ran, at least N times"; control tools answer
+JSON. Eight tools, 50 -> 58; about 1 500 tokens more in the tool list and 300
+in the instructions.
+
+**Agreement with the program.** On both bitnesses, armed with the launch or
+started at the entry stop, the annotated source agrees with the program's own
+record of its marked lines in both directions. The executable's and a static
+package's `initialization` sections read as run either way (assumption 5
+holds); a static DLL's start-up only from the launch. A runtime package is
+measured and readable while the session is alive. A second collection in the
+same process measures from then on.
+
+What was built differently from the sections above:
+
+- Records outside every routine range are in scope when their file is: on x64
+  that is every anonymous-method body. Only analysis-confirmed ones get a
+  probe; they are reported under `(outside routines)`.
+- Resolving the files of a code map through the session's resolver walked the
+  source root at every miss; a one-time index of the source tree replaces it.
+- A module name can be mapped twice at once (`rtl290.bpl` was): events carry
+  the base, and lookups by name take the newest mapping.
+- The acceptance of `$CC` bytes left behind at an attach with `killOnDetach`
+  false is the field `acceptBreakpointBytesLeftBehind`, checked before
+  anything is created.
+- A line with two records that both ran reads `2+` after one run: the store
+  sums records, and the legend says "at least".
+- The default scope with Embarcadero packages loads their `.map` files, which
+  have no line records: a 230 ms launch became 530 ms. A host with a hundred
+  packages is still not measured.
+
+Defects of the released MCP server met on the way: at the end of its input it
+spun a core for ever and kept its debuggee (fixed); the attach tools answer
+only after 30 s on a running program (not fixed, `KNOWN_UNKNOWNS.md`); the
+README said 46 tools where the server had 50.
+
 ## Assumptions to measure
 
 After increment 0: 1, 2, 8, 15, 17 and 18 are settled as stated under

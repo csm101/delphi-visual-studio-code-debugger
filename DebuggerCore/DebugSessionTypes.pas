@@ -415,6 +415,31 @@ type
     Files:    TArray<TSourceFileEntry>;
   end;
 
+  /// <summary>What a profiling or coverage collection is asked to do: the
+  /// `profile` option of a launch or attach, and the argument of a start on a
+  /// live session (docs/PROFILER_COVERAGE_PLAN.md, "One collection per debug
+  /// session"). A front end parses its own wire format into it; the core
+  /// validates it (<c>TProfilerHost.ValidateSpec</c>).</summary>
+  TProfileSpec = record
+    /// <summary><c>coverage</c>. Empty means NO collection is asked for: the
+    /// field every option record is tested by, so that a record nobody
+    /// initialised asks for nothing.</summary>
+    Mode: string;
+    /// <summary>Entries of the include list (<c>kind:pattern</c>,
+    /// ProfileScope.pas); empty selects the default scope.</summary>
+    Include: TArray<string>;
+    /// <summary>Entries of the exclude list.</summary>
+    Exclude: TArray<string>;
+    /// <summary>A name for people; goes into the session id.</summary>
+    Name: string;
+    /// <summary>Must be True to collect in a process attached to with
+    /// killOnDetach false: a debugger that dies cannot take its breakpoint
+    /// bytes back, and Windows has been told to let that process live.</summary>
+    AcceptBreakpointBytesLeftBehind: Boolean;
+    /// <summary>Whether a collection is asked for.</summary>
+    function Requested: Boolean;
+  end;
+
   TLaunchOptions = record
     ExePath:          string;
     MapPath:          string;
@@ -431,6 +456,9 @@ type
     // Step isolation (see ResolveStepIsolation): applied only when Set.
     StepIsolationReleaseMs: Integer;
     StepIsolationSet:       Boolean;
+    // A collection armed before the first instruction of the process
+    // (Profile.Requested). The launch still stops where it would have.
+    Profile:                TProfileSpec;
   end;
 
   TAttachOptions = record
@@ -446,6 +474,9 @@ type
     DelphiClassFilter:   string;
     StepIsolationReleaseMs: Integer;
     StepIsolationSet:       Boolean;
+    // A collection armed at the attach (Profile.Requested): every module
+    // present is armed at its synthesized load event.
+    Profile:                TProfileSpec;
   end;
 
 const
@@ -479,6 +510,11 @@ implementation
 
 uses
   System.SysUtils;
+
+function TProfileSpec.Requested: Boolean;
+begin
+  Result := Trim(Mode) <> '';
+end;
 
 function ResolveStepIsolation(const Mode: string; HasReleaseMs: Boolean;
   ReleaseMs: Integer; out Setting: Integer): Boolean;

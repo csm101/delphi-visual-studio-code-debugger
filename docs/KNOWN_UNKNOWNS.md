@@ -1946,6 +1946,15 @@ is fixed.
   not, so its symbols, breakpoints and probes wait for something else to make
   the session look. Not measured what a user sees.
 
+## MCP attach tools answer after 30 s on a running program — OPEN
+
+Found 2026-11-28 (profiler plan, increment 7). The engine consumes the attach
+break, so `attach_to_process` on a running program waits out its timer and
+answers `state: running` after about 30 s (measured 30 047 ms). Two ways out,
+both change what agents see today: the attach really stops (a pause after
+attaching), or it answers at once with `running`. Not decided. Documented in
+`MCP_SERVER.md` and `TRAPS.md`.
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 5 (code map, scope,

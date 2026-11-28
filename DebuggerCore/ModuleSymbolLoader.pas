@@ -399,7 +399,11 @@ type
     procedure EnsureModuleJcl(Module: TModuleSymbols);
     procedure EnsureModuleMap(Module: TModuleSymbols);
     procedure EnsureModuleDcp(Module: TModuleSymbols);
-    procedure LoadModuleSymbols(Module: TModuleSymbols);
+    // Quiet: do not announce "No debug info for module ..." for a module that has
+    // none. A coverage collection asks about EVERY module that loads, the
+    // system's own included, and that notice is for a module somebody needed.
+    // It is still said, once, the first time a non-quiet caller needs the module.
+    procedure LoadModuleSymbols(Module: TModuleSymbols; Quiet: Boolean = False);
     procedure EnsureModuleForPC(PC: UInt64);
 
     // --- Background prefetch (see the threading notes in the unit header) ---
@@ -1600,7 +1604,7 @@ begin
     FOnSymbolsLoaded(Module);
 end;
 
-procedure TModuleSymbolLoader.LoadModuleSymbols(Module: TModuleSymbols);
+procedure TModuleSymbolLoader.LoadModuleSymbols(Module: TModuleSymbols; Quiet: Boolean);
 begin
   // Tell the frontend which module is about to be parsed, but only when at least
   // one format is still unprobed -- a re-sweep over an already-loaded module is
@@ -1623,7 +1627,7 @@ begin
   // flagged prematurely.
   // A module whose prefetch is still in flight is LOADING, not symbol-less: saying
   // so would be both wrong and a console flood on a many-package host.
-  if (not Module.HasAnySymbols) and (not Module.NoSymbolsReported) and
+  if (not Quiet) and (not Module.HasAnySymbols) and (not Module.NoSymbolsReported) and
      (not Module.PrefetchInFlight) and not ShouldRetry(Module.Name) then begin
     Module.NoSymbolsReported := True;
     Console(Format('No debug info for module %s -- symbols unavailable ' +

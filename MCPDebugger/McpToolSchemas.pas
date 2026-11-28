@@ -9,12 +9,10 @@ interface
 uses
   System.JSON;
 
-// Returns a fresh TJSONArray of tool definitions (caller owns it).
-function BuildToolsArray: TJSONArray;
-
-implementation
-
 type
+  // One property of a tool's input schema. Declared here, with the builders
+  // below, so that a family of tools can keep its schemas in a unit of its own
+  // (McpProfilerToolSchemas.pas).
   TPropSpec = record
     Name, JsonType, Desc: string;
     Required: Boolean;
@@ -23,6 +21,20 @@ type
     // array: VS Code / Copilot reject a tool whose array property lacks it.
     Items: TJSONObject;
   end;
+
+// Returns a fresh TJSONArray of tool definitions (caller owns it).
+function BuildToolsArray: TJSONArray;
+
+// The schema builders.
+function Prop(const AName, AType, ADesc: string; ARequired: Boolean = False): TPropSpec;
+function ItemsOfType(const AType: string): TJSONObject;
+function ArrayProp(const AName, ADesc: string; AItems: TJSONObject; ARequired: Boolean = False): TPropSpec;
+function MakeTool(const Name, Desc: string; const Props: array of TPropSpec): TJSONObject;
+
+implementation
+
+uses
+  McpProfilerToolSchemas;
 
 function Prop(const AName, AType, ADesc: string; ARequired: Boolean = False): TPropSpec;
 begin
@@ -151,15 +163,17 @@ const
     'object with an "exceptionRules" array; strict JSON). Read once, by this call; later edits ' +
     'to the file change nothing.';
 
-// The exception arguments every launch / attach tool takes.
-function WithExceptionRuleProps(const Props: array of TPropSpec): TArray<TPropSpec>;
+// The arguments every launch / attach tool takes: the exception rules, and the
+// collection armed with the start (`profile`, McpProfilerToolSchemas.pas).
+function WithExceptionRuleProps(const Props: array of TPropSpec; Attach: Boolean = False): TArray<TPropSpec>;
 begin
   Result := nil;
   for var P in Props do
     Result := Result + [P];
   Result := Result + [
     ArrayProp('exceptionRules', EXCEPTION_RULES_ARG_DESC, ItemsOfType('object')),
-    Prop('exceptionRulesFile', 'string', EXCEPTION_RULES_FILE_ARG_DESC)];
+    Prop('exceptionRulesFile', 'string', EXCEPTION_RULES_FILE_ARG_DESC),
+    ProfileOptionProp(Attach)];
 end;
 
 function BuildToolsArray: TJSONArray;
@@ -218,7 +232,7 @@ begin
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
-     Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')])));
+     Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')], True)));
 
   Result.Add(MakeTool('launch_project',
     'Launch a project known to delphi-devkit (DDK) under the debugger. PREFER THIS over ' +
@@ -253,7 +267,7 @@ begin
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
-     Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')])));
+     Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')], True)));
 
   Result.Add(MakeTool('attach_from_config',
     'Attach using an existing VS Code launch.json or .code-workspace "attach" configuration ' +
@@ -265,7 +279,7 @@ begin
      Prop('workspaceFolder', 'string', 'Base for ${workspaceFolder}. Defaults to the folder holding .vscode for a launch.json, or to the first folder of a .code-workspace.'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
-     Prop('killOnDetach', 'boolean', 'Terminate the target on session end; default false.')])));
+     Prop('killOnDetach', 'boolean', 'Terminate the target on session end; default false.')], True)));
 
   Result.Add(MakeTool('set_step_isolation_release',
     'Switch the step-isolation deadlock detector for the rest of the session. A step keeps every ' +
@@ -685,6 +699,9 @@ begin
      Prop('before', 'integer',
        'Number of instructions to also return PRECEDING the address (0..100). Default 0 (omitted). ' +
        'May come back refused — see the tool description.')]));
+
+  // ---- Profiler and coverage ----
+  AddProfilerTools(Result);
 end;
 
 end.

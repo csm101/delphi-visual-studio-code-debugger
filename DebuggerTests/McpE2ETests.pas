@@ -243,10 +243,101 @@ type
     [Test] procedure MachineWideRuleFile_IsNotRead;
   end;
 
+  // Coverage, stage 1, through the MCP server (docs/PROFILER_COVERAGE_PLAN.md,
+  // increment 7): an agent arms a collection with the launch (or starts one on
+  // the live session), runs the program, and asks which lines ran.
+  //
+  // The oracle is the program itself wherever there is one. ProfilerSample
+  // keeps its own record of which marked lines ran and folds every mark into a
+  // number it writes out: the tools must agree with the record line for line --
+  // the lines that ran AND the ones that did not -- and the number must equal
+  // that of a run nobody debugged. CoverageStartSample checks its own sum and
+  // ends with exit code 3 when a line ran twice or not at all.
+  //
+  // Every test has a sessions root of its own (DELPHI_DEBUGGER_SESSIONS_ROOT,
+  // inherited by the server it starts), so nothing is written into the user's.
+  [TestFixture]
+  TMcpCoverageTests = class
+  private
+    FScratch:   string;
+    FSavedRoot: string;
+    FProblems:  string;
+    procedure Check(Condition: Boolean; const Problem: string);
+    procedure AssertNoProblems;
+    procedure CompareSampleWithItsOwnRecord(Is64, AtLaunch: Boolean);
+    procedure StartupFixture(Is64: Boolean);
+    procedure PackageLoadedAtRunTime(Is64: Boolean);
+    procedure StopAtABreakpointThenASecondCollection(Is64: Boolean);
+  public
+    [Setup]    procedure Setup;
+    [TearDown] procedure TearDown;
+
+    // The tool list carries the eight tools, `profile` is on every launch and
+    // attach tool, `initialize` tells the workflow, and the text an agent pays
+    // for at the start of every session stays within its budget.
+    [Test] procedure ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow;
+
+    // Mono, both bitnesses, armed with the launch and started at the entry
+    // stop: coverage_summary, coverage_uncovered, profile_annotate_source and
+    // profile_report against the program's own record. The program ends by
+    // itself; the collection ends with it.
+    [Test] procedure ArmedWithTheLaunch_AgreesWithTheProgramsOwnRecord_LineForLine;
+    [Test] procedure StartedAtTheEntryStop_AgreesWithTheProgramsOwnRecord_LineForLine;
+
+    // A collection started at the entry stop sees the initialization sections
+    // of the executable and of a statically required package; one armed with
+    // the launch also sees the start-up of a statically imported DLL that is
+    // not a package. Negative control inside: at the entry stop the DLL's
+    // start-up lines read 0.
+    [Test] procedure StartupCode_IsSeenFromTheEntryStop_AndADllsStartUpOnlyFromTheLaunch;
+
+    // A package loaded at run time (TestHost + TestSubject.bpl), both
+    // bitnesses, read WHILE the program is stopped at a breakpoint: the lines
+    // behind the breakpoint read 0 then and 1+ one stop later.
+    [Test] procedure RuntimePackage_IsMeasured_AndReadableWhileTheSessionIsAlive;
+
+    // profile_stop at a stop in the middle of the run: what runs afterwards is
+    // not recorded and the program is not disturbed; a second collection in
+    // the same process measures "from now on".
+    [Test] procedure ProfileStop_EndsTheCollection_AndASecondOneMeasuresFromThenOn;
+    // profile_start and profile_stop while four threads spin on one line.
+    [Test] procedure ProfileStartAndStop_WhileTheProgramRuns_LeaveItRunning;
+
+    // Attach with killOnDetach false: refused by the launch option and by
+    // profile_start until the request accepts the risk by name; with
+    // killOnDetach true it needs no acceptance. After the detach the program
+    // runs to its end through lines whose probes were taken back.
+    [Test] procedure AttachWithoutKillOnDetach_IsRefusedUntilAccepted_AndTheDetachLeavesNoProbe;
+
+    // The layout of every text table: columns, and the header that says what
+    // the total is the total of.
+    [Test] procedure TextTables_HaveTheirColumnsAndSayWhatTheTotalIs;
+
+    // The database is the interchange format: a second server process, with no
+    // debug session, answers the same queries from the stored session.
+    [Test] procedure StoredSession_IsReadByAnotherServerProcess_WithNoDebugSession;
+
+    // What is refused says why, and nothing is started or armed.
+    [Test] procedure RefusedRequests_SayWhy_AndStartNothing;
+
+    // include / exclude decide what is measured; without a source root the
+    // default is the main module.
+    [Test] procedure Scope_IncludeExclude_AndTheDefaultWithoutASourceRoot;
+
+    // launch_from_config takes `profile` from the call; a `profile` written in
+    // the configuration file is not read.
+    [Test] procedure LaunchFromConfig_TakesTheProfileFromTheCall_NeverFromTheFile;
+
+    // A server whose client goes away ends by itself, and a collection running
+    // then is finished: its session reads ready.
+    [Test] procedure ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection;
+  end;
+
 implementation
 
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.JSON, System.IOUtils,
+  System.Generics.Collections, System.RegularExpressions,
   TestTempDirs;
 
 const
@@ -276,6 +367,14 @@ type
     procedure Notify(const Method: string; Params: TJSONObject);
     // Calls a tool and returns the parsed JSON of its text content (caller frees).
     function CallTool(const Name: string; Args: TJSONObject): TJSONValue;
+    // Calls a tool and returns its text content as it is, and whether the
+    // result is flagged as an error. For the tools that answer text tables.
+    function CallToolText(const Name: string; Args: TJSONObject; out IsError: Boolean): string;
+    // Closes the server's standard input: the end of the session, as a client
+    // that goes away produces it.
+    procedure CloseInput;
+    // True when the server process ended by itself within the time.
+    function WaitForExit(TimeoutMs: Cardinal): Boolean;
   end;
 
 constructor TMcpTestClient.Start(const ExePath: string; const ExtraArgs: string);
@@ -439,6 +538,42 @@ begin
   finally
     Resp.Free;
   end;
+end;
+
+function TMcpTestClient.CallToolText(const Name: string; Args: TJSONObject; out IsError: Boolean): string;
+begin
+  var Params := TJSONObject.Create;
+  Params.AddPair('name', Name);
+  if Args <> nil then
+    Params.AddPair('arguments', Args)
+  else
+    Params.AddPair('arguments', TJSONObject.Create);
+  var Resp := Call('tools/call', Params);
+  try
+    var ResultObj := Resp.GetValue('result') as TJSONObject;
+    if ResultObj = nil then
+      raise Exception.Create('tool call has no result: ' + Resp.ToJSON);
+    var Content := ResultObj.GetValue('content') as TJSONArray;
+    if (Content = nil) or (Content.Count = 0) then
+      raise Exception.Create('tool result has no content');
+    IsError := ResultObj.GetValue<Boolean>('isError', False);
+    Result := (Content.Items[0] as TJSONObject).GetValue<string>('text', '');
+  finally
+    Resp.Free;
+  end;
+end;
+
+procedure TMcpTestClient.CloseInput;
+begin
+  if FInWrite = 0 then
+    Exit;
+  CloseHandle(FInWrite);
+  FInWrite := 0;
+end;
+
+function TMcpTestClient.WaitForExit(TimeoutMs: Cardinal): Boolean;
+begin
+  Result := WaitForSingleObject(FProc.hProcess, TimeoutMs) = WAIT_OBJECT_0;
 end;
 
 { TMcpE2ETests }
@@ -4662,8 +4797,1686 @@ begin
 end;
 
 
+{ ---- Coverage through the MCP server (TMcpCoverageTests) ------------------ }
+
+const
+  COV_SAMPLE_SOURCE = 'ProfilerSample.dpr';
+  COV_MAX_MARK      = 127;
+  COV_WAIT_MS       = 30000;
+  // The two header lines every table that states a percentage starts with
+  // (after the session line). Pinned here: an agent must be told what the
+  // total is the total of, in these words.
+  COV_TOTAL_LINE =
+    'total = lines with code in scope found in the measured modules (no reference: code that no ' +
+    'measured module links is not in the total)';
+  COV_LEGEND_LINE =
+    'hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage';
+
+type
+  // What ProfilerSample writes about itself (`-out <file>`).
+  TCovRecord = record
+    Valid: Boolean;
+    Sink:  string;
+    Ran:   array[0..COV_MAX_MARK] of Boolean;
+  end;
+
+  // A program started by the test itself, with no debugger.
+  TCovChild = record
+    Info: TProcessInformation;
+    function Start(const Exe, Args: string): Boolean;
+    function WaitForTheEnd(TimeoutMs: Cardinal; out ExitCode: DWORD): Boolean;
+    procedure Close;
+  end;
+
+var
+  GCovReference: array[Boolean] of TCovRecord;
+
+function TCovChild.Start(const Exe, Args: string): Boolean;
+var
+  SI: TStartupInfo;
+begin
+  SI := Default(TStartupInfo);
+  SI.cb := SizeOf(SI);
+  Info := Default(TProcessInformation);
+  var CmdLine := '"' + Exe + '" ' + Args;
+  UniqueString(CmdLine);
+  Result := CreateProcess(nil, PChar(CmdLine), nil, nil, False, 0, nil, nil, SI, Info);
+end;
+
+function TCovChild.WaitForTheEnd(TimeoutMs: Cardinal; out ExitCode: DWORD): Boolean;
+begin
+  ExitCode := DWORD(-1);
+  Result := WaitForSingleObject(Info.hProcess, TimeoutMs) = WAIT_OBJECT_0;
+  if Result then
+    GetExitCodeProcess(Info.hProcess, ExitCode);
+end;
+
+procedure TCovChild.Close;
+begin
+  if Info.hProcess = 0 then
+    Exit;
+  // Still there: the test is over either way. TerminateProcess only asks.
+  if WaitForSingleObject(Info.hProcess, 0) <> WAIT_OBJECT_0 then begin
+    TerminateProcess(Info.hProcess, 9);
+    WaitForSingleObject(Info.hProcess, 5000);
+  end;
+  CloseHandle(Info.hThread);
+  CloseHandle(Info.hProcess);
+  Info := Default(TProcessInformation);
+end;
+
+function CovRepoRoot: string;
+begin
+  Result := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\..\..\');
+end;
+
+function CovTargetDir: string;
+begin
+  Result := CovRepoRoot + 'DebuggerTests\TestTarget\';
+end;
+
+function CovBits(Is64: Boolean): string;
+begin
+  Result := 'Win32';
+  if Is64 then
+    Result := 'Win64';
+end;
+
+// A fixture of DebuggerTests\TestTarget, for one bitness.
+function CovFixture(const Name: string; Is64: Boolean): string;
+begin
+  Result := CovTargetDir + CovBits(Is64) + '\Debug\' + Name;
+  Assert.IsTrue(FileExists(Result), 'fixture missing at ' + Result + ' -- run build_and_run.bat');
+end;
+
+function CovMcpExe: string;
+begin
+  Result := CovRepoRoot + 'MCPDebugger\Win64\Debug\DelphiDebuggerMcp.exe';
+end;
+
+function CovJson(const Text: string): TJSONObject;
+begin
+  var Value := TJSONObject.ParseJSONValue(Text);
+  if not (Value is TJSONObject) then begin
+    Value.Free;
+    raise Exception.Create('not a JSON object: ' + Text);
+  end;
+  Result := TJSONObject(Value);
+end;
+
+// A string as a JSON literal, quotes included.
+function CovQ(const S: string): string;
+begin
+  var Literal := TJSONString.Create(S);
+  try
+    Result := Literal.ToJSON;
+  finally
+    Literal.Free;
+  end;
+end;
+
+// 1-based number of the first line of a file that contains Fragment, from
+// line From on; 0 when none.
+function CovLineOf(const SourcePath, Fragment: string; From: Integer = 1): Integer;
+begin
+  Result := 0;
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(SourcePath);
+    for var I := From - 1 to Lines.Count - 1 do
+      if Lines[I].Contains(Fragment) then
+        Exit(I + 1);
+  finally
+    Lines.Free;
+  end;
+end;
+
+function CovMarker(const SourceName, Marker: string): Integer;
+begin
+  Result := CovLineOf(CovTargetDir + SourceName, '{BP:' + Marker + '}');
+  Assert.IsTrue(Result > 0, Format('marker %s not found in %s', [Marker, SourceName]));
+end;
+
+// Source line of every `Ran(n)` / `RanByAThread(n)` statement of
+// ProfilerSample, by n; 0 where there is none. Each stands alone on its line.
+function CovMarkLines: TArray<Integer>;
+begin
+  SetLength(Result, COV_MAX_MARK + 1);
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(CovTargetDir + COV_SAMPLE_SOURCE);
+    for var I := 0 to Lines.Count - 1 do begin
+      var Text := Lines[I].Trim;
+      var Rest := '';
+      if Text.StartsWith('Ran(') then
+        Rest := Text.Substring(4)
+      else if Text.StartsWith('RanByAThread(') then
+        Rest := Text.Substring(13)
+      else
+        Continue;
+      var Mark := StrToIntDef(Rest.Substring(0, Rest.IndexOf(')')), -1);
+      if (Mark < 0) or (Mark > COV_MAX_MARK) then
+        Continue;
+      Result[Mark] := I + 1;
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+function CovReadRecord(const Path: string): TCovRecord;
+begin
+  Result := Default(TCovRecord);
+  if not FileExists(Path) then
+    Exit;
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    for var Line in Lines do begin
+      var Split := Line.IndexOf('=');
+      if Split < 0 then
+        Continue;
+      var Name := Line.Substring(0, Split);
+      var Value := Line.Substring(Split + 1);
+      if Name = 'sink' then begin
+        Result.Sink  := Value;
+        Result.Valid := True;
+        Continue;
+      end;
+      var Mark := StrToIntDef(Name, -1);
+      if (Mark >= 0) and (Mark <= COV_MAX_MARK) then
+        Result.Ran[Mark] := Value = '1';
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// What the default scenario of ProfilerSample writes when nothing touches the
+// program: measured once per bitness, with no debugger at all.
+function CovReference(Is64: Boolean; const ScratchDir: string): TCovRecord;
+begin
+  if GCovReference[Is64].Valid then
+    Exit(GCovReference[Is64]);
+  var OutFile := TPath.Combine(ScratchDir, 'reference_' + CovBits(Is64) + '.txt');
+  var Child: TCovChild;
+  Assert.IsTrue(Child.Start(CovFixture('ProfilerSample.exe', Is64), '-out "' + OutFile + '"'),
+    'the undebugged reference run did not start');
+  try
+    var ExitCode: DWORD;
+    Assert.IsTrue(Child.WaitForTheEnd(30000, ExitCode) and (ExitCode = 0),
+      Format('the undebugged reference run did not end normally (exit code %d)', [Integer(ExitCode)]));
+  finally
+    Child.Close;
+  end;
+  GCovReference[Is64] := CovReadRecord(OutFile);
+  Assert.IsTrue(GCovReference[Is64].Valid, 'the reference run wrote no record');
+  Result := GCovReference[Is64];
+end;
+
+// A tool that must succeed, as text.
+function CovTool(C: TMcpTestClient; const Name: string; Args: TJSONObject): string;
+begin
+  var IsError: Boolean;
+  Result := C.CallToolText(Name, Args, IsError);
+  Assert.IsFalse(IsError, Format('%s answered an error: %s', [Name, Result]));
+end;
+
+// A tool that must succeed with a JSON object (caller frees).
+function CovToolJson(C: TMcpTestClient; const Name: string; Args: TJSONObject): TJSONObject;
+begin
+  Result := CovJson(CovTool(C, Name, Args));
+end;
+
+// A tool that must be refused; the reason.
+function CovToolError(C: TMcpTestClient; const Name: string; Args: TJSONObject): string;
+begin
+  var IsError: Boolean;
+  Result := C.CallToolText(Name, Args, IsError);
+  Assert.IsTrue(IsError, Format('%s was expected to be refused and answered: %s', [Name, Result]));
+end;
+
+function CovSessionArg(const SessionId: string): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  if SessionId <> '' then
+    Result.AddPair('sessionId', SessionId);
+end;
+
+// launch_debuggee arguments for a fixture: source root = the fixtures' folder,
+// every exception filter off (the fixtures raise on purpose), and the
+// collection when ProfileJson is given.
+function CovLaunchArgs(const Exe, ProgramArgs: string; const ProfileJson: string = ''): TJSONObject;
+begin
+  Result := TJSONObject.Create;
+  Result.AddPair('program', Exe);
+  Result.AddPair('sourceRoot', CovTargetDir);
+  if ProgramArgs <> '' then
+    Result.AddPair('args', ProgramArgs);
+  Result.AddPair('exceptionFilters', TJSONArray.Create);
+  if ProfileJson <> '' then
+    Result.AddPair('profile', CovJson(ProfileJson));
+end;
+
+function CovState(C: TMcpTestClient): string;
+begin
+  var Status := CovToolJson(C, 'get_debug_session_status', nil);
+  try
+    Result := Status.GetValue<string>('state', '');
+  finally
+    Status.Free;
+  end;
+end;
+
+// Waits until every module of the collection is armed in full: on a 32-bit
+// target the bodies of anonymous methods follow once the MAP that names them
+// is indexed, and a test that compares line for line must not run past them.
+procedure CovWaitUntilArmed(C: TMcpTestClient);
+begin
+  var Deadline := GetTickCount64 + COV_WAIT_MS;
+  var Last := '';
+  repeat
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Last := Status.ToJSON;
+      Assert.AreEqual('collecting', Status.GetValue<string>('state', ''), 'the collection is not running: ' + Last);
+      if Status.GetValue<Integer>('pending', -1) = 0 then
+        Exit;
+    finally
+      Status.Free;
+    end;
+    Sleep(50);
+  until GetTickCount64 > Deadline;
+  Assert.Fail('some module never finished arming: ' + Last);
+end;
+
+// Waits until the hits of the running collection stop growing (the program is
+// parked in a wait); returns them.
+function CovWaitForHitsToSettle(C: TMcpTestClient; AtLeast: Integer): Integer;
+begin
+  var Deadline := GetTickCount64 + COV_WAIT_MS;
+  var Last := -1;
+  var Since := GetTickCount64;
+  repeat
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Result := Status.GetValue<Integer>('hits', 0);
+    finally
+      Status.Free;
+    end;
+    if Result <> Last then begin
+      Last := Result;
+      Since := GetTickCount64;
+    end else if (Result >= AtLeast) and (GetTickCount64 - Since >= 500) then
+      Exit;
+    Sleep(100);
+  until GetTickCount64 > Deadline;
+  Assert.Fail(Format('the hits never settled above %d (last %d)', [AtLeast, Last]));
+end;
+
+// profile_annotate_source as line -> hits text: '' for a line without code,
+// '0' for one that did not run, '1+' ... for one that did. Caller frees.
+function CovParseAnnotate(const Text: string): TDictionary<Integer, string>;
+begin
+  Result := TDictionary<Integer, string>.Create;
+  var InTable := False;
+  for var Line in Text.Split([#13#10]) do begin
+    if not InTable then begin
+      InTable := Line = '  line   hits  source';
+      Continue;
+    end;
+    var Number := StrToIntDef(Copy(Line, 1, 6).Trim, 0);
+    if Number > 0 then
+      Result.AddOrSetValue(Number, Copy(Line, 8, 6).Trim);
+  end;
+end;
+
+function CovAnnotate(C: TMcpTestClient; const SourceFile: string;
+  const SessionId: string = ''): TDictionary<Integer, string>;
+begin
+  var Args := CovSessionArg(SessionId);
+  Args.AddPair('sourceFile', SourceFile);
+  var Text := CovTool(C, 'profile_annotate_source', Args);
+  Result := CovParseAnnotate(Text);
+  Assert.IsTrue(Result.Count > 0, 'profile_annotate_source listed no line: ' + Text);
+end;
+
+// The hits text of one line: '?' when the listing does not have the line.
+function CovHits(Annotated: TDictionary<Integer, string>; Line: Integer): string;
+begin
+  if not Annotated.TryGetValue(Line, Result) then
+    Result := '?';
+end;
+
+function CovRan(const Hits: string): Boolean;
+begin
+  Result := (Hits <> '') and (Hits <> '0') and (Hits <> '?');
+end;
+
+// The lines / covered figures of the summary row whose name ends with Name.
+function CovSummaryRow(const Table, Name: string; out Lines, Covered: Integer): Boolean;
+begin
+  Lines := -1;
+  Covered := -1;
+  for var Line in Table.Split([#13#10]) do begin
+    if not Line.ToLower.EndsWith(Name.ToLower) then
+      Continue;
+    var Match := TRegEx.Match(Line, '^\s*(\d+)\s+(\d+)\s+\S+\s');
+    if not Match.Success then
+      Continue;
+    Lines   := StrToInt(Match.Groups[1].Value);
+    Covered := StrToInt(Match.Groups[2].Value);
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+// Every line number a coverage_uncovered table lists, ranges expanded.
+function CovUncoveredLines(const Table: string): TList<Integer>;
+begin
+  Result := TList<Integer>.Create;
+  for var Line in Table.Split([#13#10]) do begin
+    var Match := TRegEx.Match(Line, '^\s*\d+\s+\d+\s+\d+\s\s.+: ([0-9, \-]+)$');
+    if not Match.Success then
+      Continue;
+    for var Part in Match.Groups[1].Value.Split([',']) do begin
+      var Range := Part.Trim.Split(['-']);
+      var First := StrToInt(Range[0]);
+      var Last := First;
+      if Length(Range) > 1 then
+        Last := StrToInt(Range[1]);
+      for var L := First to Last do
+        Result.Add(L);
+    end;
+  end;
+end;
+
+function CovLinesOf(const Text: string): TArray<string>;
+begin
+  Result := Text.Split([#13#10]);
+end;
+
+{ TMcpCoverageTests }
+
+procedure TMcpCoverageTests.Setup;
+begin
+  FProblems := '';
+  FScratch := MakeTestScratchDir('McpCoverage_');
+  FSavedRoot := GetEnvironmentVariable('DELPHI_DEBUGGER_SESSIONS_ROOT');
+  // Inherited by every server this test starts: nothing goes into the user's
+  // own sessions root.
+  SetEnvironmentVariable('DELPHI_DEBUGGER_SESSIONS_ROOT', PChar(TPath.Combine(FScratch, 'sessions')));
+end;
+
+procedure TMcpCoverageTests.TearDown;
+begin
+  if FSavedRoot <> '' then
+    SetEnvironmentVariable('DELPHI_DEBUGGER_SESSIONS_ROOT', PChar(FSavedRoot))
+  else
+    SetEnvironmentVariable('DELPHI_DEBUGGER_SESSIONS_ROOT', nil);
+  DeleteTempDirWithRetry(FScratch);
+end;
+
+// Bitness-parameterised tests collect their problems: both executables have
+// one name, and a first failure must not hide the other bitness (docs/TRAPS.md).
+procedure TMcpCoverageTests.Check(Condition: Boolean; const Problem: string);
+begin
+  if not Condition then
+    FProblems := FProblems + sLineBreak + '  - ' + Problem;
+end;
+
+procedure TMcpCoverageTests.AssertNoProblems;
+begin
+  Assert.IsTrue(FProblems = '', 'problems:' + FProblems);
+end;
+
+procedure TMcpCoverageTests.ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow;
+const
+  COVERAGE_TOOLS: array[0..7] of string = ('profile_start', 'profile_stop', 'profile_status', 'profile_sessions',
+    'coverage_summary', 'coverage_uncovered', 'profile_annotate_source', 'profile_report');
+  LAUNCHERS: array[0..5] of string = ('launch_debuggee', 'launch_project', 'launch_from_config',
+    'attach_to_process', 'attach_to_project', 'attach_from_config');
+  // What the eight tools and the six `profile` properties add to tools/list,
+  // and what `instructions` adds to initialize, in characters of JSON: an agent
+  // reads all of it at the start of every session, whether it profiles or not.
+  // Measured at 6124 and 1250; the budgets leave room for a sentence, not
+  // for a paragraph.
+  SCHEMA_BUDGET_CHARS       = 6800;
+  INSTRUCTIONS_BUDGET_CHARS = 1400;
+begin
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    var Init := C.Call('initialize', nil);
+    try
+      var Instructions := (Init.GetValue('result') as TJSONObject).GetValue<string>('instructions', '');
+      for var Word in ['set_breakpoint', 'continue_and_wait', 'profile_start', 'profile_stop', 'coverage_summary',
+                       'coverage_uncovered', 'profile_annotate_source', 'profile_report', 'profile_sessions',
+                       '"mode":"coverage"', 'sourceRoot'] do
+        Check(Instructions.Contains(Word), 'initialize.instructions does not mention ' + Word);
+      Check(Length(Instructions) <= INSTRUCTIONS_BUDGET_CHARS, Format('initialize.instructions has %d characters, ' +
+        'budget %d', [Length(Instructions), INSTRUCTIONS_BUDGET_CHARS]));
+    finally
+      Init.Free;
+    end;
+
+    var Listed := C.Call('tools/list', nil);
+    try
+      var Tools := (Listed.GetValue('result') as TJSONObject).GetValue('tools') as TJSONArray;
+      var Added := 0;
+      var Found := '';
+      for var Item in Tools do begin
+        var Tool := Item as TJSONObject;
+        var Name := Tool.GetValue<string>('name', '');
+        for var Wanted in COVERAGE_TOOLS do
+          if Name = Wanted then begin
+            Found := Found + ' ' + Name;
+            Inc(Added, Length(Tool.ToJSON));
+          end;
+        for var Launcher in LAUNCHERS do begin
+          if Name <> Launcher then
+            Continue;
+          var Properties := (Tool.GetValue('inputSchema') as TJSONObject).GetValue('properties') as TJSONObject;
+          var Profile := Properties.GetValue('profile') as TJSONObject;
+          Check(Profile <> nil, Name + ' has no profile property');
+          if Profile = nil then
+            Continue;
+          Check(Profile.GetValue<string>('type', '') = 'object', Name + ': profile is not declared an object');
+          var Text := Profile.GetValue<string>('description', '');
+          Check(Text.Contains('"mode":"coverage"'), Name + ': the profile description does not show the object');
+          // Only where it can be needed: the attach tools.
+          Check(Text.Contains('acceptBreakpointBytesLeftBehind') = Name.StartsWith('attach_'),
+            Name + ': acceptBreakpointBytesLeftBehind is named on the wrong kind of tool');
+          Inc(Added, Length('"profile":' + Profile.ToJSON));
+        end;
+      end;
+      for var Wanted in COVERAGE_TOOLS do
+        Check(Found.Contains(' ' + Wanted), 'tools/list has no ' + Wanted);
+      Check(Added <= SCHEMA_BUDGET_CHARS, Format('the coverage tools add %d characters to tools/list, budget %d',
+        [Added, SCHEMA_BUDGET_CHARS]));
+      // A budget nothing could exceed pins nothing.
+      Check(Added * 10 >= SCHEMA_BUDGET_CHARS * 8, Format('the coverage tools add only %d characters; lower the ' +
+        'budget (%d) to what they need', [Added, SCHEMA_BUDGET_CHARS]));
+    finally
+      Listed.Free;
+    end;
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.CompareSampleWithItsOwnRecord(Is64, AtLaunch: Boolean);
+begin
+  var Caption := 'ProfilerSample ' + CovBits(Is64);
+  if AtLaunch then
+    Caption := Caption + ' armed with the launch'
+  else
+    Caption := Caption + ' started at the entry stop';
+  var Exe := CovFixture('ProfilerSample.exe', Is64);
+  var OutFile := TPath.Combine(FScratch, Format('record_%s_%d.txt', [CovBits(Is64), Ord(AtLaunch)]));
+  var Reference := CovReference(Is64, FScratch);
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    var ProfileJson := '';
+    if AtLaunch then
+      ProfileJson := '{"mode":"coverage"}';
+    var Entry := CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '-out "' + OutFile + '"', ProfileJson));
+    try
+      Assert.AreEqual('stopped', Entry.GetValue<string>('state', ''), Caption + ': no entry stop: ' + Entry.ToJSON);
+      // The entry stop names the collection, so an agent that only debugs
+      // still learns one is running.
+      Check((Entry.GetValue('profile') <> nil) = AtLaunch, Caption + ': the entry snapshot ' +
+        'names a collection exactly when one was armed with the launch: ' + Entry.ToJSON);
+    finally
+      Entry.Free;
+    end;
+    if not AtLaunch then
+      CovToolJson(C, 'profile_start', nil).Free;
+    CovWaitUntilArmed(C);
+
+    var Armed := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Armed.GetValue<Boolean>('armedAtLaunch', not AtLaunch) = AtLaunch, Caption + ': armedAtLaunch is wrong');
+      Check(Armed.GetValue<Integer>('probes', 0) > 160, Caption + ': too few probes: ' + Armed.ToJSON);
+      // Every probe is in the program or has fired.
+      Check(Armed.GetValue<Integer>('armed', -1) + Armed.GetValue<Integer>('hits', -1) =
+        Armed.GetValue<Integer>('probes', 0), Caption + ': armed + hits is not the number of probes: ' + Armed.ToJSON);
+      var Modules := Armed.GetValue('modules') as TJSONArray;
+      Check((Modules <> nil) and (Modules.Count = 1) and
+        ((Modules.Items[0] as TJSONObject).GetValue<string>('name', '') = 'profilersample.exe') and
+        ((Modules.Items[0] as TJSONObject).GetValue<string>('state', '') = 'armed'),
+        Caption + ': the executable is not the one armed module: ' + Armed.ToJSON);
+    finally
+      Armed.Free;
+    end;
+
+    // A collection asks about every module that loads, the system's own
+    // included; none of them is announced as lacking debug information for it.
+    var Output := CovTool(C, 'get_debugger_output', nil);
+    for var Module in ['user32.dll', 'oleaut32.dll'] do
+      Check(not Output.Contains('No debug info for module ' + Module), Caption + ': the collection made the ' +
+        'debugger announce ' + Module + ' as a module without debug information');
+
+    // The program ends by itself, and the collection with it.
+    var Ended := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Check(Ended.GetValue<string>('state', '') = 'exited', Caption + ': the program did not run to its end: ' +
+        Ended.ToJSON);
+      var Named := Ended.GetValue('profile') as TJSONObject;
+      Check((Named <> nil) and (Named.GetValue<string>('state', '') = 'ready'),
+        Caption + ': the snapshot of the exit does not say the collection is ready: ' + Ended.ToJSON);
+    finally
+      Ended.Free;
+    end;
+
+    var StatusLines := -1;
+    var StatusCovered := -1;
+    var Database := '';
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Status.GetValue<string>('state', '') = 'ready', Caption + ': not ready: ' + Status.ToJSON);
+      Check(Status.GetValue<string>('endedBy', '') = 'the program ended', Caption + ': ended by "' +
+        Status.GetValue<string>('endedBy', '') + '"');
+      StatusLines   := Status.GetValue<Integer>('lines', -1);
+      StatusCovered := Status.GetValue<Integer>('linesCovered', -1);
+      Database      := Status.GetValue<string>('database', '');
+    finally
+      Status.Free;
+    end;
+
+    // The program is its own witness: it computed what an undisturbed run computes.
+    var Written := CovReadRecord(OutFile);
+    Assert.IsTrue(Written.Valid, Caption + ': the program wrote no record');
+    Check(Written.Sink = Reference.Sink, Format('%s: the program computed %s, an undisturbed run computes %s',
+      [Caption, Written.Sink, Reference.Sink]));
+
+    // profile_annotate_source, line for line: the lines that ran AND the ones
+    // that did not.
+    var Annotated := CovAnnotate(C, COV_SAMPLE_SOURCE);
+    var Uncovered: TList<Integer> := nil;
+    try
+      var Marks := CovMarkLines;
+      var Compared := 0;
+      for var Mark := 0 to COV_MAX_MARK do begin
+        if Marks[Mark] = 0 then
+          Continue;
+        var Hits := CovHits(Annotated, Marks[Mark]);
+        if (Hits = '') or (Hits = '?') then begin
+          Check(False, Format('%s: line %d (mark %d) is not measured', [Caption, Marks[Mark], Mark]));
+          Continue;
+        end;
+        Inc(Compared);
+        if CovRan(Hits) and not Written.Ran[Mark] then
+          Check(False, Format('%s: line %d (mark %d) reads %s, the program says it did not run',
+            [Caption, Marks[Mark], Mark, Hits]));
+        if Written.Ran[Mark] and not CovRan(Hits) then
+          Check(False, Format('%s: the program ran line %d (mark %d), it reads %s',
+            [Caption, Marks[Mark], Mark, Hits]));
+        // One run of one-shot probes: a line that ran reads "1+" or, with two
+        // records that both ran, "2+" -- never a bare count.
+        if CovRan(Hits) then
+          Check(Hits.EndsWith('+'), Format('%s: line %d reads %s, not a lower bound', [Caption, Marks[Mark], Hits]));
+      end;
+      Check(Compared >= 40, Format('%s: only %d marks were compared: the test exercised nothing', [Caption, Compared]));
+
+      // The other three tools say the same as the annotated file.
+      var CodeLines := 0;
+      var RanLines := 0;
+      for var Pair in Annotated do begin
+        if Pair.Value = '' then
+          Continue;
+        Inc(CodeLines);
+        if CovRan(Pair.Value) then
+          Inc(RanLines);
+      end;
+      Check((StatusLines = CodeLines) and (StatusCovered = RanLines), Format('%s: profile_status says %d of %d ' +
+        'lines, the annotated source %d of %d', [Caption, StatusCovered, StatusLines, RanLines, CodeLines]));
+
+      var ByFileArgs := TJSONObject.Create;
+      ByFileArgs.AddPair('by', 'file');
+      var ByFile := CovTool(C, 'coverage_summary', ByFileArgs);
+      var Lines, Covered: Integer;
+      Check(CovSummaryRow(ByFile, '\' + COV_SAMPLE_SOURCE, Lines, Covered) and (Lines = CodeLines) and
+        (Covered = RanLines), Format('%s: coverage_summary by file says %d of %d, the annotated source %d of %d',
+        [Caption, Covered, Lines, RanLines, CodeLines]));
+      Check(CovSummaryRow(ByFile, 'TOTAL (session)', Lines, Covered) and (Lines = CodeLines) and
+        (Covered = RanLines), Caption + ': the TOTAL row of coverage_summary is not the session''s total');
+
+      var UncoveredArgs := TJSONObject.Create;
+      UncoveredArgs.AddPair('file', COV_SAMPLE_SOURCE);
+      UncoveredArgs.AddPair('top', TJSONNumber.Create(0));
+      var UncoveredText := CovTool(C, 'coverage_uncovered', UncoveredArgs);
+      Uncovered := CovUncoveredLines(UncoveredText);
+      // Every line that did not run is listed, and no line that ran is.
+      for var Pair in Annotated do begin
+        if Pair.Value = '0' then
+          Check(Uncovered.Contains(Pair.Key), Format('%s: line %d did not run and coverage_uncovered omits it',
+            [Caption, Pair.Key]));
+        if CovRan(Pair.Value) then
+          Check(not Uncovered.Contains(Pair.Key), Format('%s: line %d ran and coverage_uncovered lists it',
+            [Caption, Pair.Key]));
+      end;
+      Check(UncoveredText.Contains(Format('uncovered: %d line(s) in ', [CodeLines - RanLines])),
+        Format('%s: coverage_uncovered does not count %d uncovered lines: %s', [Caption, CodeLines - RanLines,
+          CovLinesOf(UncoveredText)[3]]));
+
+      var Report := CovTool(C, 'profile_report', nil);
+      Check(Report.Contains(Format('lines=%d covered=%d ', [CodeLines, RanLines])), Caption +
+        ': profile_report has other totals: ' + Report);
+      Check(Report.Contains('database=' + Database) and FileExists(Database), Caption +
+        ': profile_report does not name the database that exists: ' + Database);
+      Check(Report.Contains(' exit=0 ') and Report.Contains('(the program ended)'), Caption +
+        ': profile_report does not say the run ended with exit code 0: ' + Report);
+    finally
+      Uncovered.Free;
+      Annotated.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMcpCoverageTests.ArmedWithTheLaunch_AgreesWithTheProgramsOwnRecord_LineForLine;
+begin
+  for var Is64 in [True, False] do
+    CompareSampleWithItsOwnRecord(Is64, True);
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.StartedAtTheEntryStop_AgreesWithTheProgramsOwnRecord_LineForLine;
+begin
+  for var Is64 in [True, False] do
+    CompareSampleWithItsOwnRecord(Is64, False);
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.StartupFixture(Is64: Boolean);
+type
+  TPlace = record
+    Source, Marker: string;
+    // Runs before the executable's entry point: the start-up of the DLL.
+    BeforeEntry: Boolean;
+    // Never runs.
+    Never: Boolean;
+  end;
+const
+  PLACES: array[0..10] of TPlace = (
+    (Source: 'CoverageStartLib.dpr';      Marker: 'CS_LIB_START';     BeforeEntry: True;  Never: False),
+    (Source: 'CoverageStartLibUnit.pas';  Marker: 'CS_LIB_UNIT_INIT'; BeforeEntry: True;  Never: False),
+    (Source: 'CoverageStartPkgUnit.pas';  Marker: 'CS_PKG_INIT';      BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartUnit.pas';     Marker: 'CS_EXE_INIT';      BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartSample.dpr';   Marker: 'CS_MAIN';          BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartLib.dpr';      Marker: 'CS_LIB_FUNC';      BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartLibUnit.pas';  Marker: 'CS_LIB_UNIT_FUNC'; BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartPkgUnit.pas';  Marker: 'CS_PKG_FUNC';      BeforeEntry: False; Never: False),
+    (Source: 'CoverageStartUnit.pas';     Marker: 'CS_EXE_NEVER';     BeforeEntry: False; Never: True),
+    (Source: 'CoverageStartPkgUnit.pas';  Marker: 'CS_PKG_NEVER';     BeforeEntry: False; Never: True),
+    (Source: 'CoverageStartSample.dpr';   Marker: 'CS_MAIN_WRONG';    BeforeEntry: False; Never: True));
+begin
+  var Exe := CovFixture('CoverageStartSample.exe', Is64);
+  for var AtLaunch in [True, False] do begin
+    var Caption := 'CoverageStartSample ' + CovBits(Is64);
+    if AtLaunch then
+      Caption := Caption + ' armed with the launch'
+    else
+      Caption := Caption + ' started at the entry stop';
+    var C := TMcpTestClient.Start(CovMcpExe);
+    try
+      C.Call('initialize', nil).Free;
+      var ProfileJson := '';
+      if AtLaunch then
+        ProfileJson := '{"mode":"coverage"}';
+      var Entry := CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '', ProfileJson));
+      try
+        Assert.AreEqual('stopped', Entry.GetValue<string>('state', ''), Caption + ': no entry stop: ' + Entry.ToJSON);
+      finally
+        Entry.Free;
+      end;
+      if not AtLaunch then
+        CovToolJson(C, 'profile_start', nil).Free;
+      CovWaitUntilArmed(C);
+
+      // All three modules are measured, in both cases: at the entry stop the
+      // package and the DLL are mapped already.
+      var Status := CovToolJson(C, 'profile_status', nil);
+      try
+        var Text := Status.ToJSON;
+        for var Module in ['coveragestartsample.exe', 'coveragestartpkg.bpl', 'coveragestartlib.dll'] do
+          Check(Text.Contains(Format('{"name":"%s","state":"armed"', [Module])), Format('%s: %s is not armed: %s',
+            [Caption, Module, Text]));
+      finally
+        Status.Free;
+      end;
+
+      var Ended := CovToolJson(C, 'continue_and_wait', nil);
+      try
+        Check(Ended.GetValue<string>('state', '') = 'exited', Caption + ': the program did not end: ' + Ended.ToJSON);
+      finally
+        Ended.Free;
+      end;
+      // The program checks its own sum: a start-up line run twice, or not at
+      // all, ends it with exit code 3.
+      var Report := CovTool(C, 'profile_report', nil);
+      Check(Report.Contains(' exit=0 '), Caption + ': the program did not end with exit code 0: ' + Report);
+
+      var Files := TObjectDictionary<string, TDictionary<Integer, string>>.Create([doOwnsValues]);
+      try
+        for var Place in PLACES do begin
+          var Annotated: TDictionary<Integer, string>;
+          if not Files.TryGetValue(Place.Source, Annotated) then begin
+            Annotated := CovAnnotate(C, Place.Source);
+            Files.Add(Place.Source, Annotated);
+          end;
+          var Hits := CovHits(Annotated, CovMarker(Place.Source, Place.Marker));
+          // The start-up of the DLL ran before the entry stop: only a
+          // collection armed with the launch has seen it. Started at the
+          // entry stop those lines have code, a probe, and no hit.
+          var Expected := '1+';
+          if Place.Never or (Place.BeforeEntry and not AtLaunch) then
+            Expected := '0';
+          Check(Hits = Expected, Format('%s: %s reads "%s", expected "%s"', [Caption, Place.Marker, Hits, Expected]));
+        end;
+      finally
+        Files.Free;
+      end;
+    finally
+      C.Free;
+    end;
+  end;
+end;
+
+procedure TMcpCoverageTests.StartupCode_IsSeenFromTheEntryStop_AndADllsStartUpOnlyFromTheLaunch;
+begin
+  for var Is64 in [True, False] do
+    StartupFixture(Is64);
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.PackageLoadedAtRunTime(Is64: Boolean);
+const
+  CORE = 'TestTargetCore.pas';
+begin
+  var Caption := 'TestHost + TestSubject.bpl ' + CovBits(Is64);
+  var Host := CovRepoRoot + 'DebuggerTests\TestHost\' + CovBits(Is64) + '\Debug\TestHost.exe';
+  Assert.IsTrue(FileExists(Host), 'fixture missing at ' + Host);
+  var EvalLine := CovMarker(CORE, 'EVAL_BODY');
+  // Three statements behind the breakpoint, in the same routine.
+  var NextLine := EvalLine + 1;
+  var FreeLine := CovLineOf(CovTargetDir + CORE, 'W.Free;', EvalLine);
+  Assert.IsTrue((FreeLine > NextLine) and (FreeLine - EvalLine <= 4), 'the fixture changed behind EVAL_BODY');
+
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    // The package is not there yet: it is loaded by the host at run time, and
+    // armed at its load event.
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Host, '', '{"mode":"coverage","name":"package"}')).Free;
+    var Bp := TJSONObject.Create;
+    Bp.AddPair('sourceFile', CORE);
+    Bp.AddPair('line', TJSONNumber.Create(EvalLine));
+    CovTool(C, 'set_breakpoint', Bp);
+    var Routine := '';
+    var Stop := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Assert.AreEqual('stopped', Stop.GetValue<string>('state', ''), Caption + ': no stop in the package: ' + Stop.ToJSON);
+      Routine := (Stop.GetValue('location') as TJSONObject).GetValue<string>('function', '');
+    finally
+      Stop.Free;
+    end;
+
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      var Found := False;
+      for var Item in Status.GetValue('modules') as TJSONArray do begin
+        var Module := Item as TJSONObject;
+        if Module.GetValue<string>('name', '') <> 'testsubject.bpl' then
+          Continue;
+        Found := True;
+        Check(Module.GetValue<string>('state', '') = 'armed', Caption + ': the package is not armed: ' + Module.ToJSON);
+        Check(Module.GetValue<Integer>('probes', 0) > 500, Caption + ': too few probes in the package: ' + Module.ToJSON);
+        Check(Module.GetValue<Integer>('loads', 0) = 1, Caption + ': the package was not armed at its one load: ' +
+          Module.ToJSON);
+      end;
+      Check(Found, Caption + ': the package is not among the measured modules: ' + Status.ToJSON);
+    finally
+      Status.Free;
+    end;
+
+    // Read WHILE the program is stopped: the query writes what was recorded
+    // so far into the database first. The statements behind the breakpoint
+    // have code and have not run.
+    var RoutineArgs := TJSONObject.Create;
+    RoutineArgs.AddPair('sourceFile', CORE);
+    RoutineArgs.AddPair('routine', Routine);
+    var AtTheStop := CovParseAnnotate(CovTool(C, 'profile_annotate_source', RoutineArgs));
+    try
+      Check(CovHits(AtTheStop, EvalLine - 1) = '1+', Format('%s: the line before the breakpoint reads "%s"',
+        [Caption, CovHits(AtTheStop, EvalLine - 1)]));
+      Check(CovHits(AtTheStop, NextLine) = '0', Format('%s: at the stop, the line behind the breakpoint reads "%s"',
+        [Caption, CovHits(AtTheStop, NextLine)]));
+      Check(CovHits(AtTheStop, FreeLine) = '0', Format('%s: at the stop, line %d reads "%s"',
+        [Caption, FreeLine, CovHits(AtTheStop, FreeLine)]));
+      // The routine filter narrows the listing to that routine.
+      Check((AtTheStop.Count > 5) and (AtTheStop.Count < 80), Format('%s: the routine filter listed %d lines',
+        [Caption, AtTheStop.Count]));
+    finally
+      AtTheStop.Free;
+    end;
+
+    // The debugger stays usable while the collection runs: one stop further.
+    Bp := TJSONObject.Create;
+    Bp.AddPair('sourceFile', CORE);
+    Bp.AddPair('line', TJSONNumber.Create(FreeLine));
+    CovTool(C, 'set_breakpoint', Bp);
+    Stop := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Check(Stop.GetValue<string>('state', '') = 'stopped', Caption + ': no second stop: ' + Stop.ToJSON);
+    finally
+      Stop.Free;
+    end;
+    var Evaluated := TJSONObject.Create;
+    Evaluated.AddPair('expression', 'W.FValue');
+    var Value := CovTool(C, 'evaluate_expression', Evaluated);
+    Check(Value.Contains('42'), Caption + ': evaluate_expression during a collection answered ' + Value);
+
+    var Stopped := CovToolJson(C, 'profile_stop', nil);
+    try
+      Check(Stopped.GetValue<string>('state', '') = 'ready', Caption + ': profile_stop: ' + Stopped.ToJSON);
+    finally
+      Stopped.Free;
+    end;
+    RoutineArgs := TJSONObject.Create;
+    RoutineArgs.AddPair('sourceFile', CORE);
+    RoutineArgs.AddPair('routine', Routine);
+    var OneStopLater := CovParseAnnotate(CovTool(C, 'profile_annotate_source', RoutineArgs));
+    try
+      Check(CovHits(OneStopLater, NextLine) = '1+', Format('%s: one stop later, the line behind the first ' +
+        'breakpoint reads "%s"', [Caption, CovHits(OneStopLater, NextLine)]));
+    finally
+      OneStopLater.Free;
+    end;
+
+    // The scope is the source root: the package's units are under it, the
+    // host's program file is not, so the host is not a measured module.
+    var ByModuleArgs := TJSONObject.Create;
+    ByModuleArgs.AddPair('by', 'module');
+    var ByModule := CovTool(C, 'coverage_summary', ByModuleArgs);
+    var Lines, Covered: Integer;
+    Check(CovSummaryRow(ByModule, 'TestSubject.bpl', Lines, Covered) and (Lines > 500) and (Covered > 20),
+      Caption + ': coverage_summary by module has no measured package: ' + ByModule);
+    Check(not CovSummaryRow(ByModule, 'TestHost.exe', Lines, Covered), Caption + ': the host, whose source is ' +
+      'outside the source root, is listed as measured: ' + ByModule);
+    CovTool(C, 'terminate_debuggee', nil);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMcpCoverageTests.RuntimePackage_IsMeasured_AndReadableWhileTheSessionIsAlive;
+begin
+  for var Is64 in [True, False] do
+    PackageLoadedAtRunTime(Is64);
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.StopAtABreakpointThenASecondCollection(Is64: Boolean);
+const
+  FIRST_MARK  = 60;   // the first statement of the main block
+  LAST_MARK   = 62;   // its last but one, behind the breakpoint
+begin
+  var Caption := 'ProfilerSample ' + CovBits(Is64);
+  var Exe := CovFixture('ProfilerSample.exe', Is64);
+  var OutFile := TPath.Combine(FScratch, 'record_stop_' + CovBits(Is64) + '.txt');
+  var Reference := CovReference(Is64, FScratch);
+  var Marks := CovMarkLines;
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '-out "' + OutFile + '"',
+      '{"mode":"coverage","name":"first half"}')).Free;
+    CovWaitUntilArmed(C);
+    var Bp := TJSONObject.Create;
+    Bp.AddPair('sourceFile', COV_SAMPLE_SOURCE);
+    Bp.AddPair('line', TJSONNumber.Create(CovMarker(COV_SAMPLE_SOURCE, 'PS_LAYER_BEFORE')));
+    CovTool(C, 'set_breakpoint', Bp);
+    var Stop := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Assert.AreEqual('stopped', Stop.GetValue<string>('state', ''), Caption + ': no stop in the middle: ' + Stop.ToJSON);
+    finally
+      Stop.Free;
+    end;
+
+    var FirstId := '';
+    var Stopped := CovToolJson(C, 'profile_stop', nil);
+    try
+      Check(Stopped.GetValue<string>('state', '') = 'ready', Caption + ': profile_stop: ' + Stopped.ToJSON);
+      Check(Stopped.GetValue<string>('endedBy', '') = 'the collection was stopped while the program ran',
+        Caption + ': ended by "' + Stopped.GetValue<string>('endedBy', '') + '"');
+      // Its probes are out of the program: the lines that have not run yet
+      // cost nothing any more.
+      Check(Stopped.GetValue<Integer>('armed', -1) = 0, Format('%s: %d probes are still in the program after ' +
+        'profile_stop', [Caption, Stopped.GetValue<Integer>('armed', -1)]));
+      FirstId := Stopped.GetValue<string>('sessionId', '');
+    finally
+      Stopped.Free;
+    end;
+    // The debug session goes on, and says the collection is over.
+    var Session := CovToolJson(C, 'get_debug_session_status', nil);
+    try
+      Check(Session.GetValue<string>('state', '') = 'stopped', Caption + ': the debug session did not survive ' +
+        'profile_stop: ' + Session.ToJSON);
+      var Named := Session.GetValue('profile') as TJSONObject;
+      Check((Named <> nil) and (Named.GetValue<string>('state', '') = 'ready'), Caption +
+        ': the session status does not name the finished collection: ' + Session.ToJSON);
+    finally
+      Session.Free;
+    end;
+    var FirstText := CovTool(C, 'profile_annotate_source', CovJson('{"sourceFile":' + CovQ(COV_SAMPLE_SOURCE) + '}'));
+
+    // A second collection in the same process: from now on.
+    var SecondId := '';
+    var Second := CovToolJson(C, 'profile_start', CovJson('{"name":"second half"}'));
+    try
+      Check(Second.GetValue<string>('state', '') = 'collecting', Caption + ': the second collection: ' + Second.ToJSON);
+      SecondId := Second.GetValue<string>('sessionId', '');
+      Check((SecondId <> '') and (SecondId <> FirstId), Caption + ': the second collection has no session of its own');
+    finally
+      Second.Free;
+    end;
+    CovWaitUntilArmed(C);
+    CovTool(C, 'remove_all_breakpoints', nil);
+    var Ended := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Check(Ended.GetValue<string>('state', '') = 'exited', Caption + ': the program did not end: ' + Ended.ToJSON);
+    finally
+      Ended.Free;
+    end;
+
+    var Written := CovReadRecord(OutFile);
+    Assert.IsTrue(Written.Valid, Caption + ': the program wrote no record');
+    Check(Written.Sink = Reference.Sink, Format('%s: the program computed %s, an undisturbed run computes %s: ' +
+      'taking the probes away, or arming them again, cost it an instruction', [Caption, Written.Sink, Reference.Sink]));
+
+    // The first session did not move after it was stopped: half the program
+    // ran through lines that had carried its probes.
+    var FirstArgs := CovSessionArg(FirstId);
+    FirstArgs.AddPair('sourceFile', COV_SAMPLE_SOURCE);
+    var FirstAgain := CovTool(C, 'profile_annotate_source', FirstArgs);
+    Check(FirstAgain = FirstText, Caption + ': the stopped session changed while the program ran on');
+
+    var First := CovParseAnnotate(FirstText);
+    var Later := CovAnnotate(C, COV_SAMPLE_SOURCE, SecondId);
+    try
+      for var Mark := 0 to COV_MAX_MARK do begin
+        if Marks[Mark] = 0 then
+          Continue;
+        var InFirst := CovRan(CovHits(First, Marks[Mark]));
+        var InLater := CovRan(CovHits(Later, Marks[Mark]));
+        // Between them the two sessions hold exactly what the program ran.
+        Check((InFirst or InLater) = Written.Ran[Mark], Format('%s: mark %d: first session %s, second %s, the ' +
+          'program says %s', [Caption, Mark, BoolToStr(InFirst, True), BoolToStr(InLater, True),
+          BoolToStr(Written.Ran[Mark], True)]));
+      end;
+      Check(CovRan(CovHits(First, Marks[FIRST_MARK])) and not CovRan(CovHits(Later, Marks[FIRST_MARK])),
+        Caption + ': the first line of the program belongs to the first session only');
+      Check(CovRan(CovHits(Later, Marks[LAST_MARK])) and not CovRan(CovHits(First, Marks[LAST_MARK])),
+        Caption + ': a line behind the stop belongs to the second session only');
+      // "From now on": a line that ran before the second start has a probe
+      // again and reads 0, not "no code".
+      Check(CovHits(Later, Marks[FIRST_MARK]) = '0', Format('%s: in the second session the first line reads "%s"',
+        [Caption, CovHits(Later, Marks[FIRST_MARK])]));
+    finally
+      Later.Free;
+      First.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMcpCoverageTests.ProfileStop_EndsTheCollection_AndASecondOneMeasuresFromThenOn;
+begin
+  for var Is64 in [True, False] do
+    StopAtABreakpointThenASecondCollection(Is64);
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.ProfileStartAndStop_WhileTheProgramRuns_LeaveItRunning;
+// `-hot`: four threads round one line until no debugger is attached. The
+// collection is started AND stopped while they spin: the probes are written
+// under them and taken away under them, with the threads held.
+begin
+  var Exe := CovFixture('ProfilerSample.exe', True);
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '-hot')).Free;
+    // To the line behind the loop that starts the four workers: a fixed pause
+    // would not prove they were started before the collection is.
+    var HotStart := CovLineOf(CovTargetDir + COV_SAMPLE_SOURCE, 'procedure RunHot;');
+    var Bp := TJSONObject.Create;
+    Bp.AddPair('sourceFile', COV_SAMPLE_SOURCE);
+    Bp.AddPair('line', TJSONNumber.Create(CovLineOf(CovTargetDir + COV_SAMPLE_SOURCE,
+      'WaitUntilNoDebuggerIsAttached;', HotStart)));
+    CovTool(C, 'set_breakpoint', Bp);
+    var AtTheWait := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Assert.AreEqual('stopped', AtTheWait.GetValue<string>('state', ''), 'the program did not reach its wait: ' +
+        AtTheWait.ToJSON);
+    finally
+      AtTheWait.Free;
+    end;
+    CovTool(C, 'remove_all_breakpoints', nil);
+    var Running := CovToolJson(C, 'continue_and_wait', CovJson('{"timeoutMs":300}'));
+    try
+      Assert.AreEqual('running', Running.GetValue<string>('state', ''), 'the program is not running: ' + Running.ToJSON);
+    finally
+      Running.Free;
+    end;
+    var Started := CovToolJson(C, 'profile_start', nil);
+    try
+      Check(Started.GetValue<string>('state', '') = 'collecting', 'profile_start on a running program: ' + Started.ToJSON);
+    finally
+      Started.Free;
+    end;
+    Check(CovState(C) = 'running', 'the program is not running after profile_start: ' + CovState(C));
+    // The line the workers spin on is recorded at once; nothing else runs.
+    CovWaitForHitsToSettle(C, 1);
+
+    var Stopped := CovToolJson(C, 'profile_stop', nil);
+    try
+      Check(Stopped.GetValue<string>('state', '') = 'ready', 'profile_stop: ' + Stopped.ToJSON);
+      Check(Stopped.GetValue<Integer>('linesCovered', 0) >= 1, 'nothing was recorded: ' + Stopped.ToJSON);
+      Check(Stopped.GetValue<Integer>('armed', -1) = 0, 'probes are still in the program: ' + Stopped.ToJSON);
+    finally
+      Stopped.Free;
+    end;
+    Check(CovState(C) = 'running', 'the program is not running after profile_stop: ' + CovState(C));
+
+    var Annotated := CovAnnotate(C, COV_SAMPLE_SOURCE);
+    try
+      Check(CovRan(CovHits(Annotated, CovMarker(COV_SAMPLE_SOURCE, 'PS_HOT_LINE'))), 'the line the threads spin on reads "' +
+        CovHits(Annotated, CovMarker(COV_SAMPLE_SOURCE, 'PS_HOT_LINE')) + '"');
+      // "From now on": the line that started the workers ran before the
+      // collection did. It has a probe and no hit.
+      var Before := CovLineOf(CovTargetDir + COV_SAMPLE_SOURCE, 'BeginThread(nil, 0, HotWorker');
+      Check(CovHits(Annotated, Before) = '0', Format('line %d, which ran before the collection started, reads "%s"',
+        [Before, CovHits(Annotated, Before)]));
+      // Behind the wait the program is parked in: has code, did not run.
+      var After := CovLineOf(CovTargetDir + COV_SAMPLE_SOURCE, 'GHotStop := True;');
+      Check(CovHits(Annotated, After) = '0', Format('line %d, behind the wait, reads "%s"', [After, CovHits(Annotated, After)]));
+    finally
+      Annotated.Free;
+    end;
+
+    // Alive and well: it can be paused, and its four workers are there.
+    var Paused := CovToolJson(C, 'pause_execution', nil);
+    try
+      Check(Paused.GetValue<string>('state', '') = 'stopped', 'the program could not be paused after profile_stop: ' +
+        Paused.ToJSON);
+    finally
+      Paused.Free;
+    end;
+    var IsError: Boolean;
+    var Threads := TJSONObject.ParseJSONValue(C.CallToolText('get_threads', nil, IsError));
+    try
+      Check((Threads is TJSONArray) and (TJSONArray(Threads).Count >= 5), 'the worker threads are gone');
+    finally
+      Threads.Free;
+    end;
+    CovTool(C, 'terminate_debuggee', nil);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.AttachWithoutKillOnDetach_IsRefusedUntilAccepted_AndTheDetachLeavesNoProbe;
+const
+  FIRST_MARK   = 60;   // ran before the stop the collection starts at
+  HANDLER_MARK = 61;   // the handler of the exception the session stops on
+  LAST_MARK    = 62;   // runs after the detach
+
+  // The exception filters stay at their default on purpose. An attach reports
+  // no stop of its own (the tool would answer only when its wait runs out),
+  // and the fixture raises a Delphi exception about a second after it sees the
+  // debugger: that first-chance stop is what the attach answers with.
+  function AttachArgs(Pid: DWORD; KillOnDetach: Boolean; const ProfileJson: string): TJSONObject;
+  begin
+    Result := TJSONObject.Create;
+    Result.AddPair('processId', TJSONNumber.Create(Pid));
+    Result.AddPair('sourceRoot', CovTargetDir);
+    Result.AddPair('killOnDetach', TJSONBool.Create(KillOnDetach));
+    if ProfileJson <> '' then
+      Result.AddPair('profile', CovJson(ProfileJson));
+  end;
+
+begin
+  var Exe := CovFixture('ProfilerSample.exe', True);
+  var OutFile := TPath.Combine(FScratch, 'record_attach.txt');
+  var Reference := CovReference(True, FScratch);
+  var Marks := CovMarkLines;
+  var Child: TCovChild;
+  // Waits for a debugger, runs the first half, waits until no debugger is
+  // attached, runs the second half.
+  Assert.IsTrue(Child.Start(Exe, '-wait-debugger -wait-detach -out "' + OutFile + '"'), 'the fixture did not start');
+  try
+    var C := TMcpTestClient.Start(CovMcpExe);
+    try
+      C.Call('initialize', nil).Free;
+      // Refused with the attach, and nothing is attached.
+      var Refusal := CovToolError(C, 'attach_to_process', AttachArgs(Child.Info.dwProcessId, False,
+        '{"mode":"coverage"}'));
+      Check(Refusal.Contains('acceptBreakpointBytesLeftBehind: true') and Refusal.Contains('killOnDetach'),
+        'the refusal does not name what to pass: ' + Refusal);
+      Check(CovState(C) = 'none', 'the refused attach left a session behind: ' + CovState(C));
+
+      // Attached without a collection: profile_start is refused the same way,
+      // and arms nothing.
+      var Attached := CovToolJson(C, 'attach_to_process', AttachArgs(Child.Info.dwProcessId, False, ''));
+      try
+        Assert.AreEqual('stopped', Attached.GetValue<string>('state', ''), 'the fixture''s first raise did not stop ' +
+          'the attached session: ' + Attached.ToJSON);
+      finally
+        Attached.Free;
+      end;
+      // From here on the fixture's exceptions are its own business.
+      CovTool(C, 'set_exception_filters', CovJson('{"filters":[]}'));
+      Refusal := CovToolError(C, 'profile_start', nil);
+      Check(Refusal.Contains('acceptBreakpointBytesLeftBehind: true'), 'profile_start does not name what to pass: ' +
+        Refusal);
+      var Idle := CovToolJson(C, 'profile_status', nil);
+      try
+        Check(Idle.GetValue<string>('state', '') = 'idle', 'the refused profile_start left a collection: ' + Idle.ToJSON);
+      finally
+        Idle.Free;
+      end;
+      Check(CovTool(C, 'profile_sessions', nil).StartsWith('No sessions under'), 'a refused request stored a session');
+
+      // Accepted by name.
+      var Started := CovToolJson(C, 'profile_start', CovJson('{"acceptBreakpointBytesLeftBehind":true}'));
+      try
+        Check(Started.GetValue<string>('state', '') = 'collecting', 'the accepted profile_start: ' + Started.ToJSON);
+      finally
+        Started.Free;
+      end;
+      CovWaitUntilArmed(C);
+      CovToolJson(C, 'continue_and_wait', CovJson('{"timeoutMs":1500}')).Free;
+      // The program is parked in its wait for the detach when the hits settle:
+      // it has run the rest of its first half (a fixed pause would prove
+      // nothing).
+      CovWaitForHitsToSettle(C, 20);
+
+      var Detached := CovToolJson(C, 'detach_debugger', nil);
+      try
+        Check(Detached.GetValue<string>('state', '') = 'detached', 'not detached: ' + Detached.ToJSON);
+      finally
+        Detached.Free;
+      end;
+      var Status := CovToolJson(C, 'profile_status', nil);
+      try
+        Check(Status.GetValue<string>('state', '') = 'ready', 'the collection did not end with the detach: ' + Status.ToJSON);
+        Check(Status.GetValue<string>('endedBy', '') = 'the debugger detached', 'ended by "' +
+          Status.GetValue<string>('endedBy', '') + '"');
+      finally
+        Status.Free;
+      end;
+
+      // Nobody debugs the program any more. It runs its second half through
+      // lines that carried probes: one byte left behind would end it with a
+      // breakpoint exception.
+      var ExitCode: DWORD;
+      Check(Child.WaitForTheEnd(30000, ExitCode) and (ExitCode = 0), Format('after the detach the program did not ' +
+        'end normally (exit code %d)', [Integer(ExitCode)]));
+      var Written := CovReadRecord(OutFile);
+      Check(Written.Valid and (Written.Sink = Reference.Sink), 'after the detach the program computed ' + Written.Sink +
+        ', an undisturbed run computes ' + Reference.Sink);
+
+      var Annotated := CovAnnotate(C, COV_SAMPLE_SOURCE);
+      try
+        // Before the collection started is unknown: the line has a probe and no hit.
+        Check(CovHits(Annotated, Marks[FIRST_MARK]) = '0', 'the first line of the program, which ran before the ' +
+          'collection started, reads "' + CovHits(Annotated, Marks[FIRST_MARK]) + '"');
+        Check(CovHits(Annotated, Marks[HANDLER_MARK]) = '1+', 'a line that ran while the collection was running ' +
+          'reads "' + CovHits(Annotated, Marks[HANDLER_MARK]) + '"');
+        // It ran -- the program says so -- after the collection had ended.
+        Check(Written.Ran[LAST_MARK] and (CovHits(Annotated, Marks[LAST_MARK]) = '0'), 'a line that ran after the ' +
+          'detach reads "' + CovHits(Annotated, Marks[LAST_MARK]) + '"');
+      finally
+        Annotated.Free;
+      end;
+    finally
+      C.Free;
+    end;
+  finally
+    Child.Close;
+  end;
+
+  // The control: with killOnDetach true the same request needs no acceptance.
+  Assert.IsTrue(Child.Start(Exe, '-wait-debugger'), 'the second fixture did not start');
+  try
+    var C := TMcpTestClient.Start(CovMcpExe);
+    try
+      C.Call('initialize', nil).Free;
+      var Attached := CovToolJson(C, 'attach_to_process', AttachArgs(Child.Info.dwProcessId, True, '{"mode":"coverage"}'));
+      try
+        var Named := Attached.GetValue('profile') as TJSONObject;
+        Check((Named <> nil) and (Named.GetValue<string>('state', '') = 'collecting'),
+          'with killOnDetach true the collection did not start with the attach: ' + Attached.ToJSON);
+      finally
+        Attached.Free;
+      end;
+      CovTool(C, 'terminate_debuggee', nil);
+    finally
+      C.Free;
+    end;
+  finally
+    Child.Close;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.TextTables_HaveTheirColumnsAndSayWhatTheTotalIs;
+const
+  ROW = '^ *\d+ +\d+ +\d+\.\d% {2}\S';
+
+  procedure CheckHeader(const Tool, Text: string);
+  begin
+    var Lines := CovLinesOf(Text);
+    Check((Length(Lines) > 4) and TRegEx.IsMatch(Lines[0], '^session=\S+ mode=Coverage state=ready runs=1$'),
+      Tool + ': the first line is not the session line: ' + Lines[0]);
+    Check((Length(Lines) > 4) and (Lines[1] = COV_TOTAL_LINE), Tool + ': the second line does not say what the ' +
+      'total is: ' + Lines[1]);
+    Check((Length(Lines) > 4) and (Lines[2] = COV_LEGEND_LINE), Tool + ': the third line is not the legend: ' + Lines[2]);
+  end;
+
+begin
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(CovFixture('CoverageStartSample.exe', True), '',
+      '{"mode":"coverage"}')).Free;
+    CovWaitUntilArmed(C);
+    CovToolJson(C, 'continue_and_wait', nil).Free;
+
+    // coverage_summary: lines, covered, %, then the name; calls for routines.
+    var Summary := CovTool(C, 'coverage_summary', nil);
+    CheckHeader('coverage_summary', Summary);
+    var Lines := CovLinesOf(Summary);
+    Check(Lines[3] = '   lines  covered       %  unit  (by unit, most uncovered lines first)',
+      'coverage_summary: the column header is "' + Lines[3] + '"');
+    for var I := 4 to High(Lines) do
+      Check(TRegEx.IsMatch(Lines[I], ROW), 'coverage_summary: not a row: "' + Lines[I] + '"');
+    Check(Lines[High(Lines)].EndsWith('  TOTAL (session)'), 'coverage_summary: the last row is not the total: ' +
+      Lines[High(Lines)]);
+    for var Kind in ['module', 'file', 'class'] do begin
+      var Table := CovTool(C, 'coverage_summary', CovJson('{"by":' + CovQ(Kind) + '}'));
+      CheckHeader('coverage_summary by ' + Kind, Table);
+      Check(CovLinesOf(Table)[3] = Format('   lines  covered       %%  %s  (by %s, most uncovered lines first)',
+        [Kind, Kind]), 'coverage_summary by ' + Kind + ': the column header is "' + CovLinesOf(Table)[3] + '"');
+    end;
+    var ByRoutine := CovTool(C, 'coverage_summary', CovJson('{"by":"routine","sort":"name","top":3}'));
+    CheckHeader('coverage_summary by routine', ByRoutine);
+    Lines := CovLinesOf(ByRoutine);
+    Check(Lines[3] = '   lines  covered       %    calls  routine  (by routine, by name; 3 of 10 rows)',
+      'coverage_summary by routine: the column header is "' + Lines[3] + '"');
+    Check((Length(Lines) = 8) and TRegEx.IsMatch(Lines[4], '^ *\d+ +\d+ +\d+\.\d% +1\+ {2}CoverageStartLib\.'),
+      'coverage_summary by routine: three rows by name and a total were expected: ' + ByRoutine);
+
+    // coverage_uncovered: uncov, lines, first, then "routine: ranges", under
+    // the path of each file.
+    var Uncovered := CovTool(C, 'coverage_uncovered', nil);
+    CheckHeader('coverage_uncovered', Uncovered);
+    Lines := CovLinesOf(Uncovered);
+    Check(Lines[3] = 'uncovered: 3 line(s) in 3 routine(s), of 10 routine(s) with 31 line(s) of code in the whole session',
+      'coverage_uncovered: the count line is "' + Lines[3] + '"');
+    Check(Lines[4] = ' uncov  lines  first  routine: lines that did not run', 'coverage_uncovered: the column ' +
+      'header is "' + Lines[4] + '"');
+    Check(Lines[5].EndsWith('\CoverageStartSample.dpr') and TRegEx.IsMatch(Lines[6], '^ +1 +5 +\d+ {2}\S+: \d+$'),
+      'coverage_uncovered: a file path and a routine row were expected: ' + Lines[5] + ' / ' + Lines[6]);
+
+    // profile_annotate_source: line, hits, source.
+    var Annotated := CovTool(C, 'profile_annotate_source', CovJson('{"sourceFile":"CoverageStartUnit.pas"}'));
+    Lines := CovLinesOf(Annotated);
+    Check(TRegEx.IsMatch(Lines[0], '\\CoverageStartUnit\.pas {2}session=\S+ state=ready$'),
+      'profile_annotate_source: the first line is "' + Lines[0] + '"');
+    Check(Lines[1] = 'hits: "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no ' +
+      'code. 6 of 7 line(s) with code ran (85.7%)', 'profile_annotate_source: the legend is "' + Lines[1] + '"');
+    Check(Lines[2] = '  line   hits  source', 'profile_annotate_source: the column header is "' + Lines[2] + '"');
+    Check(Lines[3] = '     1         unit CoverageStartUnit;', 'profile_annotate_source: the first source line is "' +
+      Lines[3] + '"');
+
+    // profile_report: what it was, where the database is, totals, runs, modules, units.
+    var Report := CovTool(C, 'profile_report', nil);
+    Lines := CovLinesOf(Report);
+    Check(TRegEx.IsMatch(Lines[0], '^session=\S+ mode=Coverage state=ready runs=1$'), 'profile_report: "' + Lines[0] + '"');
+    Check(Lines[1].StartsWith('package=CoverageStartSample.exe created='), 'profile_report: "' + Lines[1] + '"');
+    Check(Lines[2].StartsWith('database=') and Lines[2].EndsWith('\session.db'), 'profile_report: "' + Lines[2] + '"');
+    Check((Lines[3] = COV_TOTAL_LINE) and (Lines[4] = COV_LEGEND_LINE), 'profile_report does not say what the total is');
+    Check(Lines[5] = 'lines=31 covered=28 (90.3%)  routines=10 covered=10  files=5 covered=5',
+      'profile_report: the totals line is "' + Lines[5] + '"');
+    Check(Report.Contains(#13#10'runs:'#13#10'  #1 CoverageStartSample.exe state=ready exit=0 stops=1 started='),
+      'profile_report: no run line: ' + Report);
+    Check(Report.Contains(#13#10'modules:'#13#10'   lines  covered       %  module'#13#10),
+      'profile_report: no module table: ' + Report);
+    Check(Report.Contains(#13#10'units, most uncovered lines first (5 of 5):'#13#10'   lines  covered       %  unit'#13#10),
+      'profile_report: no unit table: ' + Report);
+
+    // profile_sessions: state, lines, covered, %, then the session.
+    var Sessions := CovTool(C, 'profile_sessions', nil);
+    Lines := CovLinesOf(Sessions);
+    Check(TRegEx.IsMatch(Lines[0], '^sessions root: .+\\sessions {2}\(1 of 1, newest first\)$'),
+      'profile_sessions: "' + Lines[0] + '"');
+    Check(Lines[1] = 'state         lines  covered       %  session', 'profile_sessions: the column header is "' +
+      Lines[1] + '"');
+    Check(TRegEx.IsMatch(Lines[2], '^ready +31 +28 +90\.3% {2}\S+-CoverageStartSample-coverage {2}mode=Coverage ' +
+      'package=CoverageStartSample\.exe$'), 'profile_sessions: the row is "' + Lines[2] + '"');
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.StoredSession_IsReadByAnotherServerProcess_WithNoDebugSession;
+begin
+  var FromTheCollector := '';
+  var SessionId := '';
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(CovFixture('CoverageStartSample.exe', True), '',
+      '{"mode":"coverage","name":"stored one"}')).Free;
+    CovWaitUntilArmed(C);
+    CovToolJson(C, 'continue_and_wait', nil).Free;
+    FromTheCollector := CovTool(C, 'coverage_summary', CovJson('{"by":"routine"}'));
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      SessionId := Status.GetValue<string>('sessionId', '');
+    finally
+      Status.Free;
+    end;
+  finally
+    C.Free;
+  end;
+  Assert.IsTrue(SessionId.Contains('stored_one-coverage'), 'the name is not in the session id: ' + SessionId);
+
+  // Another process, which never debugged anything.
+  C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    // Default: the newest session on disk.
+    Check(CovTool(C, 'coverage_summary', CovJson('{"by":"routine"}')) = FromTheCollector,
+      'the second server reads another summary than the collector''s own server');
+    // By id, and by name.
+    Check(CovTool(C, 'coverage_summary', CovJson('{"by":"routine","sessionId":' + CovQ(SessionId) + '}')) =
+      FromTheCollector, 'by id the second server reads another summary');
+    Check(CovTool(C, 'coverage_summary', CovJson('{"by":"routine","sessionId":"stored one"}')) = FromTheCollector,
+      'by name the second server reads another summary');
+    var Unknown := CovToolError(C, 'coverage_summary', CovJson('{"sessionId":"no such session"}'));
+    Check(Unknown.Contains('No stored session "no such session"'), 'an unknown session is refused with: ' + Unknown);
+    var Idle := CovToolJson(C, 'profile_status', nil);
+    try
+      Check((Idle.GetValue<string>('state', '') = 'idle') and (Idle.GetValue<string>('lastStoredSession', '') = SessionId),
+        'profile_status of a server with no collection: ' + Idle.ToJSON);
+    finally
+      Idle.Free;
+    end;
+    Check(CovTool(C, 'profile_report', nil).Contains('(the program ended)'), 'profile_report of the stored session');
+    Check(CovTool(C, 'profile_annotate_source', CovJson('{"sourceFile":"CoverageStartLib.dpr"}')).Contains(
+      'GLibStart := 33;'), 'profile_annotate_source of the stored session shows no source');
+    // A file the session does not hold: said, with what it does hold.
+    var NoFile := CovToolError(C, 'profile_annotate_source', CovJson('{"sourceFile":"CoverageStartNothing.pas"}'));
+    Check(NoFile.Contains('holds no source file "CoverageStartNothing.pas"'), 'an unknown file is refused with: ' + NoFile);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.RefusedRequests_SayWhy_AndStartNothing;
+var
+  C: TMcpTestClient;
+
+  procedure RefusedLaunch(const ProfileJson, Expected: string);
+  begin
+    var Args := TJSONObject.Create;
+    Args.AddPair('program', CovFixture('CoverageStartSample.exe', True));
+    Args.AddPair('sourceRoot', CovTargetDir);
+    Args.AddPair('profile', TJSONObject.ParseJSONValue(ProfileJson));
+    var Reason := CovToolError(C, 'launch_debuggee', Args);
+    Check(Reason.Contains(Expected), Format('profile %s was refused with "%s", expected "%s"', [ProfileJson, Reason,
+      Expected]));
+    // Refused before anything exists: no process, no session.
+    Check(CovState(C) = 'none', 'the refused launch of ' + ProfileJson + ' left a debug session: ' + CovState(C));
+  end;
+
+begin
+  C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    // Nothing to start on, nothing to stop, nothing stored.
+    Check(CovToolError(C, 'profile_start', nil).Contains('No live debuggee'), 'profile_start with no debuggee');
+    Check(CovToolError(C, 'profile_stop', nil).Contains('No collection is running'), 'profile_stop with no collection');
+    Check(CovToolError(C, 'coverage_summary', nil).Contains('No stored session under'), 'coverage_summary with no session');
+    Check(CovTool(C, 'profile_sessions', nil).StartsWith('No sessions under'), 'profile_sessions with no session');
+
+    RefusedLaunch('{"mode":"sampling"}', 'mode "sampling" is not available yet');
+    RefusedLaunch('{"mode":"speed"}', 'unknown profile mode "speed"');
+    RefusedLaunch('{"mode":"coverage","reference":["x.bpl"]}', 'profile.reference is not available in this version');
+    RefusedLaunch('{"mode":"coverage","startPaused":true}', 'profile.startPaused is not available in this version');
+    RefusedLaunch('{"mode":"coverage","bogus":1}', 'Unknown field profile.bogus');
+    RefusedLaunch('{"mode":"coverage","include":["nokind:zzz"]}', 'nokind:zzz');
+    RefusedLaunch('{"mode":"coverage","include":"unit:A","exclude":[7]}', 'profile.exclude must hold strings only');
+    RefusedLaunch('"coverage"', 'profile must be an object');
+    Check(CovTool(C, 'profile_sessions', nil).StartsWith('No sessions under'), 'a refused launch stored a session');
+
+    // A launch without a collection costs nothing: no session is created.
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(CovFixture('CoverageStartSample.exe', True), '')).Free;
+    Check(CovTool(C, 'profile_sessions', nil).StartsWith('No sessions under'), 'a plain launch stored a session');
+    var Idle := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Idle.ToJSON = '{"state":"idle"}', 'profile_status with no collection and no stored session: ' + Idle.ToJSON);
+    finally
+      Idle.Free;
+    end;
+    Check(CovToolError(C, 'profile_start', CovJson('{"intervalMs":5}')).Contains('intervalMs is not available'),
+      'profile_start with a field of a later version');
+
+    // One collection at a time.
+    var SessionId := '';
+    var Started := CovToolJson(C, 'profile_start', nil);
+    try
+      SessionId := Started.GetValue<string>('sessionId', '');
+    finally
+      Started.Free;
+    end;
+    var Again := CovToolError(C, 'profile_start', nil);
+    Check(Again.Contains('already running') and Again.Contains(SessionId), 'a second profile_start: ' + Again);
+    CovToolJson(C, 'profile_stop', nil).Free;
+    var Twice := CovToolError(C, 'profile_stop', nil);
+    Check(Twice.Contains('No collection is running') and Twice.Contains('has ended'), 'a second profile_stop: ' + Twice);
+    // Arguments of the query tools that mean nothing.
+    Check(CovToolError(C, 'coverage_summary', CovJson('{"by":"line"}')).Contains('by must be module, unit, file'),
+      'coverage_summary by an unknown kind');
+    Check(CovToolError(C, 'coverage_summary', CovJson('{"sort":"random"}')).Contains('sort must be uncovered'),
+      'coverage_summary with an unknown order');
+    Check(CovToolError(C, 'profile_annotate_source', nil).Contains('sourceFile is required'),
+      'profile_annotate_source without a file');
+    CovTool(C, 'terminate_debuggee', nil);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.Scope_IncludeExclude_AndTheDefaultWithoutASourceRoot;
+begin
+  var Exe := CovFixture('ProfilerSample.exe', True);
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    // Two routines included, one of them excluded: exclusion wins.
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '',
+      '{"mode":"coverage","include":["routine:Branches","routine:Loops"],"exclude":["routine:Loops"]}')).Free;
+    CovWaitUntilArmed(C);
+    var Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Status.GetValue<string>('scope', '') = 'the include list, minus the exclude list', 'the scope reads "' +
+        Status.GetValue<string>('scope', '') + '"');
+    finally
+      Status.Free;
+    end;
+    CovToolJson(C, 'continue_and_wait', nil).Free;
+    var ByRoutine := CovTool(C, 'coverage_summary', CovJson('{"by":"routine"}'));
+    var Lines := CovLinesOf(ByRoutine);
+    Check((Length(Lines) = 6) and Lines[4].EndsWith('  ProfilerSample.Branches'), 'one routine was expected in ' +
+      'scope: ' + ByRoutine);
+    var RoutineLines, RoutineCovered, TotalLines, TotalCovered: Integer;
+    Check(CovSummaryRow(ByRoutine, 'ProfilerSample.Branches', RoutineLines, RoutineCovered) and
+      CovSummaryRow(ByRoutine, 'TOTAL (session)', TotalLines, TotalCovered) and (RoutineLines = TotalLines) and
+      (RoutineCovered = TotalCovered) and (RoutineLines > 5) and (RoutineCovered < RoutineLines),
+      'the session''s total is not that routine''s: ' + ByRoutine);
+
+    // No source root: the default is the main module.
+    var Args := TJSONObject.Create;
+    Args.AddPair('program', Exe);
+    Args.AddPair('exceptionFilters', TJSONArray.Create);
+    Args.AddPair('profile', CovJson('{"mode":"coverage"}'));
+    CovToolJson(C, 'launch_debuggee', Args).Free;
+    CovWaitUntilArmed(C);
+    Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Status.GetValue<string>('scope', '').StartsWith('the main module'), 'without a source root the scope reads "' +
+        Status.GetValue<string>('scope', '') + '"');
+      Check(Status.GetValue<Integer>('probes', 0) > 160, 'without a source root the main module is not armed: ' +
+        Status.ToJSON);
+    finally
+      Status.Free;
+    end;
+    CovTool(C, 'terminate_debuggee', nil);
+    Status := CovToolJson(C, 'profile_status', nil);
+    try
+      Check((Status.GetValue<string>('state', '') = 'ready') and
+        (Status.GetValue<string>('endedBy', '') = 'the debugger ended the program'), 'terminate_debuggee did not end ' +
+        'the collection: ' + Status.ToJSON);
+    finally
+      Status.Free;
+    end;
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.LaunchFromConfig_TakesTheProfileFromTheCall_NeverFromTheFile;
+begin
+  var Prog := StringReplace(CovFixture('CoverageStartSample.exe', True), '\', '\\', [rfReplaceAll]);
+  // A configuration that carries a `profile` of its own: the server must not
+  // read it. What a collection measures is the agent's, like the exception
+  // rules (docs/TRAPS.md, "The MCP server and the user's VS Code settings").
+  var Config := TPath.Combine(FScratch, 'launch.json');
+  TFile.WriteAllText(Config,
+    '{ "version": "0.2.0", "configurations": [ {' + sLineBreak +
+    '  "name": "start-up sample", "type": "delphi", "request": "launch",' + sLineBreak +
+    '  "program": "' + Prog + '", "sourceRoot": "${workspaceFolder}",' + sLineBreak +
+    '  "profile": { "mode": "coverage" }' + sLineBreak +
+    '} ] }');
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    var Args := TJSONObject.Create;
+    Args.AddPair('configFile', Config);
+    Args.AddPair('workspaceFolder', CovTargetDir);
+    var Entry := CovToolJson(C, 'launch_from_config', Args);
+    try
+      Check(Entry.GetValue<string>('state', '') = 'stopped', 'no entry stop: ' + Entry.ToJSON);
+      Check(Entry.GetValue('profile') = nil, 'the profile of the configuration FILE started a collection: ' + Entry.ToJSON);
+    finally
+      Entry.Free;
+    end;
+    var Idle := CovToolJson(C, 'profile_status', nil);
+    try
+      Check(Idle.GetValue<string>('state', '') = 'idle', 'the profile of the configuration file was read: ' + Idle.ToJSON);
+    finally
+      Idle.Free;
+    end;
+    CovTool(C, 'terminate_debuggee', nil);
+
+    Args := TJSONObject.Create;
+    Args.AddPair('configFile', Config);
+    Args.AddPair('workspaceFolder', CovTargetDir);
+    Args.AddPair('profile', CovJson('{"mode":"coverage"}'));
+    Entry := CovToolJson(C, 'launch_from_config', Args);
+    try
+      var Named := Entry.GetValue('profile') as TJSONObject;
+      Check((Named <> nil) and (Named.GetValue<string>('state', '') = 'collecting'),
+        'the profile of the CALL did not start a collection: ' + Entry.ToJSON);
+    finally
+      Entry.Free;
+    end;
+    CovWaitUntilArmed(C);
+    var Ended := CovToolJson(C, 'continue_and_wait', nil);
+    try
+      Check(Ended.GetValue<string>('state', '') = 'exited', 'the program did not end: ' + Ended.ToJSON);
+    finally
+      Ended.Free;
+    end;
+    // The source root came from the configuration: project knowledge is read.
+    var Lines, Covered: Integer;
+    Check(CovSummaryRow(CovTool(C, 'coverage_summary', nil), 'TOTAL (session)', Lines, Covered) and (Lines = 31) and
+      (Covered = 28), 'the collection of launch_from_config measured something else');
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpCoverageTests.ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection;
+begin
+  // With nothing to end: the end of its input ends the server.
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    C.CloseInput;
+    Check(C.WaitForExit(10000), 'a server whose client went away did not end by itself');
+  finally
+    C.Free;
+  end;
+
+  // With a debuggee stopped and a collection running: the server ends, takes
+  // the debuggee with it, and the collection is finished, not abandoned.
+  C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(CovFixture('ProfilerSample.exe', True), '',
+      '{"mode":"coverage","name":"client gone"}')).Free;
+    CovWaitUntilArmed(C);
+    C.CloseInput;
+    Check(C.WaitForExit(15000), 'a server with a debuggee did not end by itself when its client went away');
+  finally
+    C.Free;
+  end;
+
+  C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    var Sessions := CovTool(C, 'profile_sessions', nil);
+    Check(TRegEx.IsMatch(Sessions, '(?m)^ready +\d+ +\d+ +\d+\.\d% {2}\S+-client_gone-coverage '),
+      'the session of the server that ended is not ready: ' + Sessions);
+    var Report := CovTool(C, 'profile_report', nil);
+    Check(Report.Contains('(the debugger ended the program)') and not Report.Contains(' exit='),
+      'the run does not say how it ended: ' + Report);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+
 initialization
   TDUnitX.RegisterTestFixture(TMcpE2ETests);
   TDUnitX.RegisterTestFixture(TMcpExceptionRulesTests);
+  TDUnitX.RegisterTestFixture(TMcpCoverageTests);
 
 end.

@@ -154,8 +154,8 @@ The debugger engine is exposed through two frontends:
   path (`LiveCodeAnalysis.pas`).
 - `ProfileScope.pas` — `TProfileScope`: the `include` / `exclude` lists of a
   profiling or coverage collection, parsed once and applied to code maps.
-  Depends on `CodeMap.pas` only. See "Scope" below. Nothing in the adapter or
-  the MCP server uses it yet.
+  Depends on `CodeMap.pas` only. See "Scope" below. Used by the coverage
+  collector.
 - `SqliteApi.pas` — the binding to the SQLite that ships with Windows
   (`winsqlite3.dll`), loaded dynamically from the system directory, and
   `TSqliteDatabase` / `TSqliteStatement` over it. RTL and Windows API only.
@@ -163,7 +163,15 @@ The debugger engine is exposed through two frontends:
   results store of a collection (`TProfileStore`), the sessions root and the
   session registry (`TProfileSessionRegistry`), and the coverage reference read
   from built binaries (`TReferenceBinary`, `AddReferenceToStore`). See "Results
-  store" below. Used by the tests and a DevTool; no front end uses them yet.
+  store" below. The store and the registry are used by the coverage collector
+  and the report text; the reference by the tests and a DevTool only so far.
+- `CoverageCollector.pas`, `ProfilerHost.pas`, `SourceTreeIndex.pas`,
+  `CoverageReport.pas` — coverage, stage 1: one collection on one-shot line
+  probes (`TCoverageCollector`), the profiler of a debug session
+  (`TProfilerHost`, `TDebugSession.Profiler`), the source directories listed
+  once (`TSourceTreeIndex`), and the text tables read from a session's
+  database. JSON-free; the MCP server's `McpProfilerTools.pas` is their first
+  front end. See "Coverage collector" below.
 - `PackageInfoReader.pas` — `ReadPackageInfo` / `ParsePackageInfo`: the unit
   list and the requires list of a binary's `PACKAGEINFO` resource, read from
   the file mapped as data. RTL and Windows API only. The DAP front end's
@@ -1558,8 +1566,12 @@ whichever module instantiates it, and no unit list says where. The unit list of
 a package is `TPackageInfo.ContainedUnits` (`PackageInfoReader.pas`); a Delphi
 executable carries the same resource.
 
-**Not wired yet.** Nothing in the session creates a scope; the first collector
-does.
+**Wired in increment 7.** `TProfilerHost.Start` creates the scope of a
+collection from the include and exclude lists and the session's source root,
+and `TCoverageCollector` asks both questions of it ("Coverage collector").
+`TModuleScope.OutsideRoutines` was added then: one flag per line record for the
+records `SelectedOutsideRoutineCount` counts. They stay out of scope; a line
+collector may measure the ones the routine analysis proves to be code.
 
 ## Routine analysis
 
@@ -1749,10 +1761,11 @@ first hit and recorded by (module, RVA). It says that a line ran, not how often.
 | `LineProbes.pas` | `TLineProbeHost`: standing requests by module NAME, armed on the records the routine analysis confirms, at the right moment of each mapping | `TDebugSession.LineProbes` |
 | `LiveCodeAnalysis.pas` | `ConfirmedLineRecords` (the records a probe may take), `SecondProviderPending` | the host |
 
-Nothing above the session uses it yet: no store, no MCP tool, no report. A
-request names a module and a set of module-relative addresses, or "every line
-record"; the results are a sorted array of module-relative addresses, readable
-while the process runs and after it has ended.
+Its user is the coverage collector ("Coverage collector" below), which chooses
+the addresses by scope and writes the results into the store. A request names a
+module and a set of module-relative addresses, or "every line record"; the
+results are a sorted array of module-relative addresses, readable while the
+process runs and after it has ended.
 
 ### A hit
 
@@ -2048,8 +2061,10 @@ executables, written by different server processes, append to one database.
 | `ProfileSessions.pas` | `TProfileSessionRegistry`: the sessions root, ids, names, the default session, archives, delete |
 | `ProfileReference.pas` | `TReferenceBinary`, `AddReferenceToStore`: the coverage reference read from built binaries |
 
-Nothing above the core uses it yet: no MCP tool, no collector. The tests
-(`TEST_CATALOG.md`, "AG") and `DevTools\ProfileStoreProbe` are its users.
+Written by the coverage collector and read by the report text
+(`CoverageReport.pas`) behind the MCP query tools: "Coverage collector" below.
+The tests (`TEST_CATALOG.md`, "AG", "AH") and `DevTools\ProfileStoreProbe` are
+its other users.
 
 ### SQLite from Windows
 
@@ -2277,9 +2292,9 @@ same module identity: its lines become `from_measured` as well.
 
 | caller | calls |
 |---|---|
-| `TCoverageCollector` (increment 7) | `Registry.CreateSession` (or `Find` for `appendTo`) and `OpenStore`; `BeginRun`; at each module's arming `TStoreModuleIdentity.FromFile(path)` and `RegisterModule(run, identity, map, armed RVAs)` -- the map from `TLiveCodeAnalysis`, the RVAs from `TLineProbeHost`; at a snapshot and at the end `AddHits(run, module, LineProbes.Hits(name), nil)` and `AddSegment`; `EndRun` with the exit code, stops and synthetic calls; `SetSessionState` |
-| `coverage_summary`, `coverage_uncovered`, `profile_annotate_source`, `profile_report` (7) | `Summary`, `FindSourceFiles` + `LinesOfFile`, `Totals`, `Notices`, `Runs`, read-only stores |
-| `profile_sessions`, `profile_rename_session`, `profile_delete_session` (7, 8) | `Sessions`, `DefaultSession`, `Rename`, `Delete` |
+| `TCoverageCollector` (increment 7, built) | as planned: `TProfilerHost` does `Registry.CreateSession` and `OpenStore`; the collector `BeginRun`; at each module's arming `TStoreModuleIdentity.FromFile(path)` and `RegisterModule(run, identity, map, RVAs)` -- the map from `TLiveCodeAnalysis.TryGetCodeMap`, the RVAs from `ICodePatchTarget.ArmedProbes` and the hits; at a snapshot and at the end `AddHits(run, module, LineProbes.Hits(name), nil)` and `AddSegment`; `SetRunNote`, `EndRun` with the exit code (none unless the program ended by itself) and the stops; `SetSessionState`. Synthetic calls are not counted: a one-shot they meet is not recorded at all |
+| `coverage_summary`, `coverage_uncovered`, `profile_annotate_source`, `profile_report` (7, built: `CoverageReport.pas`) | `Summary`, `FindSourceFiles` + `LinesOfFile`, `RoutineLines` (added: the lines routine by routine, with the state of the LINE), `Totals`, `Notices`, `Runs`, read-only stores |
+| `profile_sessions` (7, built), `profile_rename_session`, `profile_delete_session` (8) | `Sessions`, `DefaultSession`, `Rename`, `Delete` |
 | `appendTo` (8) | the same store, a new `BeginRun`: accumulation is not a separate operation |
 | `coverage_reference` (8) | `AddReferenceToStore(store, binaries, scope, resolver)`; the next collection takes `ReferenceFiles` as its scope |
 | `coverage_diff` (8) | two read-only stores, `FindSourceFiles` + `LinesOfFile` per file, matched by `TStoreSourceFile.Identity` |
@@ -2305,7 +2320,7 @@ in 8 ms.
 
 ### Limits
 
-- No front end uses it; no collector writes it (increment 7).
+- One run per session so far: `appendTo` is increment 8.
 - A file not resolved and sharing no routine with a file of its name is kept
   apart even when it is the same file: nothing shows that it is.
 - A file with one routine in common whose lines differ (a `.dpr` main block
@@ -2313,6 +2328,221 @@ in 8 ms.
   merged, with the routines that moved reported.
 - The binding was not run in a 32-bit process.
 - The reference viewer has no report for a coverage session.
+
+## Coverage collector
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 7: coverage, stage 1 — which lines
+ran. The first user of the code map, the scope, the line probes and the store
+together, and the first thing above the session that a front end can call.
+
+| unit | what |
+|---|---|
+| `CoverageCollector.pas` | `TCoverageCollector`: one collection on one-shot probes, through the life of a process |
+| `ProfilerHost.pas` | `TProfilerHost`: the profiler of one debug session (`TDebugSession.Profiler`): one collection at a time, the registry of stored sessions, what may start |
+| `SourceTreeIndex.pas` | `TSourceTreeIndex`: where the session's source files are, for thousands of names at once |
+| `CoverageReport.pas` | the text tables a front end shows, read from a session's database |
+| `MCPDebugger\McpProfilerTools.pas`, `McpProfilerToolSchemas.pas` | the MCP front end: argument parsing and transport only (`MCP_SERVER.md`, "Coverage: which lines ran") |
+
+Nothing in `DebuggerCore` speaks JSON to a client, and a front end that is not
+the MCP server needs no code from `MCPDebugger\`: the specification of a
+collection is a plain record (`TProfileSpec`, `DebugSessionTypes.pas`), a
+collection is armed with a launch through `TLaunchOptions.Profile` /
+`TAttachOptions.Profile` or started on a live session with
+`TDebugSession.StartProfile`, and every report is a function of a
+`TProfileStore`.
+
+### One collection per debug session
+
+`TProfilerHost.Start` refuses, in this order: no process to measure; a
+collection already running (named, with its session id); a process attached to
+with `killOnDetach` false whose request does not carry
+`AcceptBreakpointBytesLeftBehind` (`AttachRefusal`; the engine's own refusal,
+`ICodePatchTarget.ArmOneShotProbes`, is the backstop behind it and is
+translated into the same words); a mode that is not built, a scope that does
+not parse, a results store that cannot be used (`ValidateSpec`). Nothing is
+created before all of that passed, so a refused request leaves no session on
+disk. `TDebugSession.Launch` and `Attach` call `ValidateSpec` (and
+`AttachRefusal`) before the process exists: a launch whose measurement cannot
+be collected is refused whole.
+
+Then: the scope (`TProfileScope`: the include and exclude lists, the session's
+source root), a stored session (`TProfileSessionRegistry.CreateSession`,
+`session.spec_json` holds the specification), its store opened for writing, and
+a collector. States: `Idle -> Collecting -> Finalizing -> Ready`, or `Failed`.
+The finished collection stays readable through the host (`Status`) until the
+next one starts; its results are in its database either way.
+
+**Inert when unused.** The host is created with the session and holds nothing
+until a collection starts: no registry, no index, no database. Every hook of
+the session is `if FProfiler.Active then ...`, one test of a Boolean
+(`Session_WithoutACollection_StoresNothing`).
+
+### What a collector does with a module
+
+A module is **considered** (`TCoverageCollector.Consider`) at the first moment
+its code can be analysed:
+
+| moment | who calls |
+|---|---|
+| the start of the collection, for every module loaded then | `Start` |
+| the first module event of the process, for the main executable (it has no load event; a collection armed with the launch met it as "not loaded") | `ModuleLoaded` |
+| its load event, before `TLineProbeHost.ModuleLoaded` | `TDebugSession.HandleDllLoaded` |
+| its entry point, for a fixed-base image the loader had to move | `HandleModuleRelocated` |
+| a retry four times a second from `Pump`, for a module whose debug information was not ready, or that was armed without its second routine provider | `Tick` |
+
+Considering is, in order:
+
+1. **Ruled out before anything is parsed?** `TProfileScope.ModuleMayHoldScope`,
+   with the module's unit list from PACKAGEINFO when the scope could rule it
+   out by units (an include list of `module:` / `unit:` entries, or an exclude
+   list). Under the default scope no module is ruled out, as increment 3 found.
+2. **Its debug information, loaded synchronously** and quietly
+   (`TModuleSymbolLoader.LoadModuleSymbols(Module, Quiet)`): a collection asks
+   about every module that loads, the system's own included, and "No debug
+   info for module ..." is for a module somebody needed
+   (`ArmedWithTheLaunch_...`; with the notice left on, sixteen system libraries
+   were announced at a launch).
+3. **Its code map**, from `TLiveCodeAnalysis.TryGetCodeMap` — the map the
+   breakpoint path uses, now built with resolved source paths (below). No map:
+   the module is `Waiting` when the reason passes by itself, `NotMeasurable`
+   otherwise.
+4. **The records in scope** (`TProfileScope.Evaluate`), plus the records the
+   lists select that lie outside every routine range
+   (`TModuleScope.OutsideRoutines`, added for this). The scope does not count
+   those as in scope, and the collector does not decide about them either: it
+   asks the line probes for them, and the probes go only where the routine
+   analysis **confirms** a record. For these it confirms exactly the ones that
+   are code — on x64 the body of an anonymous method, whose entry only `.pdata`
+   knows — and leaves the ones that point at data. Without this an anonymous
+   method was never measured on x64
+   (`ArmedWithTheLaunch_...`: "line 259 (mark 29) is not measured").
+5. **A request to the line probes** (`TLineProbeHost.Arm`) for the addresses
+   not asked for before. A module that came back gets a request with no
+   address: that arms the standing request in the new mapping at once.
+6. **Registration in the store** (`TProfileStore.RegisterModule`) with the
+   records that carry a probe or carried one that fired
+   (`ICodePatchTarget.ArmedProbes` and the hits). That set, not "in scope", is
+   what the session counts: a confirmed record the engine left out (the
+   program's own `int 3`) could never be seen to run. Skipped when the module
+   is registered with exactly that many records already.
+
+A request the engine refuses as a whole is about the process, not the module:
+the collection fails, and nothing stays armed.
+
+**Results are kept by module name; a mapping is a name and a base.** The loader
+maps an image a second time in passing, and the unload of one mapping can
+arrive after the load of the next: at a launch of an executable built with
+runtime packages, `rtl290.bpl` was reported loaded at its preferred base,
+unloaded, loaded there again and loaded where it stays, and a lookup by name
+answered with the mapping that was gone ("no readable PE header" — the module
+stayed `waiting` for ever). So every event carries the base, an entry follows
+one mapping, a mapping that is armed and still there keeps the name, an unload
+of another mapping of the name is ignored, and the unload of the entry's own
+mapping looks for another that is still there. `FindModuleForProfiler` and
+`LookupModuleForLineProbes` both answer with the mapping loaded LAST when no
+base is given. Not reproducible on demand, so no test pins it; two different
+images of one file name in one process are measured as one module.
+
+### Resolved source paths
+
+The default scope ("every file that resolves under the source root") and the
+store's source identity both need `TCodeMapFile.ResolvedPath`, and the live
+code map was built without a resolver: the breakpoint path does not need one.
+`TSourceResolver` cannot fill it either — a name it does not find costs a walk
+of the whole source root, and a code map names every file of a module, the
+RTL's included.
+
+`TSourceTreeIndex` lists the directories once per debug session and answers
+every name from a dictionary, in the resolver's own order (the source root and
+one level below; the executable's directory, its parent and grandparent; each
+search path with two levels below; the source root to six levels, skipping
+`.git`, `__history` and `__recovery`), so a file is found where a stop would
+show it (`SourceTreeIndex_FindsEachFileWhereTheResolverFindsIt` compares the
+two name by name). `TLiveCodeAnalysis.PathResolver` is set to it when the first
+collection starts; setting it drops the maps built so far (what is known about
+relocation stays), and every map built afterwards carries resolved paths.
+Without a collection the property is nil and nothing lists a directory.
+
+### Hits, and how a collection ends
+
+Hits are read by module name from the line probes (`TLineProbeHost.Hits`) and
+written through the module's registration (`TProfileStore.AddHits`, idempotent
+within a run, so every write passes everything).
+
+- **Snapshot** (`TCoverageCollector.Snapshot`): `TProfilerHost.OpenResults`
+  calls it when a query names the session of the running collection, so a front
+  end always reads the database and still sees a live session. Nothing is
+  written when no module has a new hit.
+- **The end** (`Finish`), whatever causes it: the probes are taken away first
+  when the program goes on (`profile_stop`: `TLineProbeHost.Disarm`, threads
+  held), the last hits are written with a `final` segment, the run is closed
+  (`EndRun`; an exit code only when the program ended by itself; `run.note`
+  says how it ended), the session row becomes `Ready`, and the database is
+  closed. A store that cannot be written makes the collection `Failed`, never
+  an exception in the debug loop.
+
+| end | hook | hits read from |
+|---|---|---|
+| the program exits | `HandleTargetExited`, before `OnSessionExited` | the engine, which still answers |
+| `StopProfile` | the front end | the engine, after the probes are out |
+| detach, terminate, the session object going away | `Detach` / `Terminate`, after the engine restored its bytes and the line probes took the results over | the line probes' kept results |
+| the launch fails after the collection was armed | `Launch` / `Attach` | — (the session reads `Failed`) |
+
+A second collection in the same process starts with
+`ICodePatchTarget.ClearProbeHits`: the hits of the first are not its own, and
+the probes that fired for the first can be armed again
+(`ProfileStop_EndsTheCollection_AndASecondOneMeasuresFromThenOn`).
+
+### The MCP server
+
+`TMcpServer.DispatchToolsCall` delegates every `profile_*` / `coverage_*` name
+to `McpProfilerTools.CallProfilerTool`; the launch and attach handlers parse
+`profile` with `TryParseProfileArg`. Control tools answer JSON, query tools
+text (`SendToolText`). `initialize` answers `instructions`. The status and the
+snapshots carry `profile` (`CollectionToJson`).
+
+Found on the way, in the released server: the end of the input was never
+recognised. `TThreadedQueue<T>.PopItem` on a queue that was shut down and is
+empty answers `wrSignaled` with no item, not `wrAbandoned`; the loop took that
+for a message and turned without a pause for as long as the process lived. A
+server whose client had gone kept a core busy and its debuggee alive. The loop
+now ends there, and the session's destructor ends the debug session and the
+collection (`ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection`).
+
+### Cost
+
+Measured on the fixtures, 2026-11-28 (`profile_status`, `ms` per module; the
+adapter log for the rest):
+
+| | |
+|---|---|
+| `ProfilerSample.exe` x64, 590 records in scope: code map, scope, analysis, arming, store | 9 to 10 ms |
+| `launch_debuggee` to the entry stop, `ProfilerSample.exe`, with / without `profile` | about 120 ms either way |
+| `CoverageStartSample.exe` (built with runtime packages), with / without `profile` | 530 ms / 230 ms: the difference is `rtl290.bpl`, whose `.map` beside it in the RAD Studio `bin` directory is loaded and indexed (35 949 publics, no line record) |
+| every query tool on a session of 558 lines | 8 to 20 ms |
+
+Not measured: a host with a hundred packages (the question increment 3 left
+for this increment). Every module with a TD32, MAP or JDBG is loaded and mapped
+at its load event under the default scope, on the thread that dispatches debug
+events; the numbers of "Code patches", "Cost" say what a large module costs.
+
+### Limits
+
+- Stage 1: a line ran or did not; a hit reads `N+`.
+- Without a reference the total is the lines the measured modules hold
+  (increment 8).
+- A line the debugger's own call runs is not recorded; a line that ran before
+  a module's debug information was ready is not either (`Waiting`, `Partial`).
+- Hits reach the database at a query and at the end. A server that is killed
+  leaves the session `collecting` with what the last query wrote; the reports
+  show it as `abandoned` once the process that wrote it is gone
+  (`CoverageReport.StoredSessionState`).
+- The reference (`ProfileReference.Select`) does not take the records outside
+  every routine range that the collector now measures: with a scoped reference
+  an anonymous method's lines on x64 are lines "found only in measured
+  modules". To be aligned when the reference is wired (increment 8).
+- The source directories are listed once per debug session: a file created
+  later is not found by a later collection of the same session.
 
 ## Main loop
 

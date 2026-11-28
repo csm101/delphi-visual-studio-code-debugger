@@ -1041,6 +1041,66 @@ absurdly.
   called, by `X := F;`** when `X` has that type: `E2010 Incompatible types:
   'TCodeMapPathResolver' and 'Procedure'`. Write `X := F();`.
 
+## Coverage collections and the MCP front end
+
+- **`TThreadedQueue<T>.PopItem` never answers `wrAbandoned`.** On a queue that
+  was shut down and is empty it answers `wrSignaled` with NO item
+  (`System.Generics.Collections`). The MCP server's main loop waited for
+  `wrAbandoned` to learn that its input had ended, took the empty item for a
+  message, and turned without a pause for as long as the process lived: a
+  server whose client had gone kept a core busy and its debuggee alive, and
+  never finished a collection. Test for the nil item
+  (`ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection`).
+- **`TJSONNumber` is a `TJSONString`.** `Value is TJSONString` is True for `7`,
+  and `.Value` is `'7'`: an array "of strings" checked that way accepts
+  numbers, and a number passed for a scope entry became a unit called `7`.
+  Test `(Value is TJSONString) and not (Value is TJSONNumber)`
+  (`McpProfilerTools.IsJsonText`).
+- **`Format('%.1f')` writes the machine's decimal separator.** On the
+  development machine that is a comma (`9,6 ms` in the adapter log). Text an
+  agent or a test reads is formatted with `TFormatSettings.Invariant`
+  (`CoverageReport.pas`); a test that pins `90.3%` passes here only because of
+  it.
+- **A module name is not a mapping.** The loader maps an image a second time
+  in passing, and the unload of one mapping can arrive after the load of the
+  next: `rtl290.bpl`, at a launch of an executable built with runtime
+  packages, was listed twice, and a lookup by name answered with the mapping
+  that was gone. Anything that follows a module through its load events takes
+  the base from the event; a lookup by name alone takes the mapping loaded
+  LAST. It does not happen on every run, so a test that passes proves nothing
+  about it.
+- **An attach over MCP answers at the next stop, or when its 30 s wait runs
+  out.** `PerformAttach` arms a wait "for the initial attach-break", and the
+  engine consumes that break without reporting a stop
+  (`attach_to_process` on a program that just runs: 30 047 ms, then
+  `{"state":"running"}`). A test that attaches through the server needs a
+  fixture that stops by itself: `ProfilerSample -wait-debugger` raises a Delphi
+  exception a second after it sees the debugger, and under the default
+  exception filters that first-chance stop is what the attach answers with.
+- **`rtl290.bpl` has a `.map`.** The RAD Studio `bin` / `bin64` directories
+  hold a MAP beside every Embarcadero package (publics, no line numbers). A
+  session that asks about every module — a coverage collection under its
+  default scope — loads and indexes each of them: `rtl290.map` alone turned a
+  230 ms launch into a 530 ms one, and until its index is ready the module
+  reads `waiting` and `pending` is not 0.
+- **A line can read `2+` after one run.** The store adds one per RECORD that
+  ran, and a `while` or `for` line has two records (the entry and the back
+  edge). A test that expects `1+` of a loop header fails on a program that is
+  right; compare "ran or not", or pick a plain statement.
+- **Wait for `pending: 0` before a run whose first lines matter.** On a 32-bit
+  target the body of an anonymous method gets its probe only when the MAP that
+  names it is indexed; armed with the launch, the executable is `partial` for
+  the first milliseconds. A test that compares line for line polls
+  `profile_status` first (`CovWaitUntilArmed`).
+- **An executable that requires a package statically is built with `-LU`, and
+  the package's `.dcp` must be on the unit path.** `CoverageStartSample` is
+  built with `-LUrtl;CoverageStartPkg -U.\Win64\Debug`, the package before it
+  with `-LE` / `-LN` naming the same directory. A package build whose output
+  directories do not exist fails with F2039 and still leaves `.bpl`, `.dcp`,
+  `.map`, `.rsm` and `.drc` files in the SOURCE directory, where the other
+  bitness then finds the wrong `.dcp` (E2213 "Bad packaged unit format").
+  Delete them before building again.
+
 ## Already evaluated and rejected — do not re-walk
 
 - Container-aware `ParseUserTypeTable`; pointer-cursor sidecar decoder;

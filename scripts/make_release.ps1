@@ -179,9 +179,19 @@ else {
 
 # The tool count is read from the server's own schemas rather than kept in the
 # template, where it silently rots. It was already wrong once.
-$schemas = Get-Content (Join-Path $repo 'MCPDebugger\McpToolSchemas.pas') -Raw
-$toolCount = ([regex]::Matches($schemas, '"name"\s*:\s*"[a-z_]+"') |
-              ForEach-Object { $_.Value } | Sort-Object -Unique).Count
+# Every tool is one MakeTool('name', ...) in a *ToolSchemas.pas unit: the
+# debugging tools in McpToolSchemas.pas, the profiler and coverage tools in
+# McpProfilerToolSchemas.pas. (The dispatch in McpServer.pas, which this used
+# to count, no longer names the tools a family dispatches in a unit of its own.)
+$toolNames = Get-ChildItem (Join-Path $repo 'MCPDebugger') -Filter '*ToolSchemas.pas' | ForEach-Object {
+    [regex]::Matches((Get-Content $_.FullName -Raw), "MakeTool\('([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value }
+}
+$toolCount = ($toolNames | Sort-Object -Unique).Count
+if ($toolCount -eq 0) {
+    $schemas = Get-Content (Join-Path $repo 'MCPDebugger\McpToolSchemas.pas') -Raw
+    $toolCount = ([regex]::Matches($schemas, '"name"\s*:\s*"[a-z_]+"') |
+                  ForEach-Object { $_.Value } | Sort-Object -Unique).Count
+}
 if ($toolCount -eq 0) {
     $server = Get-Content (Join-Path $repo 'MCPDebugger\McpServer.pas') -Raw
     $toolCount = ([regex]::Matches($server, "Name = '([a-z_]+)'") |

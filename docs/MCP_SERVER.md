@@ -83,6 +83,14 @@ Marketplace release is out.
 unknown switches are ignored, so a client that passes its own arguments does not
 lose the server.
 
+**The server ends when its standard input ends**, which is how a stdio client
+goes away. It then ends its debug session as `stop_debugging` would (a launched
+debuggee is terminated, an attached one detached from) and finishes a running
+coverage collection, so the session on disk reads `ready`. Until 2026-11-28 it
+did not: the end of the input was taken for a message, and a server whose
+client had gone kept running, with a core busy and its debuggee alive
+(`ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection`).
+
 ## Register manually
 
 Stdio MCP server, no arguments. Either add a `.mcp.json` at your project root:
@@ -107,6 +115,11 @@ To attach to processes owned by another user or elevated targets, run the client
 (and thus the server) elevated so `SeDebugPrivilege` is available.
 
 ## Tool surface
+
+58 tools. `initialize` also answers an `instructions` string
+(`McpProfilerTools.SERVER_INSTRUCTIONS`): the debugging workflow and the
+coverage workflow in a paragraph, which a client hands to its model with the
+tool list, so the tool descriptions do not repeat it.
 
 ### Session & process
 - `launch_project` — **prefer this over `launch_debuggee` / `launch_from_config`
@@ -165,7 +178,12 @@ To attach to processes owned by another user or elevated targets, run the client
   "Exception rules" below.
 - `attach_to_process` — by `processId` or `processName`. An ambiguous name returns
   the candidate list instead of guessing; a different-architecture target is
-  rejected. `killOnDetach` (default false).
+  rejected. `killOnDetach` (default false). **The reply is the snapshot of the
+  next stop, and an attach reports no stop of its own**: the engine consumes the
+  attach break. On a program that just runs, the tool therefore answers when its
+  30 s wait runs out, with `state: running` (measured 2026-11-28: 30 047 ms);
+  the session is attached and usable all the same. The same holds for
+  `attach_to_project` and `attach_from_config`.
 - **Exception rules**, on every launch / attach tool above: `exceptionRules`
   (an inline array, same schema as the VS Code rule files) or
   `exceptionRulesFile` (the path of a JSON rules document — a bare array or an
@@ -196,11 +214,17 @@ To attach to processes owned by another user or elevated targets, run the client
   `unit`, `file`, `line`, `address`, `module`}], top first) and `dropped` (older
   entries discarded beyond 1000 between two calls). The same records appear as
   text in `get_debugger_output`, never in `get_debuggee_output`.
+- **A coverage collection**, on every launch / attach tool above: `profile`
+  (`{"mode":"coverage"}` plus optional `include`, `exclude`, `name`), armed
+  before the first instruction of the process. The call still stops at entry.
+  See "Coverage: which lines ran".
 - `detach_debugger` — leave the process running.
 - `terminate_debuggee` — kill it.
 - `stop_debugging` — detach an attached session, terminate a launched one.
 - `get_debug_session_status` — state + current location when stopped, plus
-  `stepIsolation` (`frozenPerStep`, `autoRelease`, `releaseMs`, `text`).
+  `stepIsolation` (`frozenPerStep`, `autoRelease`, `releaseMs`, `text`) and,
+  when a coverage collection was started in the session, `profile`
+  (`sessionId`, `mode`, `state`).
 - `set_step_isolation_release` — `enabled` (required), `releaseMs` (optional):
   the step-isolation deadlock detector for the rest of the session. A step
   keeps every other thread frozen; with auto-release ON (the default) they are
@@ -484,6 +508,192 @@ own header; `RawByteString` is raw bytes and is not trimmed).
   `get_variable`, `evaluate_expression` and `read_memory`.) A text format still
   halves what `read_memory` produces.
 
+### Coverage: which lines ran
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 7 — stage 1 of code coverage. An
+agent arms a collection, runs the program, and asks which source lines ran.
+
+- **One-shot probes.** Every line in scope carries a breakpoint byte that is
+  taken away at its first hit: the collection knows that a line ran, not how
+  often. Hits therefore read `1+` ("ran, at least once"; `2+` for a line with
+  two pieces of code that both ran), never a count. It is **line** coverage, not
+  branch or condition coverage.
+- **One collection per debug session**, one at a time. The debugger stays
+  usable while it runs: breakpoints, steps and evaluations work as without it.
+- **Results live in a database per session** (SQLite, `session.db`) under
+  `%LOCALAPPDATA%\DelphiWin64Debugger\sessions\<session id>\`, or under the
+  root `DELPHI_DEBUGGER_SESSIONS_ROOT` names. The query tools read that file,
+  never the collector: they work with no debug session at all, after the
+  program is gone, and from another server process. A session id is
+  `yyyyMMdd-HHmmss-<name or program>-coverage`.
+- **Nothing is read from the user's VS Code configuration.** What a collection
+  measures comes through the tool's arguments; a `profile` written into a
+  `launch.json` is ignored (`LaunchFromConfig_TakesTheProfileFromTheCall_NeverFromTheFile`).
+
+**Arming.** Every launch and attach tool takes an optional `profile` object;
+`profile_start` takes the same fields as its own arguments.
+
+| field | meaning |
+|---|---|
+| `mode` | `"coverage"` — the default, and the only mode yet. `sampling` and `instrumenting` are refused by name |
+| `include` | what to measure: `kind:pattern` entries with `*` and `?` — `unit:`, `file:`, `class:`, `routine:`, `module:`; an entry with no kind is a unit. Default: every source file that is found under the session's `sourceRoot` (the additional search paths are not part of it); without a `sourceRoot`, the main module |
+| `exclude` | entries of the same form to leave out; exclusion wins |
+| `name` | a name for the stored session; it goes into the session id |
+| `acceptBreakpointBytesLeftBehind` | required (`true`) to collect in a process attached with `killOnDetach` false — see below |
+
+A field the plan names for a later increment (`level`, `reference`,
+`exactCounts`, `intervalMs`, `appendTo`, `startPaused`) is refused by name, and
+so is an unknown one: nobody should believe a reference or a pause is in force.
+A malformed scope entry is refused naming every offender. A refused `profile`
+refuses the launch before a process exists.
+
+**When to arm.** What a collection sees depends on when it starts:
+
+| started | sees |
+|---|---|
+| `profile` on the launch tool | everything from the first instruction: the start-up of statically imported DLLs, every unit's `initialization`, the program. The launch still stops at entry |
+| `profile_start` at the entry stop | everything except the start-up of statically imported DLLs that are not packages (it ran before the entry point). The `initialization` sections of the executable and of statically required packages have not run yet and are seen |
+| `profile_start` later | from then on. A line that ran before has a probe and reads `0` |
+| `profile` on an attach tool, `profile_start` after an attach | from the attach on |
+
+**Attached processes.** With `killOnDetach` false Windows keeps the process
+alive if the debugger dies, and a debugger that died cannot take its breakpoint
+bytes back: the program would stop at its next unexecuted line. A collection
+there is refused — by the attach tool and by `profile_start`, before anything
+is armed or stored — until the request carries
+`acceptBreakpointBytesLeftBehind: true`. With `killOnDetach` true it needs no
+acceptance. A clean detach takes every probe back.
+
+**How a collection ends.** Each end writes the last hits, closes the run and
+releases the database; `profile_status` says which it was (`endedBy`).
+
+| end | what happens |
+|---|---|
+| the program exits | the run records its exit code |
+| `profile_stop` | the probes are taken out of the program (threads held), the program keeps running under the debugger; a later `profile_start` begins a new session that measures from then on |
+| `detach_debugger`, `terminate_debuggee`, `stop_debugging` | as the tool says; the run has no exit code |
+| the server ends (its client went away) | as `terminate_debuggee` / `detach_debugger` |
+
+A server that is killed leaves its session `collecting` on disk;
+`profile_sessions` shows it as `abandoned` once the process that wrote it is
+gone, with what a query had flushed before.
+
+**Control tools** (JSON):
+
+- `profile_start` — `mode`, `include`, `exclude`, `name`,
+  `acceptBreakpointBytesLeftBehind`. Starts a collection on the live session
+  (stopped or running). Returns the status.
+- `profile_stop` — ends the running collection. Returns the status, with
+  `lines`, `linesCovered`, `percent`.
+- `profile_status` — the collection of this debug session: `state`
+  (`collecting`, `ready`, `failed`; `idle` with `lastStoredSession` when none
+  was started), `sessionId`, `mode`, `armedAtLaunch`, `scope` (the rule that
+  decides it, in words), `database`, `probes` (line records that carry or
+  carried a probe: what the session counts), `hits` (of those, fired so far),
+  `armed` (probes in the program right now), `pending` (modules not fully armed
+  yet: wait for 0 before a run whose first lines matter on a 32-bit target),
+  `stops`, and `modules` — only the measured ones — each with `name`, `state`
+  (`armed`, `partial`, `waiting`, `refused`, `notLoaded`), `recordsInScope`,
+  `probes`, `hits`, `loads`, `ms`, `note`. `notMeasurable` names modules that
+  have debug information without a line table (`.rsm` / `.dcp` only);
+  `modulesWithNothingInScope` counts the rest. Once `ready`: `endedBy`,
+  `lines`, `linesCovered`, `percent`.
+
+`get_debug_session_status` and every snapshot (`get_compact_debug_snapshot`,
+the replies of the launch, attach and wait-class tools) carry
+`profile: {sessionId, mode, state}` when a collection was started in the
+session, so an agent that only debugs still learns one is running.
+
+**Query tools** (text tables; all take `sessionId` — an id, or a name only one
+session has; default: this debug session's collection, else the session this
+server created last, else the newest on disk). A query about the running
+collection first writes what was recorded so far, so results are readable while
+the program runs or is stopped.
+
+- `coverage_summary` — `by` (`module` | `unit` default | `file` | `class` |
+  `routine`), `sort` (`uncovered` default | `percent` | `hits` | `name`), `top`
+  (default 40, 0 = all), `filter` (a text the name contains, or a `*` / `?`
+  pattern for the whole name).
+- `coverage_uncovered` — `file`, `unit`, `routine` (narrow it), `top` (routines,
+  default 50). The lines that did not run, per routine, as ranges. Two
+  uncovered lines are one range unless a line that RAN lies between them;
+  comments and labels do not break a range.
+- `profile_annotate_source` — `sourceFile` (required: a name, a path or a path
+  suffix), `routine`, `onlyUncovered`, `context` (default 2). The file with the
+  hits beside each line.
+- `profile_report` — totals, runs, modules, the least covered units, notices,
+  and the path of the database.
+- `profile_sessions` — `max` (default 20). The stored sessions, newest first.
+
+Every table that states a percentage starts with the same three lines: the
+session, **what the total is the total of**, and how to read the hits.
+
+```
+session=20261128-191721-at_launch-coverage mode=Coverage state=ready runs=1 name="at launch"
+total = lines with code in scope found in the measured modules (no reference: code that no measured module links is not in the total)
+hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage
+   lines  covered       %    calls  routine  (by routine, by name)
+       3        3  100.0%       1+  CoverageStartLib.Coveragestartlib
+       3        3  100.0%       1+  CoverageStartLib.LibAnswer
+       5        4   80.0%       1+  CoverageStartPkgUnit.PkgUnitValue
+      31       28   90.3%           TOTAL (session)
+```
+
+The `TOTAL (session)` row is the session's own total, not the sum of the rows
+shown (a line belongs to every unit or class one of its instantiations is in,
+and `top` / `filter` cut rows). `calls` appears for `by: routine` only.
+
+```
+uncovered: 3 line(s) in 3 routine(s), of 10 routine(s) with 31 line(s) of code in the whole session
+ uncov  lines  first  routine: lines that did not run
+C:\src\CoverageStartSample.dpr
+     1      5     48  Coveragestartsample: 51
+C:\src\CoverageStartUnit.pas
+     1      5     20  ExeUnitValue: 23
+```
+
+```
+C:\src\CoverageStartPkgUnit.pas  session=20261128-191721-at_launch-coverage state=ready
+hits: "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no code. 6 of 7 line(s) with code ran (85.7%)
+  line   hits  source
+    18         function PkgUnitValue: Integer;
+    19     1+  begin
+    20     1+    Result := GPkgInit;                         // {BP:CS_PKG_FUNC}
+    21     1+    if Result = MaxInt then
+    22      0      Result := 0;                              // {BP:CS_PKG_NEVER}
+    23     1+  end;
+```
+
+A narrowed listing (`routine`, `onlyUncovered`) prints `...` where it skips
+lines. When the file changed on disk since the session recorded it, a `note:`
+line says so; when the source is not on this machine only the lines with code
+are listed.
+
+What is measured, and what is not:
+
+- A line is measured when its line record is **confirmed as the first byte of
+  an instruction** by the routine analysis. Records that are not (a unit's
+  final `end.` pointing at data, a record in the middle of an instruction) get
+  no probe and are no line of the session: they are neither covered nor
+  uncovered. `recordsInScope` minus `probes` in `profile_status` is how many.
+- The body of an anonymous method is measured on both bitnesses; on x64 it has
+  no routine of its own in the debug information and is listed under
+  `(outside routines)`.
+- Without a reference (increment 8) the total is the lines the measured modules
+  hold: a unit no measured module links, and a routine the linker dropped, do
+  not exist for it. The second header line says so in every table.
+- A module without TD32, MAP or JDBG line records cannot be measured;
+  `profile_status` names it under `notMeasurable` when it has other debug
+  information.
+- A line the debugger itself runs (an evaluation, a breakpoint condition) is
+  not recorded: its probe is put back when the call ends.
+- Two different images of the same file name in one process are measured as
+  one module.
+- Not built yet (increment 8): `profile_run` / `profile_wait`,
+  `profile_snapshot`, `profile_pause` / `profile_resume`, `profile_clear`,
+  `appendTo` (several runs in one session), `coverage_reference` and the
+  `reference` field, `coverage_diff`, archives, rename and delete of a session.
+
 No raw DAP identifiers cross the boundary: frames carry a semantic `index`,
 breakpoints a `file|line` id, variables a formatted value.
 
@@ -496,6 +706,20 @@ breakpoints a `file|line` id, variables a formatted value.
 5. `get_call_stack`, `get_locals`, `evaluate_expression`.
 6. `step_over` / `step_into` / `continue_and_wait` to progress.
 7. `terminate_debuggee` (launched) or `detach_debugger` (attached).
+
+Coverage:
+
+1. `launch_debuggee { program, sourceRoot, profile: {"mode":"coverage"} }` →
+   stops at entry with every line in scope armed (or `profile_start` on a live
+   session, to measure from then on).
+2. `continue_and_wait` until `state` is `exited` — or drive the program and
+   call `profile_stop` while it runs.
+3. `coverage_summary` → which units are least covered; `coverage_uncovered
+   { unit }` → the line ranges a test still has to reach;
+   `profile_annotate_source { sourceFile, routine }` → the source with `1+` /
+   `0` beside each line.
+4. `profile_report` for the overview and the path of the database;
+   `profile_sessions` for the earlier ones.
 
 ## Current limitations (Phase A)
 

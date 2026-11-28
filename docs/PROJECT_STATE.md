@@ -804,10 +804,13 @@ no longer open dialogs: they write their failures instead (`CLAUDE.md`).
 Increment 6 is done: the results store (`ProfileStore.pas`, SQLite through
 `winsqlite3.dll`, schema shared with the reference profiler), the session
 registry, accumulation of several runs and processes into one session, and
-the reference project read from its binaries. Suite on the branch: 1593 found
-/ 1589 pass / 0 fail / 4 ignored. Next: increment 7, coverage stage 1 over
-MCP. In parallel: the sampling walkers (increment 12) and the open defects of
-the released engine for 0.9.4.
+the reference project read from its binaries. Increment 7 is done: coverage
+stage 1 over MCP, eight new tools (58 in all), a collection armed with a
+launch or attach (`profile`) or started on a live session, text-table answers.
+Suite on the branch: 1613 found / 1609 pass / 0 fail / 4 ignored. Next:
+increment 8, the collection lifecycle (`profile_run`, `appendTo`, reference).
+In parallel: the sampling walkers (increment 12) and the open defects of the
+released engine for 0.9.4.
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

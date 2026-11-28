@@ -30,7 +30,7 @@ uses
   DelphiRtti, DelphiValueReaders, ExprEval, WinDebuggerBase, WinDebuggerX86,
   SourceResolver, SafeCallPolicy,
   VariableExpander, BreakpointEval, ExceptionRules, ValueEncoders, DapProtocol,
-  LiveCodeAnalysis, ZydisDisassembler, CodePatchMap, LineProbes;
+  LiveCodeAnalysis, ZydisDisassembler, CodePatchMap, LineProbes, ProfilerHost, CoverageCollector;
 
 const
   // Frame index meaning "the caller has no opinion -- use the session's default
@@ -119,6 +119,12 @@ type
     // never consulted beyond a count, until a caller asks for probes.
     FLineProbes: TLineProbeHost;
     FLastProbeRetry: UInt64;      // GetTickCount64 of the last RetryWaitingLineProbes
+    // The profiler of this session (ProfilerHost.pas): one collection at a
+    // time, on top of the line probes above. While none runs, every hook the
+    // session gives it is one test of FProfiler.Active and nothing else.
+    FProfiler: TProfilerHost;
+    // An attached process that ends with the session (Attach's KillOnDetach).
+    FKillOnDetach: Boolean;
 
     // Data breakpoints (watchpoints; increment 4 of docs/DATA_BREAKPOINTS_PLAN.md).
     // Unlike source breakpoints there is no per-file grouping -- SetDataBreakpoints
@@ -402,6 +408,19 @@ type
     procedure ArmLineProbesAtEntryPoint(Base: UInt64);
     procedure RetryWaitingLineProbes;
     procedure KeepLineProbeResults;
+    // The profiler's view of a loaded module, by name and load address (0: the
+    // mapping of that name loaded last); with LoadSymbols its debug information
+    // is loaded synchronously first (as for line probes).
+    function  FindModuleForProfiler(const ModuleName: string; Base: UInt64; LoadSymbols: Boolean;
+                out Module: TSessionModule): Boolean;
+    // What the profiler has to know about the process, told before it exists;
+    // and the collection a launch or attach asks for, started then, so that
+    // the first instruction of the process is already measured.
+    procedure TellProfilerAboutTheProcess(const ProgramArgs, SourceRoot: string;
+                const ExtraSourcePaths: TArray<string>);
+    procedure StartProfileOfTheLaunch(const Spec: TProfileSpec);
+    // The engine is gone (detach or kill): a running collection ends.
+    procedure EndProfileWithTheEngine;
     // Address breakpoints (docs/DISASSEMBLY_PLAN.md increment 5). Identity is
     // (ModuleName, Rva), resolved from the caller's absolute address at SET
     // time against GetModules -- never a bare VA, which is meaningless across
@@ -748,6 +767,22 @@ type
     /// recorded (LineProbes.pas). To be used on the thread that calls
     /// <c>Pump</c>. The session owns it.</summary>
     property LineProbes:     TLineProbeHost read FLineProbes;
+    /// <summary>The profiler of this session: its one collection (coverage),
+    /// and the stored sessions a query reads (ProfilerHost.pas). A front end
+    /// starts a collection on the live session with <c>StartProfile</c>, or
+    /// before the process exists with <c>TLaunchOptions.Profile</c>. To be
+    /// used on the thread that calls <c>Pump</c>. The session owns it.</summary>
+    property Profiler:       TProfilerHost read FProfiler;
+    /// <summary>Starts a collection on the live session: "from now on".</summary>
+    /// <param name="Spec">What to collect.</param>
+    /// <param name="Error">Why it was refused.</param>
+    /// <returns>False when there is no live process, a collection is running
+    /// already, or the specification is refused; nothing is armed then.</returns>
+    function StartProfile(const Spec: TProfileSpec; out Error: string): Boolean;
+    /// <summary>Stops the running collection and writes its results; the
+    /// debug session goes on.</summary>
+    /// <param name="Error">Why there was nothing to stop.</param>
+    function StopProfile(out Error: string): Boolean;
     property Rtti:           TDelphiRtti      read FRtti;
     property SourceResolver: TSourceResolver  read FResolver;
     // Lazily create (if the process handle is available) and return the RTTI
@@ -892,6 +927,26 @@ begin
     begin
       DapLog(Text);
     end;
+  var ProfilerEnvironment := Default(TCollectorEnvironment);
+  ProfilerEnvironment.LineProbes := FLineProbes;
+  ProfilerEnvironment.Analysis   := FCodeAnalysis;
+  ProfilerEnvironment.Engine :=
+    function: ICodePatchTarget
+    begin
+      Result := LineProbeEngine;
+    end;
+  ProfilerEnvironment.FindModule := FindModuleForProfiler;
+  ProfilerEnvironment.Modules :=
+    function: TArray<TSessionModule>
+    begin
+      Result := GetModules;
+    end;
+  ProfilerEnvironment.Log :=
+    procedure(const Text: string)
+    begin
+      DapLog(Text);
+    end;
+  FProfiler := TProfilerHost.Create(ProfilerEnvironment);
   FDataBreakpoints := TList<TSessionDataBreakpoint>.Create;
   FDebuggeeOutput := TList<string>.Create;
   FDebuggerOutput := TList<string>.Create;
@@ -938,6 +993,7 @@ begin
                ': ' + E.Message);
     end;
   FDebugger := nil;  // release the IDebugTarget refcount (engine teardown)
+  FreeAndNil(FProfiler);     // before the line probes and the analysis it drives
   FreeAndNil(FLineProbes);   // before the analysis it asks
   FreeAndNil(FCodeAnalysis);
   FReaders.Free;
@@ -1134,6 +1190,13 @@ begin
     raise Exception.Create('A debug session is already active');
   if not FileExists(Opts.ExePath) then
     raise Exception.CreateFmt('Program not found: %s', [Opts.ExePath]);
+  // A collection that cannot be collected refuses the launch before anything
+  // exists: a process started without the measurement it was started for
+  // would have to be thrown away.
+  var ProfileError: string;
+  if Opts.Profile.Requested and
+     not TProfilerHost.ValidateSpec(Opts.Profile, Opts.SourceRoot, ProfileError) then
+    raise Exception.Create('The profile of the launch was refused: ' + ProfileError);
 
   SetState(dsLaunching);
   FStartedByAttach := False;
@@ -1155,6 +1218,9 @@ begin
     Opts.DelphiClassFilter, Opts.ExceptionRules);
   if Opts.StepIsolationSet then
     FDebugger.SetStepIsolation(Opts.StepIsolationReleaseMs);
+  FKillOnDetach := True;
+  TellProfilerAboutTheProcess(Opts.Args, Opts.SourceRoot, Opts.ExtraSourcePaths);
+  StartProfileOfTheLaunch(Opts.Profile);
 
   var CmdLine := '"' + FExePath + '"';
   if Opts.Args <> '' then
@@ -1168,6 +1234,7 @@ begin
     FDebugger.Launch(CmdLine, Opts.StopAtEntry, CaptureStdio);
   except
     on E: Exception do begin
+      FProfiler.LaunchFailed(E.Message);
       FDebugger := nil;
       SetState(dsNone);
       raise Exception.CreateFmt('Cannot start "%s": %s', [FExePath, E.Message]);
@@ -1186,6 +1253,14 @@ begin
     raise Exception.Create('A debug session is already active');
   if Opts.ProgramPath = '' then
     raise Exception.Create('Attach requires a resolved program path');
+  var ProfileError := '';
+  if Opts.Profile.Requested then begin
+    ProfileError := TProfilerHost.AttachRefusal(Opts.Profile, True, KillOnDetach);
+    if ProfileError = '' then
+      TProfilerHost.ValidateSpec(Opts.Profile, Opts.SourceRoot, ProfileError);
+    if ProfileError <> '' then
+      raise Exception.Create('The profile of the attach was refused: ' + ProfileError);
+  end;
 
   SetState(dsAttaching);
   FStartedByAttach := True;
@@ -1206,10 +1281,14 @@ begin
     Opts.DelphiClassFilter, Opts.ExceptionRules);
   if Opts.StepIsolationSet then
     FDebugger.SetStepIsolation(Opts.StepIsolationReleaseMs);
+  FKillOnDetach := KillOnDetach;
+  TellProfilerAboutTheProcess('', Opts.SourceRoot, Opts.ExtraSourcePaths);
+  StartProfileOfTheLaunch(Opts.Profile);
   try
     FDebugger.Attach(Pid, KillOnDetach);
   except
     on E: Exception do begin
+      FProfiler.LaunchFailed(E.Message);
       FDebugger := nil;
       SetState(dsNone);
       raise Exception.CreateFmt('Cannot attach to PID %d: %s', [Pid, E.Message]);
@@ -1230,6 +1309,7 @@ begin
   FDebugger.Terminate;
   KeepLineProbeResults;
   FDebugger := nil;
+  EndProfileWithTheEngine;
   SetState(dsDetached);
   ReleaseSymbolProviders;   // unlock the target's symbol files (F17)
 end;
@@ -1240,6 +1320,7 @@ begin
     FDebugger.Terminate;
   KeepLineProbeResults;
   FDebugger := nil;
+  EndProfileWithTheEngine;
   SetState(dsTerminated);
   ReleaseSymbolProviders;   // unlock the target's symbol files (F17)
 end;
@@ -1276,6 +1357,8 @@ begin
   PublishPrefetchedSymbols;
   RejudgeBreakpointsOfModulesThatBecameReady;
   RetryWaitingLineProbes;
+  if FProfiler.Active then
+    FProfiler.Pump;
 end;
 
 procedure TDebugSession.RejudgeBreakpointsOfModulesThatBecameReady;
@@ -1315,6 +1398,9 @@ begin
     RepostBreakpoints;
   // The first moment the module's code can be analysed, and none of it has
   // run: the probes a request asked for in it go in here.
+  // A collection first: it decides WHICH records of the module are asked for.
+  if FProfiler.Active then
+    FProfiler.ModuleRelocated;
   ArmLineProbesAtEntryPoint(Base);
 end;
 
@@ -1335,7 +1421,13 @@ begin
     Base := FDebugger.ImageBase;
     Exit(Base <> 0);
   end;
-  for var Module in FLoader.Modules do begin
+  // The mapping of that name that was loaded LAST: where two are listed -- the
+  // loader maps an image at its preferred base, and again where it stays, and
+  // the unload of the first can arrive after the load of the second -- the
+  // older one is the one that is going. (The coverage collector picks the same
+  // one: FindModuleForProfiler.)
+  for var I := FLoader.Modules.Count - 1 downto 0 do begin
+    var Module := FLoader.Modules[I];
     if (Module.Base = 0) or not SameText(Module.Name, ModuleName) then
       Continue;
     // Synchronously: the probes have to be in before the module's code runs,
@@ -1409,6 +1501,55 @@ begin
     on E: Exception do
       DapLog('line probes: taking the results over raised ' + E.ClassName + ': ' + E.Message);
   end;
+end;
+
+procedure TDebugSession.TellProfilerAboutTheProcess(const ProgramArgs, SourceRoot: string;
+  const ExtraSourcePaths: TArray<string>);
+begin
+  var Facts := Default(TProfilerSessionFacts);
+  Facts.ProgramPath      := FExePath;
+  Facts.Arguments        := ProgramArgs;
+  Facts.SourceRoot       := SourceRoot;
+  Facts.ExtraSourcePaths := ExtraSourcePaths;
+  Facts.Attached         := FStartedByAttach;
+  Facts.KillOnDetach     := FKillOnDetach;
+  FProfiler.SessionStarting(Facts);
+end;
+
+procedure TDebugSession.StartProfileOfTheLaunch(const Spec: TProfileSpec);
+// Runs after the engine object exists and before the process does: the
+// collector's requests stand, and every module is armed at its load event --
+// the executable at the first one, before any of its code has run.
+begin
+  if not Spec.Requested then
+    Exit;
+  var Error: string;
+  if FProfiler.Start(Spec, True, Error) then
+    Exit;
+  FDebugger := nil;
+  SetState(dsNone);
+  raise Exception.Create('The profile was refused: ' + Error);
+end;
+
+procedure TDebugSession.EndProfileWithTheEngine;
+begin
+  if FProfiler.Active then
+    FProfiler.EngineGone(FStartedByAttach and not FKillOnDetach);
+end;
+
+function TDebugSession.StartProfile(const Spec: TProfileSpec; out Error: string): Boolean;
+begin
+  if (FDebugger = nil) or not (FState in [dsRunning, dsStopped]) or FDebugger.HasExited then begin
+    Error := 'No live debuggee. Launch or attach first; to measure a program from its first instruction, ' +
+      'pass the collection as the profile of the launch.';
+    Exit(False);
+  end;
+  Result := FProfiler.Start(Spec, False, Error);
+end;
+
+function TDebugSession.StopProfile(out Error: string): Boolean;
+begin
+  Result := FProfiler.Stop(Error);
 end;
 
 procedure TDebugSession.HandleProvidersPublished(Module: TModuleSymbols);
@@ -2498,6 +2639,8 @@ begin
   FExpander.Reset;             // expansion handles are valid only within a stop
   FStoppedOnException := Reason = srException;
   FStopReason := Reason;
+  if FProfiler.Active then
+    FProfiler.StopReported;
   // Only a breakpoint stop can carry one, and HandleBpHit assigns it (empty or
   // not) on every breakpoint it decides. Clearing here stops one leaking into the
   // next step or exception stop.
@@ -2558,6 +2701,11 @@ procedure TDebugSession.HandleTargetExited(ExitCode: Integer);
 begin
   SetState(dsExited);
   Inc(FStopGeneration);
+  // Before anybody is told: a front end that reacts to the exit reads the
+  // results of the collection from its database. The engine still answers for
+  // the hits it recorded.
+  if FProfiler.Active then
+    FProfiler.ProcessExited(ExitCode);
   if Assigned(FOnExited) then
     FOnExited(ExitCode);
   // Nothing of the process is left to analyse, and the maps below share their
@@ -3132,6 +3280,10 @@ begin
   // analysed yet; its request waits for HandleModuleRelocated.) The same call
   // arms the main executable when it was asked for before the process
   // existed: the first module event is the first moment its bytes can be read.
+  // A running collection goes first: it works out which records of the module
+  // are in its scope and asks the line probes for exactly those.
+  if FProfiler.Active then
+    FProfiler.ModuleLoaded(Name, Base);
   ArmLineProbesAtModuleLoad(Name);
 
   // Everything else goes to the background prefetcher. This is the WHEN fix: a
@@ -3233,6 +3385,10 @@ begin
   FCodeAnalysis.ModuleUnloaded(Base);
   FLineProbes.ModuleUnloaded(Name);
   FLoader.RemoveModuleRecord(Name, Base);
+  // After the record is gone: the collector looks for another mapping of the
+  // same name that is still there.
+  if FProfiler.Active then
+    FProfiler.ModuleUnloaded(Name, Base);
   // The engine has already unplanted any breakpoint (of either kind) whose VA
   // fell in this module's range (TWinDebugger.HandleUnloadDll, VA-range based,
   // kind-agnostic). An address breakpoint's IDENTITY survives regardless --
@@ -3461,6 +3617,45 @@ begin
     Rec.Formats := FormatsOf(M);
     Result := Result + [Rec];
   end;
+end;
+
+function TDebugSession.FindModuleForProfiler(const ModuleName: string; Base: UInt64; LoadSymbols: Boolean;
+  out Module: TSessionModule): Boolean;
+begin
+  Module := Default(TSessionModule);
+  if (FDebugger = nil) or (FLoader = nil) then
+    Exit(False);
+  if SameText(ModuleName, ExtractFileName(FExePath)) and ((Base = 0) or (Base = FDebugger.ImageBase)) then begin
+    Module.IsMain  := True;
+    Module.Path    := FExePath;
+    Module.Name    := LowerCase(ExtractFileName(FExePath));
+    Module.Base    := FDebugger.ImageBase;
+    Module.Size    := FLoader.MainImageSize;
+    Module.Symbols := FLoader.MainSymbolAvailability;
+    Module.Formats := FLoader.MainSymbolFormats;
+    Exit(Module.Base <> 0);
+  end;
+  // Newest first: the loader maps an image a second time in passing, and the
+  // mapping that stays is not always the first one its events reported.
+  for var I := FLoader.Modules.Count - 1 downto 0 do begin
+    var M := FLoader.Modules[I];
+    if (M.Base = 0) or not SameText(M.Name, ModuleName) then
+      Continue;
+    if (Base <> 0) and (M.Base <> Base) then
+      Continue;
+    // Synchronously, for the reason LookupModuleForLineProbes gives: the
+    // probes have to be in before the module's code runs.
+    if LoadSymbols then
+      FLoader.LoadModuleSymbols(M, True);
+    Module.Name    := M.Name;
+    Module.Path    := M.FullPath;
+    Module.Base    := M.Base;
+    Module.Size    := M.ImageSize;
+    Module.Symbols := M.SymbolAvailability;
+    Module.Formats := FormatsOf(M);
+    Exit(True);
+  end;
+  Result := False;
 end;
 
 // Every source file the loaded debug info can name, grouped by owning module.

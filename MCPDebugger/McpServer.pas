@@ -135,6 +135,12 @@ type
 
     // Tool-result envelopes.
     procedure SendToolJson(const IdJson: string; Payload: TJSONValue);
+    // A text answer: the tables of the query tools, which are not JSON.
+    procedure SendToolText(const IdJson, Text: string);
+    // The session status / the compact snapshot, with the collection of the
+    // session named in it (`profile`: sessionId, mode, state) when there is one.
+    function  StatusJson: TJSONObject;
+    function  SnapshotJson: TJSONObject;
     procedure SendToolError(const IdJson, Msg: string);
     procedure SendSnapshotResult(const IdJson: string);
   public
@@ -154,7 +160,7 @@ procedure RunMcpServer;
 implementation
 
 uses
-  System.IOUtils, McpToolSchemas, McpJson, LaunchConfig, DdkTarget,
+  System.IOUtils, McpToolSchemas, McpJson, LaunchConfig, DdkTarget, McpProfilerTools, ProfilerHost,
   Disassembler, ZydisDisassembler, DelphiValueReaders;
 
 var
@@ -295,6 +301,34 @@ begin
   FIO.SendResult(IdJson, ResultObj);
 end;
 
+procedure TMcpServer.SendToolText(const IdJson, Text: string);
+begin
+  var ResultObj := TJSONObject.Create;
+  var Content := TJSONArray.Create;
+  var Item := TJSONObject.Create;
+  Item.AddPair('type', 'text');
+  Item.AddPair('text', Text);
+  Content.Add(Item);
+  ResultObj.AddPair('content', Content);
+  FIO.SendResult(IdJson, ResultObj);
+end;
+
+function TMcpServer.StatusJson: TJSONObject;
+begin
+  Result := McpJson.StatusToJson(FSession);
+  var Collection := McpProfilerTools.CollectionToJson(FSession);
+  if Collection <> nil then
+    Result.AddPair('profile', Collection);
+end;
+
+function TMcpServer.SnapshotJson: TJSONObject;
+begin
+  Result := McpJson.SnapshotToJson(FSession.Snapshot);
+  var Collection := McpProfilerTools.CollectionToJson(FSession);
+  if Collection <> nil then
+    Result.AddPair('profile', Collection);
+end;
+
 procedure TMcpServer.SendToolError(const IdJson, Msg: string);
 begin
   var ResultObj := TJSONObject.Create;
@@ -310,7 +344,7 @@ end;
 
 procedure TMcpServer.SendSnapshotResult(const IdJson: string);
 begin
-  var Snapshot := McpJson.SnapshotToJson(FSession.Snapshot);
+  var Snapshot := SnapshotJson;
   if FWait.Extra <> nil then begin
     for var Pair in FWait.Extra do
       Snapshot.AddPair(Pair.JsonString.Value, Pair.JsonValue.Clone as TJSONValue);
@@ -575,6 +609,10 @@ begin
     SendToolError(IdJson, Err);
     Exit;
   end;
+  if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
   // Same rule as launch_debuggee: always park at entry, so breakpoints can be
   // set before any user code runs (stopAtEntry is accepted, never honoured as false).
@@ -616,6 +654,10 @@ begin
     SendToolError(IdJson, Err);
     Exit;
   end;
+  if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
   // A pid disambiguates several running instances; otherwise the name goes
   // through the same single-instance / candidate-list rule attach_to_process has.
@@ -653,6 +695,9 @@ begin
   Info.AddPair('name', 'delphi-win64-debugger');
   Info.AddPair('version', '0.1.0');
   R.AddPair('serverInfo', Info);
+  // The workflows, told once: a client hands this text to its model with the
+  // tool list, so the descriptions need not repeat it.
+  R.AddPair('instructions', McpProfilerTools.SERVER_INSTRUCTIONS);
   FIO.SendResult(IdJson, R);
 end;
 
@@ -705,6 +750,15 @@ begin
   end;
   if Opts.ProgramPath = '' then
     Opts.ProgramPath := Info.ExePath;
+  // Refused here, in the words of the tool: the session would refuse it too,
+  // as an exception.
+  if Opts.Profile.Requested then begin
+    var Refusal := TProfilerHost.AttachRefusal(Opts.Profile, True, KillOnDetach);
+    if Refusal <> '' then begin
+      Refuse(Refusal);
+      Exit;
+    end;
+  end;
   FSession.Attach(Pid, KillOnDetach, Opts);
   ArmWait(IdJson, 30000, Extra);  // wait for the initial attach-break
 end;
@@ -756,7 +810,7 @@ var
   begin
     if not (Stopped or FSession.HasExited) then
       Exit(False);
-    SendToolJson(IdJson, McpJson.SnapshotToJson(FSession.Snapshot));
+    SendToolJson(IdJson, SnapshotJson);
     Result := True;
   end;
   // An optional integer argument: Default when absent (or null), otherwise an
@@ -862,6 +916,10 @@ begin
         SendToolError(IdJson, Err);
         Exit;
       end;
+      if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+        SendToolError(IdJson, Err);
+        Exit;
+      end;
       Opts.StepIsolationSet := StepIsolationArg(Opts.StepIsolationReleaseMs);
       // Always stop at entry so breakpoints can be set BEFORE any user code runs.
       // Without this the Run loop would pump past the entry point (and any not-yet-
@@ -889,6 +947,12 @@ begin
       end;
       if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
            Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
+        SendToolError(IdJson, Err);
+        Exit;
+      end;
+      // The collection is the agent's, as the exception rules are: it comes from
+      // the call, never from the configuration file.
+      if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
         SendToolError(IdJson, Err);
         Exit;
       end;
@@ -924,6 +988,10 @@ begin
         SendToolError(IdJson, Err);
         Exit;
       end;
+      if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+        SendToolError(IdJson, Err);
+        Exit;
+      end;
       PerformAttach(IdJson, Cardinal(ArgInt('processId', 0)), ArgStr('processName'),
         ArgBool('killOnDetach'), Opts);
       Exit;
@@ -947,6 +1015,10 @@ begin
         SendToolError(IdJson, Err);
         Exit;
       end;
+      if not McpProfilerTools.TryParseProfileArg(Args, Opts.Profile, Err) then begin
+        SendToolError(IdJson, Err);
+        Exit;
+      end;
       PerformAttach(IdJson, Pid, PName, ArgBool('killOnDetach'), Opts);
       Exit;
     end;
@@ -965,21 +1037,21 @@ begin
     // ---- lifecycle ----
     if Name = 'detach_debugger' then begin
       FSession.Detach;
-      SendToolJson(IdJson, McpJson.StatusToJson(FSession));
+      SendToolJson(IdJson, StatusJson);
       Exit;
     end;
     if Name = 'terminate_debuggee' then begin
       FSession.Terminate;
-      SendToolJson(IdJson, McpJson.StatusToJson(FSession));
+      SendToolJson(IdJson, StatusJson);
       Exit;
     end;
     if Name = 'stop_debugging' then begin
       FSession.StopDebugging;
-      SendToolJson(IdJson, McpJson.StatusToJson(FSession));
+      SendToolJson(IdJson, StatusJson);
       Exit;
     end;
     if Name = 'get_debug_session_status' then begin
-      SendToolJson(IdJson, McpJson.StatusToJson(FSession));
+      SendToolJson(IdJson, StatusJson);
       Exit;
     end;
 
@@ -1247,7 +1319,7 @@ begin
       if not FSession.SetExceptionFilters(ArgStrArray('filters'), ArgStr('delphiExceptionClasses')) then
         SendToolError(IdJson, 'No active debuggee. Launch or attach first.')
       else
-        SendToolJson(IdJson, McpJson.StatusToJson(FSession));
+        SendToolJson(IdJson, StatusJson);
       Exit;
     end;
     if Name = 'set_exception_rules' then begin
@@ -1429,6 +1501,18 @@ begin
     if Name = 'disassemble' then begin
       HandleDisassemble(IdJson, ArgStr('address'), ArgInt('frameIndex', 0),
         Cardinal(ArgInt('threadId', 0)), ArgInt('count', 10), ArgInt('before', 0));
+      Exit;
+    end;
+
+    // ---- profiler and coverage (McpProfilerTools.pas) ----
+    if McpProfilerTools.IsProfilerTool(Name) then begin
+      var Reply := McpProfilerTools.CallProfilerTool(FSession, Name, Args);
+      if Reply.IsError then
+        SendToolError(IdJson, Reply.Text)
+      else if Reply.Json <> nil then
+        SendToolJson(IdJson, Reply.Json)
+      else
+        SendToolText(IdJson, Reply.Text);
       Exit;
     end;
 
@@ -1919,6 +2003,16 @@ begin
 
       var Msg: TJSONObject;
       var PopRes := MsgQueue.PopItem(Msg);
+      // The end of the input. A queue that was shut down and is empty answers
+      // wrSignaled with NO item, never wrAbandoned (System.Generics.Collections,
+      // TThreadedQueue<T>.PopItem), so that is what the end looks like. Taken
+      // for a message it made this loop turn without a pause for as long as the
+      // process lived: a server whose client had gone never ended, kept a core
+      // busy, kept its debuggee, and never wrote the results of a collection.
+      if (PopRes = wrSignaled) and (Msg = nil) then begin
+        FQuit := True;
+        Break;
+      end;
       if PopRes = wrSignaled then begin
         try
           ProcessRpc(Msg);

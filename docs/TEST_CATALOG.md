@@ -2943,6 +2943,203 @@ Live:
       store's hits say what the program's record says (more than 20 lines
       compared).
 
+## AH. Coverage, stage 1, over MCP: which lines ran (PROFILER_COVERAGE_PLAN.md increment 7)
+
+Two fixtures. `DebuggerTests\McpE2ETests.pas`, `TMcpCoverageTests`: end to end
+through a real `DelphiDebuggerMcp.exe`, the way an agent drives it.
+`DebuggerTests\CoverageCollectorTests.pas`, `TCoverageCollectorTests`: the
+collector through `TDebugSession` alone, the source index, and the report text
+over a store filled from a binary on disk. Every test has a sessions root of
+its own (`DELPHI_DEBUGGER_SESSIONS_ROOT` in a scratch directory); the user's is
+never touched. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Coverage
+collector"; the tools in `MCP_SERVER.md`, "Coverage: which lines ran". Tests
+that cover both bitnesses collect their failures.
+
+The oracle is the program wherever there is one. `ProfilerSample` keeps its own
+record of which marked lines ran and folds every mark into a number it writes
+out; the tools must agree with the record line for line — the lines that ran
+AND the ones that did not — and the number must equal that of a run nobody
+debugged. `CoverageStartSample` (new: an executable built with runtime
+packages, `CoverageStartPkg.bpl` statically required, `CoverageStartLib.dll`
+statically imported) checks its own sum and ends with exit code 3 when a
+start-up line ran twice or not at all.
+
+Through the MCP server:
+
+- [x] **The tool list, the `profile` option, the workflow, and their size**
+      (`ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow`): the
+      eight tools are listed; `profile` is an object property of all six launch
+      and attach tools, and names `acceptBreakpointBytesLeftBehind` on the
+      attach tools only; `initialize.instructions` names every tool of both
+      workflows; what the tools add to `tools/list` (6 124 characters) and
+      `instructions` (1 250) stay within a budget of 6 800 and 1 400, and the
+      schema budget fails as well when it is more than a quarter too generous.
+- [x] **Armed with the launch, the tools agree with the program's own record**
+      (`ArmedWithTheLaunch_AgreesWithTheProgramsOwnRecord_LineForLine`, both
+      bitnesses): `ProfilerSample` run to its end. Every mark is measured;
+      `profile_annotate_source` reads `N+` exactly for the marks the program
+      ran and `0` for the others (more than 40 compared); the program computed
+      what an undisturbed run computes; `armed + hits = probes` at the entry
+      stop; `profile_status`, `coverage_summary` by file (the file's row and
+      the TOTAL row) and `profile_report` state the totals the annotated file
+      has; `coverage_uncovered` lists every line that reads `0` and none that
+      ran; the report names a database that exists, exit code 0 and "the
+      program ended"; the collection did not make the debugger announce system
+      libraries as lacking debug information. Negative controls: the
+      executable not considered at the first module event — nothing is
+      measured; the symbols loaded with the notice on — `user32.dll` and
+      `oleaut32.dll` are announced; the records outside routine ranges left
+      out — "line 259 (mark 29) is not measured" on x64.
+- [x] **Started at the entry stop, the same**
+      (`StartedAtTheEntryStop_AgreesWithTheProgramsOwnRecord_LineForLine`, both
+      bitnesses): `profile_start` on the live session; the entry snapshot names
+      a collection exactly when one was armed with the launch.
+- [x] **Start-up code: from the entry stop, and a DLL's only from the launch**
+      (`StartupCode_IsSeenFromTheEntryStop_AndADllsStartUpOnlyFromTheLaunch`,
+      both bitnesses, both ways of starting): the `initialization` of a unit of
+      the executable and of a unit of the statically required package read
+      `1+` either way; the start-up block of the statically imported DLL and
+      the `initialization` of its unit read `1+` armed with the launch and `0`
+      started at the entry stop (they have code and a probe, and ran before);
+      lines that never run read `0`; all three modules are `armed`; the program
+      ends with exit code 0.
+- [x] **A package loaded at run time, read while the program is stopped**
+      (`RuntimePackage_IsMeasured_AndReadableWhileTheSessionIsAlive`, both
+      bitnesses): `TestHost.exe` + `TestSubject.bpl`, the collection armed with
+      the launch, a breakpoint in the package. At the stop the package is
+      `armed` (one load, more than 500 probes), the line before the breakpoint
+      reads `1+` and the statements behind it `0`; one stop later (a second
+      breakpoint, an `evaluate_expression` in between) they read `1+`; the
+      `routine` filter narrows the listing; the host, whose program file is
+      outside the source root, is no measured module. Negative control: no
+      snapshot before a query — the line before the breakpoint reads `0`.
+- [x] **`profile_stop` ends the collection; a second one measures from then on**
+      (`ProfileStop_EndsTheCollection_AndASecondOneMeasuresFromThenOn`, both
+      bitnesses): stopped at a breakpoint in the middle of the run. No probe is
+      left in the program (`armed` 0); the debug session goes on and its status
+      names the finished collection; a second `profile_start` gets a session of
+      its own. After the run: the program computed the undisturbed number; the
+      first session did not change while the program ran on; for every mark the
+      two sessions together hold exactly what the program ran; the first line
+      belongs to the first session only and reads `0` (not "no code") in the
+      second; a line behind the stop belongs to the second only. Negative
+      controls: the probes left in — "459 probes are still in the program";
+      the hits of the first collection kept — the first line reads `1+` in the
+      second session.
+- [x] **Started and stopped while the program runs**
+      (`ProfileStartAndStop_WhileTheProgramRuns_LeaveItRunning`, x64):
+      `ProfilerSample -hot`, four threads round one line. The collection starts
+      and stops with the program running; the line the threads spin on is
+      recorded, the line that started them (before the collection) and the line
+      behind their wait read `0`; afterwards the program runs, can be paused,
+      and has its threads.
+- [x] **Attach with `killOnDetach` false: refused until accepted; the detach
+      leaves no probe**
+      (`AttachWithoutKillOnDetach_IsRefusedUntilAccepted_AndTheDetachLeavesNoProbe`,
+      x64): `profile` on the attach is refused naming
+      `acceptBreakpointBytesLeftBehind: true` and nothing is attached;
+      `profile_start` on the attached session is refused the same way, arms
+      nothing and stores nothing; with the field it collects. After
+      `detach_debugger` the collection is `ready` ("the debugger detached") and
+      the program, with nobody debugging it, runs its second half through lines
+      that carried probes: exit code 0, the undisturbed number. A line that ran
+      before the collection reads `0`, one that ran during it `1+`, one that
+      ran after the detach `0` although the program says it ran. Control: with
+      `killOnDetach` true the same `profile` starts with the attach. Negative
+      control: the host's own refusal removed — the engine still refuses, and
+      a failed session is stored.
+- [x] **The text tables: columns, and what the total is**
+      (`TextTables_HaveTheirColumnsAndSayWhatTheTotalIs`): the first three
+      lines of `coverage_summary` and `coverage_uncovered` (session, "total =
+      ...", the legend), the column header of each table for each `by`, the row
+      shape, the TOTAL row, `top` saying what it cut; the path line and routine
+      row of `coverage_uncovered`; the three header lines and the first source
+      line of `profile_annotate_source`; every block of `profile_report`; the
+      header and row of `profile_sessions`.
+- [x] **A stored session is read by another server process**
+      (`StoredSession_IsReadByAnotherServerProcess_WithNoDebugSession`): a
+      second server that never debugged anything answers `coverage_summary`
+      with the same text as the server that collected — by default (the newest
+      on disk), by id and by name; `profile_status` there is `idle` with
+      `lastStoredSession`; an unknown session and a file the session does not
+      hold are refused with what does exist.
+- [x] **What is refused says why and starts nothing**
+      (`RefusedRequests_SayWhy_AndStartNothing`): `profile_start` /
+      `profile_stop` / a query with nothing there; a launch with a mode that is
+      not built, an unknown mode, a field of a later increment, an unknown
+      field, a malformed scope entry, a number among the scope entries, a
+      `profile` that is not an object — each refused with its reason, with no
+      process and no stored session; a plain launch stores nothing; a second
+      `profile_start` names the running session; a second `profile_stop` says
+      the last one has ended; unknown `by` / `sort`, a missing `sourceFile`.
+      Negative control (met while writing it): a number passed for a scope
+      entry was taken for a unit name, `TJSONNumber` being a `TJSONString`.
+- [x] **`include` / `exclude`, and the default without a source root**
+      (`Scope_IncludeExclude_AndTheDefaultWithoutASourceRoot`): two routines
+      included and one of them excluded leave one routine, whose lines are the
+      session's total; with no `sourceRoot` the scope is the main module;
+      `terminate_debuggee` ends the collection ("the debugger ended the
+      program").
+- [x] **`launch_from_config`: the profile comes from the call, never from the
+      file** (`LaunchFromConfig_TakesTheProfileFromTheCall_NeverFromTheFile`): a
+      `launch.json` with a `profile` of its own starts no collection; the same
+      launch with `profile` in the call collects, under the source root the
+      configuration names.
+- [x] **A server whose client goes away ends, and finishes the collection**
+      (`ServerAtEndOfInput_EndsByItself_AndFinishesTheCollection`): the end of
+      its input ends a server with nothing to do, and one with a debuggee
+      stopped and a collection running; the session then reads `ready`, its
+      run "the debugger ended the program" without an exit code. Negative
+      control: the end of the input not recognised (the released behaviour) —
+      neither server ends, and the session reads `abandoned`.
+
+Without a front end:
+
+- [x] **A package loaded, unloaded and loaded again is one measured module**
+      (`Package_LoadedUnloadedLoadedAgain_IsOneMeasuredModule_ArmedAtEachLoad`,
+      both bitnesses): `ProfilerSample -pkg` with `TLaunchOptions.Profile` and
+      an include list naming the package. Armed at two loads; nothing else has
+      a probe; the session has one module and one file, found through an
+      additional search path; the routine only the second load runs is
+      recorded; the run ended with exit code 0 and the stored session is
+      `Ready`.
+- [x] **A profile that cannot be collected refuses the launch or the attach**
+      (`Session_RefusesAProfileItCannotCollect_BeforeAnythingStarts`): a
+      malformed scope (every offender named), a mode that is not built, an
+      attach with `killOnDetach` false; the session stays in `dsNone`, no
+      process, no stored session; `AttachRefusal` both ways.
+- [x] **Without a collection nothing happens**
+      (`Session_WithoutACollection_StoresNothing`): no collection, no path
+      resolver on the code analysis, no line-probe request, no sessions root;
+      `StartProfile` on a program that has ended is refused.
+- [x] **The source index answers as the resolver does**
+      (`SourceTreeIndex_FindsEachFileWhereTheResolverFindsIt`): fourteen names
+      over a tree built for it — the root, one level down, six and seven levels
+      down, `.git` one level down (found) and below (not entered),
+      `__history`, a search path at two and three levels, the executable's
+      directory, a name in two places for each order of precedence — compared
+      with `TSourceResolver` name by name, and the decisive ones with the path
+      itself; a recorded path that exists wins, one that does not is replaced.
+- [x] **Uncovered ranges break at code that ran, not at lines without code**
+      (`UncoveredRanges_BreakAtCodeThatRan_NotAtLinesWithoutCode`): four
+      statements of a `case`, each behind a label on a line of its own, are one
+      range; when one of them ran the range breaks there and only there; the
+      `routine` filter; a file the session does not hold is refused.
+- [x] **The summary orders, limits and filters**
+      (`Summary_OrdersLimitsAndFilters`): by name, most run first, lowest
+      percentage first, most uncovered first; `top` cuts and the header says
+      so, 0 lists all; a filter with a wildcard matches the whole name, one
+      without a part of it; no row still shows the session's total.
+
+Not tested: a host with many packages (cost); two mappings of one module name
+at once (the loader produces it, nothing reproduces it on demand:
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Coverage collector"); `launch_project`,
+`attach_to_project` and `attach_from_config` with `profile` (the argument is
+parsed by the same function as for the three tools that are tested; the schema
+test checks all six); attach on x86 and in a packaged application; a module
+whose only line provider is a MAP still being indexed at its load event
+(`Waiting`); a store that cannot be written while a collection runs.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

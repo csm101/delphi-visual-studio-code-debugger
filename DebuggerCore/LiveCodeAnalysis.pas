@@ -167,6 +167,8 @@ type
     // Load addresses of modules the owner has SEEN relocated (MarkRelocated).
     FKnownRelocated: TList<UInt64>;
     FZydisDllPath: string;
+    FPathResolver: TCodeMapPathResolver;
+    procedure SetPathResolver(const Value: TCodeMapPathResolver);
     procedure Log(const Text: string);
     function  FindState(VA: UInt64): TModuleState;
     function  StateFor(VA: UInt64): TModuleState;
@@ -233,6 +235,23 @@ type
     /// <returns>False when nothing was built for the module, or when it was
     /// built complete, or when the provider is ready now.</returns>
     function SecondProviderPending(ModuleBase: UInt64): Boolean;
+    /// <summary>The code map of a loaded module, built now when it has to be.</summary>
+    /// <remarks>The map belongs to the analysis and lives until the module is
+    /// forgotten (an unload, a change of its providers, <c>Clear</c>, a new
+    /// <c>PathResolver</c>): read it in the same call on the thread that pumps
+    /// the debug events, and do not keep it. A map built while the module's
+    /// second routine provider was still indexing lacks the routines only
+    /// that provider names (<c>SecondProviderPending</c>).</remarks>
+    /// <param name="ModuleBase">Load address of the module.</param>
+    /// <param name="Map">The map; nil when the result is False.</param>
+    /// <param name="WhyNot">Why there is none now.</param>
+    /// <param name="CanBecomeReady">For a False result: the reason passes by
+    /// itself (an image not relocated yet, a provider still indexing), so
+    /// asking again later is worth it.</param>
+    /// <returns>False when the module cannot be mapped now, for the reasons
+    /// <c>ConfirmedLineRecords</c> gives.</returns>
+    function TryGetCodeMap(ModuleBase: UInt64; out Map: TModuleCodeMap; out WhyNot: string;
+      out CanBecomeReady: Boolean): Boolean;
     /// <summary>The copies of a source line's code within the same routine.</summary>
     /// <remarks>x64 only. <c>.pdata</c> divides a routine into its body and
     /// its funclets. For the line record at <c>VA</c>, each OTHER piece of the
@@ -288,6 +307,12 @@ type
     /// <summary>Where Zydis.dll is; empty uses the normal search order. Set
     /// before the first question.</summary>
     property ZydisDllPath: string read FZydisDllPath write FZydisDllPath;
+    /// <summary>Resolves the source files of every code map built from now on
+    /// (<c>TCodeMapFile.ResolvedPath</c>); nil leaves them unresolved, which is
+    /// all the breakpoint path needs. Assigning it drops the maps and verdicts
+    /// built so far (what is known about relocation stays), so that the next
+    /// question about a module gets a map with resolved paths.</summary>
+    property PathResolver: TCodeMapPathResolver read FPathResolver write SetPathResolver;
   end;
 
 implementation
@@ -566,7 +591,7 @@ begin
     Result.SecondPending := SecondPending;
     Result.Verdicts      := TDictionary<Cardinal, TRoutineLine>.Create;
     Result.Map := TModuleCodeMap.Build(Info.Name, LineProvider, RoutineProvider,
-      Info.RvaShift, Size, nil, Second);
+      Info.RvaShift, Size, FPathResolver, Second);
     Result.MapBuildMs := Result.Map.BuildMs;
     // A table a provider could not enumerate in full is not a code map: a
     // record missing from it reads as "outside every routine", a routine
@@ -887,6 +912,49 @@ begin
     LocalTally.SecondProviderPending := State.SecondPending;
     LocalTally.Milliseconds := Clock.Elapsed.TotalMilliseconds;
     Tally := LocalTally;
+    Result := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TLiveCodeAnalysis.SetPathResolver(const Value: TCodeMapPathResolver);
+begin
+  FLock.Enter;
+  try
+    FPathResolver := Value;
+    FModules.Clear;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TLiveCodeAnalysis.TryGetCodeMap(ModuleBase: UInt64; out Map: TModuleCodeMap;
+  out WhyNot: string; out CanBecomeReady: Boolean): Boolean;
+begin
+  Map := nil;
+  WhyNot := '';
+  CanBecomeReady := False;
+  FLock.Enter;
+  try
+    var State := StateFor(ModuleBase);
+    if State = nil then begin
+      CanBecomeReady := FDeferred.Contains(ModuleBase);
+      if CanBecomeReady then
+        WhyNot := 'its image is not known to be relocated yet, or a provider of its line records is still indexing'
+      else
+        WhyNot := 'no module with a readable image is loaded at that address';
+      Exit(False);
+    end;
+    if State.Base <> ModuleBase then begin
+      WhyNot := 'that address is inside a module, not the start of one';
+      Exit(False);
+    end;
+    if State.Map = nil then begin
+      WhyNot := 'its debug information cannot supply line records together with routine ranges';
+      Exit(False);
+    end;
+    Map := State.Map;
     Result := True;
   finally
     FLock.Leave;
