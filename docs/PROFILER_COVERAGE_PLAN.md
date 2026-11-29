@@ -1254,7 +1254,9 @@ entries in `DevTools\README.md` carry the command lines. Same machine as
 increment 0. **One Windows build only, and an Insider one (26300)**: the
 loader's and the unwinder's behaviour are the operating system's, so these
 results want repeating on a released Windows 11 before a release. Windows 10
-is not verified and is not a release requirement (owner, 2026-11-29).
+is not excluded by design and nothing is built against it; it is just not
+tested, and finding a machine to test it on is not a release requirement
+(owner, 2026-11-29).
 
 **Patches** (108 variant rows over both bitnesses, two identical runs; 70
 confirm the plan, none refutes it, 20 had no stated expectation, 18 could not

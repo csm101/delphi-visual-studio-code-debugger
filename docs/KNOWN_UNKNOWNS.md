@@ -2105,8 +2105,9 @@ settles it. The numbers of each finished increment are in the plan under
   redirect rest on them. `DevTools\LoaderTimingProbe` and
   `DevTools\PatchFeasibilityProbe` rerun in about a minute; they have to be run
   on a released Windows 11 before the first release that patches code.
-  Windows 10 is not verified and is not a release requirement (owner,
-  2026-11-29).
+  Windows 10 is not excluded by design and nothing is built against it; it is
+  just not tested, and finding a machine to test it on is not a release
+  requirement (owner, 2026-11-29).
 
 - **How does routine-level profiling catch the exit of a routine on x86?**
   45 % of the exits of a large 32-bit image cannot take a cheap probe: the
