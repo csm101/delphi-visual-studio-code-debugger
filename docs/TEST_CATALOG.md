@@ -2742,7 +2742,14 @@ Attach and detach:
       thread's id, the detached program died in 4 to 6 attempts of 6, 3 runs of
       3; re-arm single steps not awaited, 7 attempts of 24 died; only the bytes
       the detach itself took away awaited, 1 attempt of 24 died. With every
-      part, 36 of 36 attempts passed.
+      part, 36 of 36 attempts passed. Later found failing now and then: a
+      thread whose re-arm single step was still inside the kernel at the pause
+      had had its re-arm completed at a continue ("left unseen"), was not
+      awaited, and died on `$80000004` after the detach -- 2 of 300 attempts
+      alone, 5 of 360 beside seven suite workers; with the re-arm kept until
+      the step arrives (`BreakpointByteTests`, section AS (10)), 0 of 3 600
+      beside the same workers. The fixture's standard error now goes into the
+      failure message.
 - [x] **Ending a launched session at a pause stop** (`Terminate_AtAPauseStop_EndsTheProcessWithoutWaiting`):
       under 2 s. Negative control (released under the reported thread): 3 000
       and 3 047 ms, the whole drain.
@@ -4333,7 +4340,8 @@ the evaluation), `-suspend` (a worker passes
 5 ms), `-condcall` (the main thread passes `COND_LINE` three times;
 `WaitForPartner` needs the partner thread within 2 s). The engine's counts come
 from `IBreakpointHoldTarget` (watchdog releases, owners left behind and
-completed, owners found suspended, runs ended inside calls). Both bitnesses,
+completed, owners kept with their single step on its way, owners found
+suspended, runs ended inside calls). Both bitnesses,
 every test collecting its failures.
 
 - [x] **A run past a `rep` that ends inside a call** (1)
@@ -4388,6 +4396,14 @@ every test collecting its failures.
       from the rep line runs past it; the handler of the one-shot's hit at the
       next instruction raises (`DebugEventHookForTests`); the program runs to its
       end (exit 0) and that address traps exactly once.
+- [x] **An owner whose single step is still on its way keeps its re-arm** (10)
+      (`Continue_WithAnOwnersSingleStepStillOnItsWay_KeepsItsReArm`): `-threads`
+      with a breakpoint that never stops (hit condition) on `PASS_LINE`, run to
+      the end: an owner found past its instruction with no event of its thread
+      read since it stood on it is kept (1 215 to 3 365 times per bitness and
+      run, `RearmStepsFoundOnTheirWay`), none is completed early, no watchdog
+      release, exit 0. The cause of `Detach_AtAPauseStop_...` failing now and
+      then (section on code patches).
 
 Negative controls, run by switching each piece off and rebuilding the runner
 (both bitnesses fail every time; the tests are deterministic once the case is
@@ -4406,7 +4422,10 @@ next instruction but one, on the line after `REP_AFTER`; (6) the step target
 not checked at the run's end: no stop, the program runs to its end; (7) the call
 counted as in flight after its first continue: no stop in three passes;
 (8) the old `test dl, dl` rule: `TGraphic.SetModified` taken for a preamble;
-(9) the run kept when the step is abandoned: two traps.
+(9) the run kept when the step is abandoned: two traps;
+(10) an owner past its instruction taken for gone whatever was read since (the
+verdict up to `148d050`): 852 to 2 755 re-arms completed early per bitness and
+run, 5 runs of 5 fail.
 Not built: two runs past one `rep` meeting at its end (`KNOWN_UNKNOWNS.md`).
 Found while building (1): every evaluation at a pause failed after the 8 s
 watchdog (the stop's event continued under the reported thread's id;

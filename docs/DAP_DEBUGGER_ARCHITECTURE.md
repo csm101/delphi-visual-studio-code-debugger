@@ -2040,6 +2040,7 @@ A breakpoint and a probe can sit on one address. The rule both sides keep:
 | clean detach: every probe restored in the block of `Terminate` that restores breakpoints, then the queued breakpoint events dealt with | `AttachArmDetach_RefusedWithoutAcceptance_ThenTheProgramRunsOnThroughArmedLines`, `Detach_WithTrapsQueued_PutsEveryThreadBackOnItsInstruction` | no restore: exit code 1 on both bitnesses; no drain: 3 runs of 3 fail; draining only what is already queued: 5 runs of 5 fail on at least one bitness |
 | the held event released under the EVENT thread's id (`ReleasePendingEvent`), in the detach and in the kill: at a pause stop that is the injected break-in thread, not the thread reported | `Detach_AtAPauseStop_ReleasesTheHeldEvent_AndTheQueuedTrapsAreRewound`, `Terminate_AtAPauseStop_EndsTheProcessWithoutWaiting` | released under the reported thread: the detached program dies on a queued trap (3 runs of 3, 4 to 6 attempts of 6); the kill waits out its 3 s drain (3 000 / 3 047 ms) |
 | the drain waits for the single step of a thread that owes a re-arm and is past its instruction | `Detach_AtAPauseStop_...` (four threads round a logpoint) | not awaited: 7 attempts of 24 crash |
+| a thread past the instruction it owes a re-arm, with no event of it read since it stood there, keeps the re-arm until its single step arrives (`TPendingRearm.EventSinceOnVA`), so the drain knows it owes that event | `BreakpointByteTests.Continue_WithAnOwnersSingleStepStillOnItsWay_KeepsItsReArm`, `Detach_AtAPauseStop_...` | completed as "left unseen": 852 to 2 755 early completions per bitness and run, 5 runs of 5 fail; the detach at a pause stop crashed 7 attempts of 660 (unhandled `$80000004`) |
 | the drain rewinds only a trap on an address that held a byte of OURS; any other breakpoint exception is the program's | `Detach_WithASoftwareBreakpointExceptionQueued_HandsItToTheProgram` | rewinding any byte that is not `$CC`: the program's `RaiseException(EXCEPTION_BREAKPOINT)` is swallowed (exit code 3), 3 runs of 3, both bitnesses |
 | a thread that owes a re-arm and traps on a byte of ours that went back since (a probe written under it, given back by another thread's hit or taken away while its trap was queued) is put back on the instruction, its re-arm kept | `ParkedOnAProbeAnotherThreadGaveBack_TheThreadRunsTheInstructionOnce` | taken for the program's own `int 3`: x64 resumes one byte in and dies (exit code 1); x86 runs on in this fixture, and only the late-trap counter shows it |
 | attach with `killOnDetach` false refuses arming unless the request accepts the risk | `AttachArmDetach_...` | removed: arming accepted |
@@ -2073,7 +2074,17 @@ every other breakpoint exception (a `CD 03`, a `RaiseException`) is the
 program's. Queued single steps are completed with `DBG_CONTINUE` and their trap
 flag cleared, every other exception is handed to the program as the detach
 would have. It runs on every clean detach, probes or not; with nothing in
-flight it reads an empty queue.
+flight it reads an empty queue. The log says how many threads owed an event,
+how many events were read and in how long.
+
+"Owes a re-arm" is only as good as the table: a thread whose single step is
+still on its way must keep its entry until that step arrives. A continue that
+found such a thread past its instruction used to complete its re-arm as
+"left unseen" (see "Persistent breakpoint re-arming", "An owner that has left
+its instruction unseen is completed"); at a pause stop that came before the
+step, the drain then had nobody to wait for, read an empty queue while the
+step was still inside the kernel, and the program died on it after the
+detach (7 attempts of 660).
 
 "Held a byte of ours" is any address that did, not only the bytes the detach
 itself takes away -- a breakpoint removed before the detach included, by its
@@ -6737,9 +6748,28 @@ when no owner runs any more. Rules:
   An owner still on its way stands on the address it owes, one byte past it
   (trapped on it, planted again under it, the trap queued: `TRAPS.md`), or, for
   a run past a `rep`, on the `rep`, on the run's end, or one byte past the end
-  with the end's record still there. Anywhere else its re-arm completes now
-  (`StaleRearmOwnersCompleted`); a single step of it still queued then finds no
-  entry and is judged as any other, which is what the entry would have done.
+  with the end's record still there. A plain owner anywhere else has run the
+  instruction under its trap flag, and it has left only if an event of its
+  thread was read since it last stood on the address
+  (`TPendingRearm.EventSinceOnVA`: set by `NoteEventInHand`, in both pumps;
+  cleared by the arm, by a continue that finds it on the address, and wherever
+  a trap on the address puts it back there). Without one, its single step is on
+  its way -- queued behind the event being continued, or still being raised
+  inside the kernel, where a thread can stay frozen across several events of
+  other threads -- and it is kept (`RearmStepsFoundOnTheirWay`) and runs as an
+  owner until that step arrives. Up to `148d050` it was completed there: the
+  entry then no longer said that the thread owed the engine an event, and a
+  detach at a stop that came first (a pause) did not wait for it; the single
+  step reached the detached program as an unhandled `$80000004` at the
+  instruction after the breakpoint, exit code 1 -- 7 attempts of 660 of
+  `Detach_AtAPauseStop_...`, both bitnesses, alone and under load
+  (`Continue_WithAnOwnersSingleStepStillOnItsWay_KeepsItsReArm`: 852 to 2 755
+  such completions per bitness and run of `BreakpointByteSample -threads`).
+  The thread's trap flag cannot tell the two apart: the context of a thread
+  that has just taken its single step can still show it set (3 of 37 owners
+  read past their instruction at a detach). Where the owner has left, its
+  re-arm completes now (`StaleRearmOwnersCompleted`); a single step of it still
+  queued then finds no entry and is judged as any other.
   An owner armed while handling the event being continued stands on its
   address by construction and is not read: the commonest continue, a hit that
   does not stop, costs no context read.

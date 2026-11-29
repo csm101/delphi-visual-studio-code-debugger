@@ -2464,26 +2464,113 @@ end;
 { 8. attach and detach }
 
 type
-  // A fixture started WITHOUT a debugger, waiting for one.
+  // A fixture started WITHOUT a debugger, waiting for one. Its standard output
+  // and error go to a file of its own: once the debugger has detached, nobody
+  // receives what the quiet unit sends through OutputDebugString, and that file
+  // is the only place that says why the program died.
   TWaitingProcess = record
     Info: TProcessInformation;
+    OutputPath: string;
     function Start(const Binary: TTargetBinary; const Args: string): Boolean;
     // Waits for the process to end by itself; kills it when it does not.
     function WaitForTheEnd(out ExitCode: DWORD): Boolean;
+    // What the program wrote, for a failure message: '' when nothing.
+    function Said: string;
     procedure Close;
   end;
 
-function TWaitingProcess.Start(const Binary: TTargetBinary; const Args: string): Boolean;
+const
+  PROC_THREAD_ATTRIBUTE_HANDLE_LIST = $00020002;
+
+type
+  // STARTUPINFOEXW: Winapi.Windows declares the attribute-list functions but not
+  // the record they go in.
+  TStartupInfoExW = record
+    StartupInfo:     TStartupInfo;
+    lpAttributeList: PProcThreadAttributeList;
+  end;
+
 var
-  SI: TStartupInfo;
+  GWaitingOutputs: Integer = 0;
+
+// CreateProcess with standard output and error on Output, inheriting that one
+// handle and nothing else of this runner.
+function StartWithOutputTo(const CommandLine: string; Output: THandle; out Info: TProcessInformation): Boolean;
 begin
-  SI := Default(TStartupInfo);
-  SI.cb := SizeOf(SI);
+  var ListSize: NativeUInt := 0;
+  // Sizing call: fails by design and reports the size the list needs.
+  InitializeProcThreadAttributeList(nil, 1, 0, ListSize);
+  var ListBuffer: TBytes;
+  SetLength(ListBuffer, ListSize);
+  var List := PProcThreadAttributeList(@ListBuffer[0]);
+  if not InitializeProcThreadAttributeList(List, 1, 0, ListSize) then
+    Exit(False);
+  try
+    var OnlyHandle := Output;
+    // lpReturnSize is reserved and must be NULL; the RTL declares it as a var parameter.
+    if not UpdateProcThreadAttribute(List, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @OnlyHandle, SizeOf(OnlyHandle),
+         nil, PNativeUInt(nil)^) then
+      Exit(False);
+    var StartupEx := Default(TStartupInfoExW);
+    StartupEx.StartupInfo.cb         := SizeOf(StartupEx);
+    StartupEx.StartupInfo.dwFlags    := STARTF_USESTDHANDLES;
+    StartupEx.StartupInfo.hStdOutput := Output;
+    StartupEx.StartupInfo.hStdError  := Output;
+    StartupEx.lpAttributeList := List;
+    var Writable := CommandLine;
+    UniqueString(Writable);
+    Result := CreateProcess(nil, PChar(Writable), nil, nil, True, EXTENDED_STARTUPINFO_PRESENT, nil, nil,
+      StartupEx.StartupInfo, Info);
+  finally
+    DeleteProcThreadAttributeList(List);
+  end;
+end;
+
+function TWaitingProcess.Start(const Binary: TTargetBinary; const Args: string): Boolean;
+begin
   var CmdLine := '"' + Binary.Exe + '" -wait-debugger ' + Args;
-  UniqueString(CmdLine);
-  Result := CreateProcess(nil, PChar(CmdLine), nil, nil, False, 0, nil, nil, SI, Info);
+  OutputPath := TPath.Combine(TPath.GetTempPath, Format('WaitingProcess-%d-%d.txt',
+    [GetCurrentProcessId, AtomicIncrement(GWaitingOutputs)]));
+  var Inheritable := Default(TSecurityAttributes);
+  Inheritable.nLength := SizeOf(Inheritable);
+  Inheritable.bInheritHandle := True;
+  var Output := CreateFile(PChar(OutputPath), GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_DELETE, @Inheritable,
+    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  if Output = INVALID_HANDLE_VALUE then
+    Exit(False);
+  try
+    Result := StartWithOutputTo(CmdLine, Output, Info);
+  finally
+    CloseHandle(Output);
+  end;
   if Result then
     CloseHandle(Info.hThread);
+end;
+
+function TWaitingProcess.Said: string;
+const
+  MAX_CHARS = 600;
+begin
+  Result := '';
+  if (OutputPath = '') or not FileExists(OutputPath) then
+    Exit;
+  try
+    Result := TFile.ReadAllText(OutputPath, TEncoding.ANSI).Trim;
+  except
+    on E: Exception do
+      Result := '(its output could not be read: ' + E.Message + ')';
+  end;
+  if Length(Result) > MAX_CHARS then
+    Result := Copy(Result, 1, MAX_CHARS) + '...';
+end;
+
+// For a failure message: what the program wrote, introduced, or nothing.
+function WhatItSaid(const Process: TWaitingProcess): string;
+begin
+  var Words := Process.Said;
+  if Words = '' then
+    Exit('');
+  Result := '; it wrote: ' + Words;
 end;
 
 function TWaitingProcess.WaitForTheEnd(out ExitCode: DWORD): Boolean;
@@ -2502,6 +2589,8 @@ begin
     WaitForSingleObject(Info.hProcess, 5000);
   end;
   CloseHandle(Info.hProcess);
+  if OutputPath <> '' then
+    System.SysUtils.DeleteFile(OutputPath);
 end;
 
 // Filters: which exceptions the session stops at; none unless a test asks.
@@ -2587,7 +2676,8 @@ begin
       var Ended := Process.WaitForTheEnd(ExitCode);
       Check(Ended, Binary.Caption + ': the detached program did not end: it sits on a breakpoint byte nobody took back');
       if Ended then
-        Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x)', [Binary.Caption, Integer(ExitCode), ExitCode]));
+        Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x)', [Binary.Caption, Integer(ExitCode),
+          ExitCode]) + WhatItSaid(Process));
       var Written := ReadProgramRecord(Dir + '\record.txt');
       Check(Written.Valid and (Written.Sink = ReferenceRecord(Is64).Sink), Binary.Caption +
         ': the detached program did not compute what an undisturbed run computes');
@@ -2640,7 +2730,8 @@ begin
       Check(Ended, Binary.Caption + ': the detached program did not end');
       if Ended then
         Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x): a thread whose trap was ' +
-          'queued at the detach was not put back on its instruction', [Binary.Caption, Integer(ExitCode), ExitCode]));
+          'queued at the detach was not put back on its instruction', [Binary.Caption, Integer(ExitCode), ExitCode]) +
+          WhatItSaid(Process));
     finally
       Process.Close;
       Sample.Free;
@@ -2658,6 +2749,14 @@ procedure TCodePatchTests.Detach_AtAPauseStop_ReleasesTheHeldEvent_AndTheQueuedT
 // the event stays outstanding, nothing more is delivered, the queued traps are
 // never read, and they reach the detached program as breakpoint exceptions one
 // byte into an instruction.
+//
+// The same threads owe the logpoint its re-arm in turn, and at a pause one of
+// them can stand past the instruction with its single step still inside the
+// kernel. Its re-arm was completed at a continue as if it had left the
+// instruction unseen, nothing said it owed an event, the drain did not wait,
+// and the single step reached the program ($80000004 at the instruction after
+// the logpoint): 7 attempts of 660, both bitnesses
+// (BreakpointByteTests.Continue_WithAnOwnersSingleStepStillOnItsWay_...).
 //
 // A race: a trap is queued behind the pause or it is not (measured with the
 // release under the wrong id: two runs of three failed). Three attempts per
@@ -2705,7 +2804,8 @@ begin
       Check(Ended, Binary.Caption + ': the detached program did not end');
       if Ended then
         Check(ExitCode = 0, Format('%s, attempt %d: the program detached at a pause stop ended with code %d ($%x): ' +
-          'a trap queued behind the stop reached it', [Binary.Caption, Attempt, Integer(ExitCode), ExitCode]));
+          'an event queued behind the stop, or still on its way, reached it', [Binary.Caption, Attempt,
+          Integer(ExitCode), ExitCode]) + WhatItSaid(Process));
     finally
       Process.Close;
     end;
@@ -2775,7 +2875,7 @@ begin
       Check(Ended, Binary.Caption + ': the detached program did not end');
       if Ended then
         Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x): a breakpoint exception it ' +
-          'raised itself did not reach its handler', [Binary.Caption, Integer(ExitCode), ExitCode]));
+          'raised itself did not reach its handler', [Binary.Caption, Integer(ExitCode), ExitCode]) + WhatItSaid(Process));
     finally
       Process.Close;
     end;
@@ -2812,7 +2912,7 @@ begin
       Check(Ended, Binary.Caption + ': the detached program did not end');
       if Ended then
         Check(ExitCode = 0, Format('%s: the detached program ended with code %d ($%x): the exception it was stopped ' +
-          'at did not reach its handler', [Binary.Caption, Integer(ExitCode), ExitCode]));
+          'at did not reach its handler', [Binary.Caption, Integer(ExitCode), ExitCode]) + WhatItSaid(Process));
     finally
       Process.Close;
     end;
@@ -3482,7 +3582,7 @@ begin
           var ExitCode: DWORD;
           var Ended := Process.WaitForTheEnd(ExitCode);
           Check(Ended and (ExitCode = 0), Format('%s: after the detach the program did not end normally (ended %s, ' +
-            'exit code %d, $%x)', [Caption, BoolToStr(Ended, True), Integer(ExitCode), ExitCode]));
+            'exit code %d, $%x)', [Caption, BoolToStr(Ended, True), Integer(ExitCode), ExitCode]) + WhatItSaid(Process));
         finally
           Process.Close;
         end;

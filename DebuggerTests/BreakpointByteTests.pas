@@ -14,7 +14,7 @@
 //      reached by a step completes it too.
 //   3. The hold's OWNERS (section AS): a run past a rep that ends inside a call
 //      the debugger makes, an owner left behind, an owner suspended by the
-//      program, the watchdog.
+//      program, the watchdog, an owner whose single step is still on its way.
 //   4. A rep whose next instruction carries a breakpoint that does not stop,
 //      an instruction step from the middle of a run.
 //   5. A condition whose call needs another thread.
@@ -75,6 +75,10 @@ type
     /// watchdog releases the held threads, and the program runs to its
     /// end.</summary>
     [Test] procedure Continue_WithASuspendedOwnerTheHoldCannotSee_IsReleasedByTheWatchdog;
+    /// <summary>Threads pass a breakpoint that never stops in a tight loop: an
+    /// owner found past its instruction before its single step arrives keeps
+    /// its re-arm, and no re-arm is completed early.</summary>
+    [Test] procedure Continue_WithAnOwnersSingleStepStillOnItsWay_KeepsItsReArm;
     /// <summary>A step from the line of a <c>rep</c> whose next instruction
     /// carries a breakpoint that does not stop lands on that instruction, not
     /// one instruction later; from a breakpoint on the <c>rep</c> too.</summary>
@@ -590,6 +594,7 @@ type
   THoldCounts = record
     Watchdog:    Integer;
     Stale:       Integer;
+    OnTheirWay:  Integer;
     Suspended:   Integer;
     RunsInCalls: Integer;
     function Since(const Before: THoldCounts): THoldCounts;
@@ -600,14 +605,16 @@ function THoldCounts.Since(const Before: THoldCounts): THoldCounts;
 begin
   Result.Watchdog    := Watchdog - Before.Watchdog;
   Result.Stale       := Stale - Before.Stale;
+  Result.OnTheirWay  := OnTheirWay - Before.OnTheirWay;
   Result.Suspended   := Suspended - Before.Suspended;
   Result.RunsInCalls := RunsInCalls - Before.RunsInCalls;
 end;
 
 function THoldCounts.Text: string;
 begin
-  Result := Format('watchdog releases %d, owners left behind and completed %d, owners found suspended %d, ' +
-    'runs ended in calls %d', [Watchdog, Stale, Suspended, RunsInCalls]);
+  Result := Format('watchdog releases %d, owners left behind and completed %d, owners kept with their single ' +
+    'step on its way %d, owners found suspended %d, runs ended in calls %d',
+    [Watchdog, Stale, OnTheirWay, Suspended, RunsInCalls]);
 end;
 
 function HoldCounts(Session: TDebugSession): THoldCounts;
@@ -617,6 +624,7 @@ begin
     'the engine does not implement IBreakpointHoldTarget');
   Result.Watchdog    := Hold.HoldWatchdogReleases;
   Result.Stale       := Hold.StaleRearmOwnersCompleted;
+  Result.OnTheirWay  := Hold.RearmStepsFoundOnTheirWay;
   Result.Suspended   := Hold.RearmOwnersFoundSuspended;
   Result.RunsInCalls := Hold.RunPastsFinishedInCalls;
 end;
@@ -882,6 +890,43 @@ begin
       Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0),
         Binary.Caption + ': the program did not end normally: ' + HowItEnded);
       Check(Counts.Watchdog >= 1, Format('%s: the watchdog never released the hold (%s)', [Binary.Caption,
+        Counts.Text]));
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointByteTests.Continue_WithAnOwnersSingleStepStillOnItsWay_KeepsItsReArm;
+// The noisy threads pass a breakpoint that never stops, so that at most
+// continues one of them has run its instruction and its single step is still
+// on its way: queued behind the event being continued, or still inside the
+// kernel. Found past its instruction, such an owner was taken for one that had
+// left it unseen and its re-arm completed: from then on nothing said that the
+// thread owed the engine an event, and a detach at a stop that came before it
+// let the single step reach the program (Detach_AtAPauseStop_... in
+// CodePatchTests: 7 attempts of 660). Kept now until its single step arrives.
+// No path in this program consumes an owner's single step elsewhere, so not
+// one re-arm may be completed early. Measured: an owner found on its way and
+// kept 1 215 to 3 365 times per bitness and run; with the old verdict 852 to
+// 2 755 re-arms completed early, and the test failed 5 runs of 5.
+begin
+  var PassLine := MarkerLine('PASS_LINE');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '-threads');
+    try
+      SetBreakpoints(Session, [OnLineNever(PassLine)]);
+      var Before := HoldCounts(Session);
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Counts := HoldCounts(Session).Since(Before);
+      // Not vacuous: owners were found with their single step on its way.
+      Check(Counts.OnTheirWay > 0, Format('%s: no owner was found past its instruction before its single step ' +
+        'arrived, and the test exercised nothing (%s)', [Binary.Caption, Counts.Text]));
+      Check(Counts.Stale = 0, Format('%s: re-arms completed while their single step was still on its way (%s)',
+        [Binary.Caption, Counts.Text]));
+      Check(Counts.Watchdog = 0, Format('%s: the watchdog had to release the hold (%s)', [Binary.Caption,
         Counts.Text]));
     finally
       EndSession(Session);

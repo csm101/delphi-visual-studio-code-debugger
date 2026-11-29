@@ -2080,18 +2080,13 @@ Recorded 2026-11-29 with the fixes to the hold.
   flight while a condition calls a function loses its landing. Older than the
   hold; a step's run past a `rep` ending inside the call ends there with it.
 
-## `Detach_AtAPauseStop_ReleasesTheHeldEvent_AndTheQueuedTrapsAreRewound` fails now and then — OPEN
+## A clean detach while a step runs may leave the stepping thread's trap flag — OPEN
 
-Seen 2026-11-29 in the full suite after increment 11: it failed in parallel
-and again on the sequential re-check, on different cases ("ProfilerSample
-Win64, attempt 2" then "Win32, attempt 3": the program detached at a pause
-stop ended with exit code 1, a trap queued behind the stop reached it). The
-test arms no probe, and every path increment 11 changed is gated off there.
-Alone it passed 4 of 4 runs (24 attempts); under CPU load 5 of 5 on the build
-before increment 11 and 5 of 5 after. So a race in the detach at a pause stop
-(or in the test) that is rare and not tied to that change; to be chased: it
-is the scenario a user meets when detaching from a busy program. A second full
-run of the same build passed it (1785 found / 1781 pass / 0 fail).
+Read from the code (2026-11-29, while fixing the detach at a pause stop), not
+reproduced: `ThawStepFrozenThreads` only zeroes `FStepTid`, so a clean detach
+while a step is running (not stopped) never clears the stepping thread's trap
+flag. If its single step is raised after the detach drain has finished, the
+detached program dies of an unhandled single-step exception.
 
 ## Profiler and code coverage — what the plan still assumes
 

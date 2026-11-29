@@ -962,6 +962,23 @@ absurdly.
   entry, and the queued trap then counted as a new hit: the threads test of
   `BreakpointByteTests` stopped nine times for eight passes, one run in eight on
   x64. `Pending.VA + 1` is "on its own trap", never "gone".
+- **A thread past the instruction it owes a re-arm has NOT left it, until an
+  event of it has been read.** It ran the instruction under the trap flag; its
+  single step is on its way, queued or still being raised inside the kernel,
+  where a thread can stay frozen across several events of other threads (seen:
+  four events and a pause stop). Completing the entry there ("left unseen") made
+  the thread owe an event no table knew of, and a detach from a pause stop that
+  came first let the single step reach the program: unhandled `$80000004` at
+  the instruction after the breakpoint, exit code 1, about 1 attempt in 90.
+  Do not use the thread's trap flag to tell: the context of a thread that has
+  just taken its single step can still show it set (3 of 37 owners read past
+  their instruction at a detach). `TPendingRearm.EventSinceOnVA` is the test.
+- **A detached fixture's own last words are lost unless the test keeps its
+  standard error.** After `DebugActiveProcessStop` nobody receives the quiet
+  unit's `OutputDebugString`, and `TWaitingProcess` started the program without
+  standard handles: "ended with code 1" was all a failure said. With its
+  standard error in a file it said which exception, at which address, and the
+  cause was one log away.
 - **The event a pause or an attach stop holds is the break-in thread's.** Code
   that continues "the stop" goes through `ReleasePendingEvent` (`ResumeTid`),
   never `ContinueEvent(..., FStoppedTid, ...)`: under the reported thread's id

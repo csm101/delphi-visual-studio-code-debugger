@@ -848,8 +848,10 @@ an evaluation that calls a function at a pause or attach stop never worked
 (the stop's event was continued on the wrong thread). Increment 11 is done:
 coverage with exact hit counts (counting probes, the `$CC`-entered form for
 `exactCounts`, one-shots as the fallback), through the same MCP tools.
-Suite on the branch: 1785 found / 1781 pass / 0 fail / 4 ignored (one
-intermittent detach test, see `KNOWN_UNKNOWNS.md`). Next: increment 13,
+A detach right after pausing a busy program could kill it (a thread's
+single step still on its way was forgotten by the hold's owner check): fixed,
+0 failures in 3 600 attempts under load against 5 in 360 before. Suite on
+the branch: 1786 found / 1782 pass / 0 fail / 4 ignored. Next: increment 13,
 sampling. The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline
 (owner, 2026-11-28).

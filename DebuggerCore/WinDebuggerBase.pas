@@ -123,6 +123,15 @@ type
     // thread runs the instruction in place, and a trap on VA before its
     // single step (the byte planted again under it) is not a second pass.
     EnteredCounted: Boolean;
+    // An event of the thread was read after the engine last had it standing
+    // on VA with its trap flag set (the arm, a continue that found it there,
+    // a trap on VA put back onto it). Until then a thread found past VA has
+    // executed the instruction and its single step is on its way -- queued,
+    // or still being raised inside the kernel -- and the re-arm is not
+    // complete: completed early, the thread owed an event no table knew of,
+    // and a detach left it to reach the program (TWinDebugger.
+    // RearmOwnerHasLeft).
+    EventSinceOnVA: Boolean;
   end;
 
   // A thread running past a `rep` string instruction (TWinDebugger.
@@ -407,6 +416,7 @@ type
     // IBreakpointHoldStats.
     FRearmHoldWatchdogReleases: Integer;
     FStaleRearmOwnersCompleted: Integer;
+    FRearmStepsFoundOnTheirWay: Integer;
     FRearmOwnersFoundSuspended: Integer;
     FRunPastsFinishedInCalls:   Integer;
     // Threads running past a `rep` string instruction to the instruction after
@@ -824,8 +834,14 @@ type
     procedure SettleRearmOwners;
     // The owner is no longer on its way through its instruction: its program
     // counter is neither the address it owes nor, for a run past a `rep`, the
-    // `rep` or the trap at the run's end.
-    function  RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64): Boolean;
+    // `rep` or the trap at the run's end, and for a plain owner an event of
+    // its thread was read since it stood on the address. StepOnItsWay: past
+    // the instruction with no such event, so its single step is still to come.
+    function  RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64;
+      out StepOnItsWay: Boolean): Boolean;
+    // Whether an event of the thread was read since the engine last had it on
+    // the address it owes (TPendingRearm.EventSinceOnVA); no entry, no change.
+    procedure SetRearmEventSinceOnVA(Tid: DWORD; Seen: Boolean);
     // A run past a `rep` whose end address has its byte away for another
     // thread's one instruction: the owner would pass it unseen, so it waits.
     function  RunPastEndIsAway(Tid: DWORD): Boolean;
@@ -1328,6 +1344,9 @@ type
     /// <summary>IBreakpointHoldTarget: re-arms completed because their thread
     /// had left the instruction unseen.</summary>
     function  StaleRearmOwnersCompleted: Integer;
+    /// <summary>IBreakpointHoldTarget: owners found past their instruction
+    /// with the single step still to come, and kept.</summary>
+    function  RearmStepsFoundOnTheirWay: Integer;
     /// <summary>IBreakpointHoldTarget: owners found suspended by another
     /// party.</summary>
     function  RearmOwnersFoundSuspended: Integer;
@@ -3103,18 +3122,29 @@ end;
 
 // Read while the process is frozen (at a continue). A plain owner stands on
 // the address it owes until it has executed the instruction (or one byte past
-// it, trapped on that address planted again, see below); anywhere else it
-// has executed it (its single step may still be queued: completing the re-arm
-// now plants the byte a little early, and the single step then finds no entry
-// and is judged as any other), or it never will (its single step was consumed
-// elsewhere). An owner running past a `rep` stands on the `rep`, on the run's
+// it, trapped on that address planted again, see below). Anywhere else it has
+// executed it under the trap flag the arm set, and its single step is on its
+// way -- queued behind other events, or still being raised inside the kernel,
+// where a thread can stay frozen across several events of other threads --
+// unless an event of the thread has been read since it last stood on the
+// address (EventSinceOnVA): then that single step was consumed elsewhere and
+// will never complete the entry, and only then has the owner left.
+// Completed while its single step was on its way, the entry stopped saying
+// that the thread owed the engine an event: a detach at a stop that came
+// first did not wait for it, and it reached the detached program as an
+// unhandled single-step exception (docs/DAP_DEBUGGER_ARCHITECTURE.md, "The
+// detach"). The program's own trap flag cannot tell the two apart: the
+// context of a thread that has just taken its single step can still show it
+// set. An owner running past a `rep` stands on the `rep`, on the run's
 // end (about to trap there), or one byte past the end with the one-shot in
 // place (trapped there, the event queued). A one-byte instruction at the end
 // executed while its byte was away leaves the thread there too; that is why
 // such an owner waits while the byte is away (RunPastEndIsAway).
-function TWinDebugger.RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64): Boolean;
+function TWinDebugger.RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64;
+  out StepOnItsWay: Boolean): Boolean;
 begin
   Pc := 0;
+  StepOnItsWay := False;
   var Regs: TRegisterSnapshot;
   if (not ReadThreadRegisters(Tid, Regs)) or (Regs.Pc = 0) then
     Exit(False);
@@ -3144,7 +3174,20 @@ begin
     {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
     Exit(not (TrappedAtTheEnd and (FindBreakpointByVA(Run.ToVA) >= 0)));
   end;
+  if not Pending.EventSinceOnVA then begin
+    StepOnItsWay := True;
+    Exit(False);
+  end;
   Result := True;
+end;
+
+procedure TWinDebugger.SetRearmEventSinceOnVA(Tid: DWORD; Seen: Boolean);
+begin
+  var Pending: TPendingRearm;
+  if (not FPendingRearms.TryGetValue(Tid, Pending)) or (Pending.EventSinceOnVA = Seen) then
+    Exit;
+  Pending.EventSinceOnVA := Seen;
+  FPendingRearms[Tid] := Pending;
 end;
 
 procedure TWinDebugger.ParkRearmOwner(Tid: DWORD; const Pending: TPendingRearm; const Why: string);
@@ -3180,11 +3223,21 @@ begin
     // kept every other thread suspended while it ran free.
     // (Armed while handling this event: it stands on its address, put there
     // by the arm. Not read -- the commonest continue, a hit that does not stop.)
-    var Pc: UInt64;
-    if (Tid <> FRearmArmedInEventTid) and RearmOwnerHasLeft(Tid, Owing.Value, Pc) then begin
-      Inc(FStaleRearmOwnersCompleted);
-      CompletePendingRearm(Tid, True, Format('its thread had left the instruction: found at $%x at a continue', [Pc]));
-      Continue;
+    // Past the instruction with its single step still to come, it is kept,
+    // and runs as an owner until that step arrives. Found on the address, it
+    // is released from it again by this continue.
+    if Tid <> FRearmArmedInEventTid then begin
+      var Pc: UInt64;
+      var StepOnItsWay: Boolean;
+      if RearmOwnerHasLeft(Tid, Owing.Value, Pc, StepOnItsWay) then begin
+        Inc(FStaleRearmOwnersCompleted);
+        CompletePendingRearm(Tid, True, Format('its thread had left the instruction: found at $%x at a continue', [Pc]));
+        Continue;
+      end;
+      if StepOnItsWay then
+        Inc(FRearmStepsFoundOnTheirWay)
+      else if Pc = Owing.Value.VA then
+        SetRearmEventSinceOnVA(Tid, False);
     end;
     // Waits for the byte at its run's end; the hold keeps it as it is.
     if RunPastEndIsAway(Tid) then
@@ -4262,6 +4315,11 @@ end;
 function TWinDebugger.StaleRearmOwnersCompleted: Integer;
 begin
   Result := FStaleRearmOwnersCompleted;
+end;
+
+function TWinDebugger.RearmStepsFoundOnTheirWay: Integer;
+begin
+  Result := FRearmStepsFoundOnTheirWay;
 end;
 
 function TWinDebugger.RearmOwnersFoundSuspended: Integer;
@@ -7253,6 +7311,12 @@ end;
 
 procedure TWinDebugger.NoteEventInHand(const Ev: TDebugEvent);
 begin
+  // An event of a thread that owes a re-arm: found past its instruction from
+  // now on, it is no longer on its way to its single step (RearmOwnerHasLeft).
+  // Both pumps come through here, so a single step consumed inside a
+  // synthetic call counts too.
+  if FPendingRearms.Count > 0 then
+    SetRearmEventSinceOnVA(Ev.dwThreadId, True);
   FRearmArmedInEventTid := 0;
   FEventInHand := Default(TEventInHand);
   FEventInHand.Pending   := True;
@@ -8730,6 +8794,7 @@ begin
           SuspendInt3At(BpVA);
           SetRIP(Ev.dwThreadId, BpVA);
           SetTrapFlag(Ev.dwThreadId, True);
+          SetRearmEventSinceOnVA(Ev.dwThreadId, False);
           DapLog(Format('BP at $%x re-planted under tid %d before its re-arm step: stepped again',
             [BpVA, Ev.dwThreadId]));
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
@@ -8748,6 +8813,7 @@ begin
             FPatchMap.CountLateTrap;
           SetRIP(Ev.dwThreadId, BpVA);
           SetTrapFlag(Ev.dwThreadId, True);
+          SetRearmEventSinceOnVA(Ev.dwThreadId, False);
           DapLog(Format('BP at $%x: tid %d trapped on a byte of ours that went back before its re-arm step: ' +
             'stepped again', [BpVA, Ev.dwThreadId]));
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
@@ -11465,9 +11531,10 @@ begin
             var Owed: TPendingRearm;
             if FPendingRearms.TryGetValue(Ev.dwThreadId, Owed) and (Owed.VA <> HitVA) then
               CompletePendingRearm(Ev.dwThreadId, True, 'it trapped elsewhere inside a synthetic call');
-            if FPendingRearms.ContainsKey(Ev.dwThreadId) then
-              SetTrapFlag(Ev.dwThreadId, True)
-            else
+            if FPendingRearms.ContainsKey(Ev.dwThreadId) then begin
+              SetTrapFlag(Ev.dwThreadId, True);
+              SetRearmEventSinceOnVA(Ev.dwThreadId, False);
+            end else
               ArmPendingRearm(Ev.dwThreadId, HitVA, True);
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Continue;
@@ -12258,6 +12325,7 @@ begin
   var Waiting := TList<DWORD>.Create;
   try
     Waiting.AddRange(Trapped);
+    var EventsRead := 0;
     var Started := GetTickCount64;
     while GetTickCount64 - Started < LIMIT_MS do begin
       var Timeout: DWORD := 0;
@@ -12318,10 +12386,13 @@ begin
           FRunning   := False;
         end;
       end;
+      Inc(EventsRead);
       ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, Status);
       if FHasExited then
         Break;
     end;
+    DapLog(Format('Detach: %d thread(s) owed an event, %d event(s) read before the detach, in %d ms',
+      [Length(Trapped), EventsRead, GetTickCount64 - Started]));
     if Waiting.Count > 0 then
       DapLog(Format('Detach: %d thread(s) stood one byte behind a restored breakpoint byte and delivered ' +
         'no event in %d ms: taken to have run a one-byte instruction there', [Waiting.Count, GRACE_MS]));

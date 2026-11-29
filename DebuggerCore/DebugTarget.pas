@@ -569,6 +569,12 @@ type
     /// seen.</summary>
     /// <returns>Count since the engine was created.</returns>
     function StaleRearmOwnersCompleted: Integer;
+    /// <summary>Times a thread that owes a re-arm was found past its
+    /// instruction at a continue with no event of it read since it stood on
+    /// the address: its single step was still to come, and the re-arm was
+    /// kept for it.</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function RearmStepsFoundOnTheirWay: Integer;
     /// <summary>Times a thread that owes a re-arm was found suspended by
     /// another party at a continue, and nobody was held for it.</summary>
     /// <returns>Count since the engine was created.</returns>
