@@ -559,12 +559,20 @@ asks which source lines ran; several programs can add to one result, and the
 built binaries of the project under test can fix what the percentage is a
 percentage of.
 
-- **One-shot probes.** Every line in scope carries a breakpoint byte that is
-  taken away at its first hit: the collection knows that a line ran, not how
-  often. Hits therefore read `N+`, a lower bound, never a count: `1+` after one
-  run ("ran, at least once"), `2+` for a line with two pieces of code that both
-  ran, and one more for each further run of a session that holds several. It is
-  **line** coverage, not branch or condition coverage.
+- **Counting probes (increment 11).** Every line in scope carries a probe
+  that counts each pass where one fits -- the call that ends the line's first
+  block retargeted, a jump or a call to a trampoline that counts and runs what
+  it displaced -- which is most lines (on the large images measured, 96 % of
+  the x64 records and 90 % of the x86 ones). Hits read the count. A line no
+  counting probe fits carries a one-shot (a breakpoint byte taken away at its
+  first hit) and reads `N+`, a lower bound: `1+` after one run, one more for
+  each further run of a session that holds several. **`exactCounts: true`**
+  counts those lines too, with a breakpoint byte the debugger counts at every
+  pass -- one debug event (about 60 µs) per pass, so a hot loop through such a
+  line is slow. A line whose probe stopped counting before the end (its
+  displaced instruction faulted, a breakpoint was set inside it, memory was
+  written over it) also reads `N+`. Every table's header says which kind of
+  number it shows. It is **line** coverage, not branch or condition coverage.
 - **One collection per debug session**, one at a time. The debugger stays
   usable while it runs: breakpoints, steps and evaluations work as without it.
 - **Results live in a database per session** (SQLite, `session.db`) under
@@ -589,11 +597,12 @@ percentage of.
 | `appendTo` | a stored session (an id, or a name only one session has) this run is added to, instead of creating one — see "Several programs, one session". Not together with `name` |
 | `reference` | paths of the built binaries of the project under test, read into the session before the run — see "The reference: what the percentage is a percentage of" |
 | `startPaused` | arm now, record from `profile_resume` on — see "Pause, resume, clear, snapshot" |
+| `exactCounts` | `true`: count the lines no cheap counting probe fits too (else they read `N+`), at a debug event per pass |
 | `acceptBreakpointBytesLeftBehind` | required (`true`) to collect in a process attached with `killOnDetach` false — see below |
 
-A field the plan names for a later increment (`level`, `exactCounts`,
-`intervalMs`) is refused by name, and so is an unknown one: nobody should
-believe exact counts or a sampler are in force. A malformed scope entry is
+A field the plan names for a later increment (`level`, `intervalMs`) is
+refused by name, and so is an unknown one: nobody should believe a sampler is
+in force. A malformed scope entry is
 refused naming every offender. A refused `profile` -- an `appendTo` that names
 no session and a `reference` that cannot be read included -- refuses the
 launch before a process exists, and nothing of it stays on disk.
@@ -675,7 +684,8 @@ launch's `profile`) and adds a run to it. Lines are matched by source file and
 line number, so a unit two test programs link is one set of lines, and each
 program's own units are lines only it can cover.
 
-- A line that ran in two runs reads `2+`: one-shot probes add one per run.
+- Counts add up: a line that ran 9 times in each of two runs reads `18`; on a
+  one-shot it reads `2+` (one per run).
 - The runs may be written by different server processes, and **at the same
   time**: every write is one transaction of the session's database. While one
   of them still collects, the session reads `collecting`; the run that ends
@@ -729,21 +739,22 @@ becomes a line of the session, covered or not.
 **Pause, resume, clear, snapshot.**
 
 - `profile_pause` — stops recording without ending the collection.
-  **Every probe stays where it is**; a probe that is hit while paused is taken
-  away as at any hit (the thread has to run its instruction) and NOT recorded,
-  and `profile_resume` writes those back. So a line that ran only while paused
-  reads `0`, and a line that ran while paused and again afterwards reads `1+`.
-  The alternative -- taking every probe out at the pause and arming them again
-  at the resume -- was not chosen: it stops every thread twice for writes over
-  the whole scope and has to analyse modules that loaded meanwhile, where this
-  costs one debug event per line the program runs while paused (about 60 µs,
-  once per line) and nothing at the pause itself. `profile_status` shows
-  `state: paused` and `parked` (probes waiting to be written back).
-  `armed + parked + hits = probes` at any moment.
+  **Every probe stays where it is.** A counting probe goes on counting and the
+  debugger leaves out what it gained while paused (its value is read at both
+  ends): a line that ran 3 times before the pause, 5 times while paused and
+  twice after reads `5`. A one-shot that is hit while paused is taken away as
+  at any hit (the thread has to run its instruction) and NOT recorded, and
+  `profile_resume` writes those back. So a line that ran only while paused
+  reads `0`. The alternative -- taking every probe out at the pause and arming
+  them again at the resume -- was not chosen: it stops every thread twice for
+  writes over the whole scope and has to analyse modules that loaded
+  meanwhile. `profile_status` shows `state: paused` and `parked` (one-shots
+  waiting to be written back).
 - `profile_resume` — records again; also what ends a `startPaused`.
 - `profile_clear` — forgets what the running collection recorded so far **in
-  this run** and writes the probes that had fired back: it measures from now
-  on. In a session with earlier runs (`appendTo`) their hits stay.
+  this run**: the counters' values now are the new zero, and the one-shots
+  that had fired are written back. It measures from now on. In a session with
+  earlier runs (`appendTo`) their hits stay.
 - `profile_snapshot` — writes what was recorded so far into the database and
   returns the status with `lines`, `linesCovered`, `percent`, `newlyRan`. The
   query tools do this by themselves; a snapshot is for another process that
@@ -764,9 +775,13 @@ becomes a line of the session, covered or not.
 - `profile_status` — the collection of this debug session: `state`
   (`collecting`, `paused`, `ready`, `failed`; `idle` with `lastStoredSession`
   when none was started), `sessionId`, `mode`, `armedAtLaunch`, `scope` (the
-  rule that decides it, in words), `database`, `probes` (line records that
-  carry or carried a probe: what the session counts), `hits` (of those, fired
-  so far), `armed` (probes in the program right now), `parked` (while paused),
+  rule that decides it, in words), `exactCounts`, `database`, `probes` (line
+  records that carry or carried a probe: what the session counts), `hits` (of
+  those, the ones that ran so far), `armed` (probes in the program right now:
+  counting probes and one-shots), `probeForms` (the probes in the program now
+  by form: `retargetedCall`, `jump`, `callForm`, `entered`, and `oneShot`, the
+  records on one-shots), `enteredPasses` (passes counted through `entered`
+  probes, one debug event each), `parked` (while paused),
   `pending` (modules not fully armed yet: wait for 0 before a run whose first
   lines matter on a 32-bit target), `stops`, `runEndsInSeconds` (a
   `profile_run` with a duration), and `modules` — only the measured ones —
@@ -857,15 +872,21 @@ total = lines with code in the reference CoverageAccumApp.exe, plus 4 line(s) fo
 A reference of several binaries is named `A.bpl + B.bpl`, and `+ N more` past
 the third.
 
+The third line says how to read the hits: `hits are exact counts; ...` when
+every line that ran was counted, `hits are exact counts, except "N+" = ran, at
+least N times (no counting probe fits the line; exactCounts counts it); ...`
+when some carry a one-shot, and the stage 1 text (`hits "N+" = ran, at least N
+times (one-shot probes do not count); ...`) for a session of one-shots only.
+
 ```
-session=20261128-191721-at_launch-coverage mode=Coverage state=ready runs=1 name="at launch"
+session=20261129-064416-CountingSample-coverage mode=Coverage state=ready runs=1
 total = lines with code in scope found in the measured modules (no reference: code that no measured module links is not in the total)
-hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage
-   lines  covered       %    calls  routine  (by routine, by name)
-       3        3  100.0%       1+  CoverageStartLib.Coveragestartlib
-       3        3  100.0%       1+  CoverageStartLib.LibAnswer
-       5        4   80.0%       1+  CoverageStartPkgUnit.PkgUnitValue
-      31       28   90.3%           TOTAL (session)
+hits are exact counts, except "N+" = ran, at least N times (no counting probe fits the line; exactCounts counts it); line coverage, not branch coverage
+   lines  covered       %    calls  routine  (by routine, most run first; 12 of 43 rows)
+       6        6  100.0%     1973  CountingSample.Fib
+      16       16  100.0%       41  CountingSample.Classify
+       5        5  100.0%       17  CountingSample.RaiseWhen
+     323      266   82.4%           TOTAL (session)
 ```
 
 The `TOTAL (session)` row is the session's own total, not the sum of the rows
@@ -882,16 +903,23 @@ C:\src\CoverageStartUnit.pas
 ```
 
 ```
-C:\src\CoverageStartPkgUnit.pas  session=20261128-191721-at_launch-coverage state=ready
-hits: "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no code. 6 of 7 line(s) with code ran (85.7%)
+C:\src\CountingSample.dpr  session=20261129-064416-CountingSample-coverage state=ready
+hits: exact counts, "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no code. 266 of 323 line(s) with code ran (82.4%)
+routine "Loops": 1 routine(s) of this file match
   line   hits  source
-    18         function PkgUnitValue: Integer;
-    19     1+  begin
-    20     1+    Result := GPkgInit;                         // {BP:CS_PKG_FUNC}
-    21     1+    if Result = MaxInt then
-    22      0      Result := 0;                              // {BP:CS_PKG_NEVER}
-    23     1+  end;
+   116      1  begin
+   117     26    for var I := 1 to 25 do
+   118     25      Tick(1);
+   119      1    var J := 0;
+   120     18    while J < 17 do begin
+   121     17      Tick(2);
+   122     1+      Inc(J);
+   123           end;
 ```
+
+A loop header's count is the sum of its records: the entry and the back edge
+(`26` for a loop of 25). `Inc(J)` is too short for any counting probe and
+reads `1+`; with `exactCounts` it reads `17`.
 
 A narrowed listing (`routine`, `onlyUncovered`) prints `...` where it skips
 lines. When the file changed on disk since the session recorded it, a `note:`
@@ -929,9 +957,8 @@ What is measured, and what is not:
   not recorded: its probe is put back when the call ends.
 - Two different images of the same file name in one process are measured as
   one module.
-- Not built yet: hit counts (stage 2: the probes that count), the sampling and
-  instrumenting profilers, a DDK project as the `reference` field of a
-  collection (`coverage_reference` takes one).
+- Not built yet: the sampling and instrumenting profilers, a DDK project as
+  the `reference` field of a collection (`coverage_reference` takes one).
 
 No raw DAP identifiers cross the boundary: frames carry a semantic `index`,
 breakpoints a `file|line` id, variables a formatted value.

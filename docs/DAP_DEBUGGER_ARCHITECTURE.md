@@ -2426,11 +2426,14 @@ the second table of the map of patched bytes.
 | `LineProbes.pas` | `TLineProbeRequest.Counting`: a standing request armed at the same moments as one-shots ("When a module's probes go in"); `TLineProbeHost.Counts` |
 | `WinDebuggerBase.pas` | memory near a module, the live state at a write, and the hooks below |
 
-Nothing reaches it from MCP or DAP yet: the coverage collector still arms
-one-shots (increment 11 chooses per line). `ICountingPatchTarget` is an
-interface of its own, not more methods on `ICodePatchTarget`: that one has a
-recording fake in the tests, and the counting types would make the two units
-depend on each other.
+Its user is the coverage collector ("Coverage collector", stage 2, increment
+11): a counting site on every record a form fits, a one-shot on the rest.
+`ICountingPatchTarget` is an interface of its own, not more methods on
+`ICodePatchTarget`: that one has a recording fake in the tests, and the
+counting types would make the two units depend on each other. The operations
+of a collection on its probes (`ClearProbeHits`, `RearmFiredProbes`,
+`PauseProbes`, `ResumeProbes` of `ICodePatchTarget`) reach the counting probes
+as well: below, "Counts".
 
 ### The forms as built
 
@@ -2445,6 +2448,7 @@ memory); the rest of a displaced span keeps its bytes.
 | retargeted call, through memory (5+ bytes) | `90`... `E8 rel32` → T, ending where the call ended | payload, `jmp` through the same operand (re-based when RIP-relative) | the same; refused when the operand is read through the stack pointer |
 | jump | `E9 rel32` → T | payload, displaced run re-based, `jmp S + n` | jump rule points 1-4 and 6 (point 5 at the write) |
 | call form (x64) | `E8 rel32` → T | `mov dword [rsp], lo(T+16)`, `mov dword [rsp+4], hi(T+16)`, `ret`; payload; displaced run; `jmp S + n` | points 1-5: a site where the system unwinder reads |
+| entered by `$CC` (only with exact counts) | `CC` on the line record | the instruction re-based, `jmp S + n`; none when the relocator refuses it (a call): stepped in place | a confirmed record no form above fits |
 
 The payload, the same for every form: x64 `9C | F0 48 FF 05 d32 | 9D`
 (`pushfq; lock inc qword [rip+counter]; popfq`, 10 bytes); x86
@@ -2464,10 +2468,14 @@ the routine -- has no barrier, line start or table strictly inside, no call,
 every instruction relocatable, and on x64 no instruction in the window of a
 return address: a jump there; else the first such site barred only by rule 6:
 the call form (x64). A routine whose entry only a MAP names (x86 anonymous
-methods) gets no counting form: a multi-byte patch is not written on a decode
-that may have started in data. A record no form fits gets `cfNone` and the
+methods) gets no patch form: a multi-byte patch is not written on a decode
+that may have started in data. A record no patch fits gets `cfNone` and the
 reason; which fallback it deserves (a one-shot, nothing) is the caller's
-decision.
+decision -- unless the request allows the `$CC`-entered form
+(`TCountingFormOptions.AllowEntered`, a collection with exact counts): then
+every confirmed record no patch fits gets it (`ChooseEnteredForm`), the
+MAP-only ones included, since a `$CC` displaces nothing a decode from data
+could have misplaced (a one-shot goes there too).
 
 Measured (`DevTools\LineProbeCost -file -counting`, shares of the confirmed
 records):
@@ -2488,6 +2496,31 @@ jump column to the retargeted one. Without a form, large x64 image: 101 481
 a barrier in every candidate span, 7 360 too short, 2 898 a call in every
 span, 24 incomplete routines; x86: 147 044 too short, 124 405 a barrier,
 6 063 a call, 545 incomplete.
+
+### The `$CC`-entered form
+
+Increment 11; only for a collection with exact counts, on the records no
+patch fits. The site is one `$CC` on the line record, owned by the counting
+table like any span (`Written` 1, `Patch[0] = $CC`, `Span` the instruction's
+length): installed, withdrawn, compared, overlaid and dropped at an unload as
+every site is. The count is the debugger's own (`LastCount`, no counter in the
+target). At install the instruction is relocated alone: when the relocator
+takes it, its copy and a jump back to the next instruction are the site's
+trampoline; when it refuses (a call: calls are never displaced; anything else
+it refuses), or no pool is in reach, or the copy fails its check, the site has
+no trampoline and is stepped in place.
+
+| the trap | what happens |
+|---|---|
+| a thread executes the `$CC` (`ConsumeEnteredTrap`, ahead of the breakpoint list, after the one-shot hook) | counted; with a copy the thread is sent there (`SetRIP`, one debug event); without one the program's byte goes back (`TakeEnteredByteAway`, compared first), the thread is rewound and runs the instruction under a pending re-arm with `EnteredCounted` set (the hold keeps the other threads off the line, a `rep` is run past, an exception or the thread's exit completes it), and `RearmInt3At` writes the `$CC` back (`PutEnteredByteBack`, compared first): two debug events |
+| a breakpoint record planted on the site | the breakpoint is on top, as on every counting site: it saved the patch's first byte (`PlantInt3` forces `$CC` even while a pass in place has the byte away), its hit is its own and nothing is counted; when the thread runs on, the re-arm single step executes the site's `$CC` and the pass is counted then. Both owners get every pass, one debug event apart |
+| a thread counted for this pass traps on the address again before its single step (the byte planted again under it: another owner's re-arm, a breakpoint) | not a second pass: the records there are suspended, the byte goes away again and the thread runs on (this precedes the breakpoint-on-top rule: deferring to the breakpoint there looped for ever) |
+| a trap from a site that is no longer installed (taken away while the trap was queued) | counted, rewound (`EnteredLateTrap`); `HeldAnInt3OfOurs` answers for every entered site, so the detach's drain rewinds such a thread too |
+| inside a synthetic call | the calling thread's pass is not counted (it is the debugger's own doing); another thread's is. With a copy either goes there; in place the calling thread goes through the call's own skips, another thread through a pending re-arm, as breakpoints do in the pump |
+| a step in flight on the thread | counted; the copy is stepped through like any trampoline (`StepOnThroughTrampoline`), the pass in place lands through the re-arm and is judged as the step's |
+
+The trap flag survives the breakpoint trap, so a thread that owes a re-arm, or
+is being stepped, makes its single step after the copied instruction.
 
 ### Memory near a module
 
@@ -2533,7 +2566,34 @@ Withdrawing compares every span with the patch before it gives the
 program's bytes back, per span; a span that is not wholly the patch any more
 is left alone and lost. A thread standing inside the written bytes (only
 possible after the nops of a retargeted call through memory) is moved to the
-site first. The counter stays readable after a withdraw.
+site -- once the span is known to be still ours, never before: bytes the
+program wrote there are its own, and so is a thread inside them (review of
+increment 10; `Withdraw_MovesAThreadOnlyOutOfASpanThatIsStillOurs`, control:
+the move before the compare moves both threads). The counter stays readable
+after a withdraw.
+
+**Withdrawn sites that come back.** A site withdrawn with its collection
+(`DisarmCountingProbes`: `profile_stop`, the end of a collection that leaves
+the program running, a detach) is marked reusable, and the next request for
+its mapping installs it again in place -- its own trampoline and counter --
+when the program's bytes there are still the ones it saved and rule 5 holds.
+Without that a second collection in the same process found every record's
+site taken (`csrBadSite`) and fell back to one-shots. A site withdrawn for a
+reason -- a fault sent back, a breakpoint inside its span, a memory write over
+it -- or lost never comes back in its mapping: a displaced instruction that
+faulted would fault again in the copy at every pass (a debug event and a
+withdraw each), the breakpoint may still be there, and written bytes need a
+new analysis. Its count stops there and is reported as a lower bound
+(`TCountingProbeCount.Exact` False: `N+`). A pause and a clear withdraw
+nothing: the counters go on and the counts are corrected (below).
+
+**One-shots never inside a span** (review of increment 10).
+`ArmOneShotProbes` refuses an address an installed site's span holds
+(`TCodePatchArmOutcome.InsideCountingSpan`): on the site it would overwrite the
+patch's first byte, further in it would sit in bytes that do not run while
+the patch is in. `OneShots_AreNeverArmedInsideACountingSpan`; control: without
+the guard the one-shots land in the spans and both bitnesses die with
+`$C0000005`.
 
 ### Breakpoints over counting sites
 
@@ -2550,18 +2610,41 @@ site first. The counter stays readable after a withdraw.
 
 | where | what |
 |---|---|
-| a first-chance fault in a trampoline (main loop, first thing in `HandleException`; the pump of a synthetic call, other threads) | `RedirectTrampolineFault`: the site is taken away, the thread put at the program's address of the faulting instruction (for the head and the payload: the site) with the stack pointer the program had there (the relocator's `StackAdjust` for a call copied as a jump, plus what the head pushed), continued with `DBG_CONTINUE`; the instruction faults again where the program's tables expect it. Announced once per fault. A site whose bytes are not the program's again is not redirected. A fault of the CALLING thread of a synthetic call ends the call as before (its context goes back to the stop) |
+| a first-chance fault in a trampoline (main loop, first thing in `HandleException`; the pump of a synthetic call, other threads) | `RedirectTrampolineFault`: the site is taken away, the thread put at the program's address of the faulting instruction (for the head and the payload: the site) with the stack pointer the program had there (the relocator's `StackAdjust` for a call copied as a jump, plus what the head pushed) and, inside a payload, the program's flags from the stack (on x86 the `lock add` has changed the register by the time the `lock adc` faults), continued with `DBG_CONTINUE`; the instruction faults again where the program's tables expect it. A guard page fault happens once (the system takes the guard away as it raises it): the guard is put back on the page first (`GuardPageArmedAgain`), and when that fails the fault is passed on as it stands. Announced once per fault. A site whose bytes are not the program's again is not redirected. A fault of the CALLING thread of a synthetic call ends the call as before (its context goes back to the stop) |
 | a stack walk | both `FillStackWalkContext` (x64 and the x86 override) map the seed: PC to the program's address, SP plus the push |
-| a stop | frame 0 comes from the mapped seed; a step never stops inside (below); a fault never stops inside (above) |
+| a stop | frame 0 comes from the mapped seed; the stop address of an attach stop (`ProgramPc`); a step never stops inside (below); a fault never stops inside (above) |
 | a data breakpoint report | the address is mapped before it is recorded and reported |
-| the sampler | `TStackSampler.PcMapper`, applied before the walk (no sampler is wired to a session yet) |
-| registers | NOT mapped: `get_registers` / DAP Registers show the machine state |
+| the sampler | `TStackSampler.PcMapper`, applied before the walk; what a sampler assigns there is the engine's `IStackSampleTarget.SamplePcMapper` (the test rig and `SampleWalkCost` do; no session creates a sampler before increment 13) |
+| registers (the user's view: `GetRegisters`, so `get_registers`, DAP Registers, a register in an expression) | the program's state: program counter and stack pointer mapped, and inside a payload the flags read from the stack (`ShowProgramState`). A write of the program counter, the stack pointer or the flags of a thread inside a trampoline, and a jump to a line, are refused (`ControlRegisterWriteRefused`): on a thread that has pushed the flags in a payload it would leave the stack a word short (measured: both bitnesses crash). Every other register is written as always. The engine's own logic reads the machine (`ReadThreadRegisters`, `CurrentRIP`, `CurrentRSP`) |
 
 `MapAddress` keeps, per site, every instruction boundary of the trampoline:
-the program's address it stands for, what to add to the stack pointer, and
+the program's address it stands for, what to add to the stack pointer,
 whether it is the first byte of a copied instruction (the copy's positions
 come from the relocator, `PositionAt`; the head's are the site with what the
-head has pushed). It takes the table's lock: any thread may ask.
+head has pushed), and whether the program's flags are on the stack there
+(`MapAddressFully`). It takes the table's lock: any thread may ask. So does
+`Overlay`, which walks the modules and marks a site lost when the program
+wrote over it, and every change of a site's state (review of increment 10:
+the overlay did not, and a reader off the pump thread raced installs and
+unloads; `Overlay_TakesTheTablesLock`). The range scans (the overlay, the check
+before a memory write) start from the index (`IndexAtOrBefore` of the window
+minus the longest span); the write check used to look at every site of every
+module (`SitesTouching_GoesThroughTheIndex_...`: 200 sites, at most 4 looked
+at for a one-byte write; control: 200).
+
+### Counts
+
+What `CountingProbeCounts` reports per line record is what a collection
+records: the counter as last read minus what the last clear took as zero
+(`ClearCounts`: every counter's value now; a clear, the start of a
+collection), and while paused the value at the start of the pause
+(`PauseCounts`); the end of a pause adds what the counters gained during it to
+that zero (`ResumeCounts`). The counters in the target are never written: no
+lock is needed against the threads that increment them. The `$CC`-entered
+form's counts follow the same rule. A count is `Exact` unless one of its
+sites stopped counting (withdrawn for a reason, or lost). Counts of mappings
+that went are kept by result key, with their exactness, and forgotten by a
+clear.
 
 ### Stepping
 
@@ -2620,6 +2703,12 @@ held a `$CC` (a thread at the end of a span owes nothing).
 | detach withdraws | `Detach_WithCountingSites_...` | off: the program still computes the same (a trampoline is complete code), the site does not hold the program's bytes |
 | install under a breakpoint gives it the patch's first byte | `Breakpoint_OnASiteOfEachForm_...` | off: the jump and call-form sites with the breakpoint first die or hang (x64 exit 1, x86 still running at the timeout); a retargeted call is unaffected (its first byte is the program's) |
 | rule 6 in the choice | `Rule6_JumpsWhereTheUnwinderReads_...` | is itself the control: with rule 6 off the x64 program does not end as alone |
+| the program's flags from the stack at a payload fault | `PayloadFault_AfterThePayloadChangedTheFlags_...` | off: the site runs with the register's flags, both bitnesses |
+| the guard put back before a guard page fault is sent back | `GuardPageFault_InATrampoline_...` | off: the program sees `guard=2/2` instead of `3/3`, both bitnesses |
+| a one-shot refused inside a span | `OneShots_AreNeverArmedInsideACountingSpan` | off: 560 / 614 one-shots in spans, both programs die with `$C0000005` |
+| the user's view of a thread in a payload, control writes refused | `ThreadInsideAPayload_RegistersShowTheProgram_...` | off: the view shows the trampoline, the payload's flags, a stack pointer a word short; the write of the program counter is accepted and both programs crash |
+| the `$CC`-entered hook, rule "counted already" before "breakpoint on top" | `Entered_BreakpointOnASite_...` | counted at the breakpoint's own trap too: 18 for 9 passes; the site stepped in place loops (2 stops of 7, the program still running at the timeout) |
+| the `$CC` written back when a pass in place completes (`RearmInt3At`) | `Entered_LinesNoPatchFits_...` | off: the site stepped in place counts 1 of 7 passes (its byte never comes back) |
 
 ### Cost
 
@@ -2639,14 +2728,46 @@ exit code 0 (nothing mismatched) like the plain run, 2.43 billion passes
 counted, 1.56 s -> 6.71 s (median of 3): the atomic increment on counters
 two workers share. That is increment 11's overhead question.
 
+Increment 11, the same workload (2 571 confirmed lines: 1 038 retargeted
+calls, 1 307 jumps, 76 call forms, 150 without a form; 2.65 billion passes,
+median of 3, `DAP_LOG=0`):
+
+| `PrebuildIdx -verify` | no probes | counting probes | per pass |
+|---|---|---|---|
+| one worker (`-j 1`) | 1.64 s | 7.79 s | 2.3 ns |
+| eight workers (`-j 8`) | 1.22 s | 10.97 s | 3.7 ns |
+| eight workers, one counter per 64-byte line (experiment, not kept) | 1.23 s | 11.16 s | -- |
+
+The cost with one worker is `pushf` / `lock inc` / `popf` uncontended; with
+eight it is the same counters incremented by every worker (true sharing: the
+workers run the same parsing lines). Giving every counter a cache line of its
+own changed nothing, so false sharing between neighbouring counters is not
+the cause, and the stride stays 8 bytes. Per-thread counters would remove the
+sharing at the price of a thread-local slot, a register and a counter array
+per thread and site, summed at every read; not built. A program whose hot
+lines run on many threads at once pays this.
+
+The `$CC`-entered form (`LineProbeCost -live -counting -exact`, median of
+5): on `CountingSample` x64 244 616 passes through 45 entered sites cost
+10.8 s against 0.09 s counting -- 43.8 µs a pass; x86 162 396 passes through
+60 sites, 52.9 µs a pass. Stepped in place a pass is two debug events.
+`PrebuildIdx -verify` with exact counts was not run to its end: its lines
+without a form include loop lines it passes hundreds of millions of times.
+
+Without a collection the breakpoint path costs the same
+(`BreakpointHitCost`, `ProfilerSample -spin 20000`, the engine of `HEAD`
+before and the changed one after, two rounds each): x64 151.0 / 153.8 µs
+before, 152.3 / 153.1 after; x86 201.6 / 172.1 before, 178.4 / 180.8 after.
+
 ### Limits
 
-- No `$CC`-entered form yet (a debug event that counts and sends the thread
-  to a trampoline): a record without a counting form has none.
+- The `$CC`-entered form costs a debug event per pass (two in place): on a
+  line in a hot loop it dominates the run ("Cost").
 - The flags are always saved: no liveness proof.
-- Sites are never installed again once withdrawn (a fault, a breakpoint
-  inside the span, a memory write): increment 11's pause and clear must
-  decide whether they come back.
+- A site withdrawn for a reason (a fault, a breakpoint inside the span, a
+  memory write) does not come back in its mapping; its line reads `N+` from
+  then on, with exact counts too. A displaced instruction that faults is the
+  common case (`NilRead` in the fixture).
 - The call form is refused in a process with hardware shadow stacks
   (`GetProcessMitigationPolicy`); not tested.
 - A hooking library that copies a routine's first bytes copies a patch's
@@ -2973,9 +3094,42 @@ that session, 0.9 s. The fixtures' `CoverageAccumApp.exe` (43 records): 45 ms.
 ## Coverage collector
 
 `docs/PROFILER_COVERAGE_PLAN.md`, increments 7 and 8: coverage, stage 1 — which
-lines ran — and the whole lifecycle of a collection. The first user of the code
-map, the scope, the line probes and the store together, and the first thing
-above the session that a front end can call.
+lines ran — and the whole lifecycle of a collection; increment 11: stage 2,
+how often (below, "Stage 2: counts"). The first user of the code map, the
+scope, the line probes and the store together, and the first thing above the
+session that a front end can call.
+
+### Stage 2: counts
+
+The request a collector makes for a module (`ConsiderLoaded`) is for counting
+probes (`TLineProbeRequest.Counting`, `TCountingFormOptions.AllForms`) with a
+one-shot on every confirmed record no counting site took
+(`OneShotFallback`: no form fits, or the engine refused the site at the
+write); `TProfileSpec.ExactCounts` adds the `$CC`-entered form for the
+records no patch fits, so that only refused sites keep a one-shot. What a
+module's probes are (`Register`) is the one-shots armed, parked or hit plus
+every counting site in whatever state and every count kept from a mapping that
+went. A write (`WriteHits`) reads the counts and the one-shot hits of each
+module (`ReadResults`) and makes two store writes: exact counts, and lower
+bounds -- a count that stopped before the end, a one-shot as 1, a one-shot
+folded into the count of the same record (a later mapping where its site was
+refused). `TProfileStore.AddHits` takes them with `Exact` False; both are
+cumulative over the run, and the store adds what is new since the run's last
+write, so a snapshot followed by the final write counts once and `appendTo`
+sums runs. A snapshot writes nothing while the sum of the counts and the
+records that ran are unchanged.
+
+| | one-shot (stage 1, and the fallback) | counting site |
+|---|---|---|
+| a line's hits | `1+` per run (a lower bound) | the count; `N+` when the site stopped counting |
+| pause | a hit parks the probe (byte back, nothing recorded), the resume writes it back | the site stays and counts; the engine leaves out what the counter gained while paused |
+| clear | the fired probes are written back, this run's hits forgotten | the counters' values now are the new zero; this run's hits forgotten in the store |
+| a second collection in the process | `ClearProbeHits`, fired probes armed again | `ClearCounts`; the sites the first one took away cleanly come back (above) |
+
+`profile_status` gives the forms in the program now (`probeForms`), whether
+the collection counts exactly (`exactCounts`) and the passes through
+`$CC`-entered sites (`enteredPasses`); `armed` counts the counting sites with
+the one-shots.
 
 | unit | what |
 |---|---|
@@ -3216,7 +3370,9 @@ events; the numbers of "Code patches", "Cost" say what a large module costs.
 
 ### Limits
 
-- Stage 1: a line ran or did not; a hit reads `N+`.
+- A line no counting form fits reads `N+` unless the collection counts
+  exactly; with exact counts, a line whose site was withdrawn for a reason
+  (a displaced instruction that faults) reads `N+` from then on.
 - Without a reference the total is the lines the measured modules hold
   (increment 8).
 - A line the debugger's own call runs is not recorded; a line that ran before

@@ -1738,7 +1738,16 @@ DevTools\Win64\Debug\LineProbeCost.exe -file -counting C:\Athens\hydra_2\Win64\D
 
 rem COUNTING probes on every line of a program run to its end, against an unprobed run
 DevTools\Win64\Debug\LineProbeCost.exe -live -counting -n 3 -timeout 300 <PrebuildIdx built with -V> <symdir> -verify
+
+rem the same, plus a run with exact counts ($CC-entered form on the lines no patch fits)
+DevTools\Win64\Debug\LineProbeCost.exe -live -counting -exact -n 5 DebuggerTests\TestTarget\Win64\Debug\CountingSample.exe
 ```
+
+`-exact` (increment 11) adds a third run per repetition with the `$CC`-entered
+form allowed, and prints the entered sites planned and installed, the passes
+through them and the cost of one pass, `(exact - counting) / passes`
+(measured: 43.8 µs x64, 52.9 µs x86 on `CountingSample`). The count of sites
+stepped in place is read after the program has ended and reads 0.
 
 With `-counting`, `-file` prints the share of each counting form
 (`TLiveCodeAnalysis.CountingProbePlans`: retargeted call, jump, call form,

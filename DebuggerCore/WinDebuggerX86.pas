@@ -87,7 +87,8 @@ type
 
     function  ReadThreadRegisters(TID: DWORD; out Regs: TRegisterSnapshot): Boolean; override;
     function  SetThreadPc(TID: DWORD; VA: UInt64): Boolean; override;
-    function  SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean; override;
+    function  SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64; SetFlags: Boolean = False; Flags: Cardinal = 0): Boolean;
+      override;
     function  SetThreadTrapFlag(TID: DWORD; Enable: Boolean): Boolean; override;
     function  ReadDebugRegisters(TID: DWORD; out Regs: TDebugRegisters): Boolean; override;
     function  WriteDebugRegisters(TID: DWORD; const Regs: TDebugRegisters): Boolean; override;
@@ -289,7 +290,7 @@ begin
   Result := Wow64SetThreadContext(TH, Ctx);
 end;
 
-function TWin32Debugger.SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean;
+function TWin32Debugger.SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64; SetFlags: Boolean; Flags: Cardinal): Boolean;
 var
   Ctx: TWow64Context;
   TH:  THandle;
@@ -304,6 +305,8 @@ begin
     Exit;
   Ctx.Eip := DWORD(Pc);
   Ctx.Esp := DWORD(Sp);
+  if SetFlags then
+    Ctx.EFlags := Flags;
   Result := Wow64SetThreadContext(TH, Ctx);
 end;
 
@@ -340,6 +343,8 @@ var
   N:   string;
 begin
   Result := False;
+  if ControlRegisterWriteRefused(Name) then
+    Exit;
   TH := ThreadHandle(GetStoppedThreadId);
   if TH = 0 then
     Exit;

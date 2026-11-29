@@ -46,7 +46,7 @@ end;
 procedure AddProfilerTools(Tools: TJSONArray);
 begin
   Tools.Add(MakeTool('profile_start',
-    'Start a coverage collection on the live debug session: which source lines run from now on ' +
+    'Start a coverage collection on the live debug session: how often each source line runs from now on ' +
     '(to measure from the first instruction, pass profile to the launch tool, or use profile_run). One ' +
     'collection at a time. Returns its status as JSON.',
     [Prop('mode', 'string', '"coverage" (the default, and the only mode yet).'),
@@ -60,6 +60,8 @@ begin
      ArrayProp('reference', 'Paths of the built binaries of the project under test: read into the session, ' +
        'they fix the total and, without include, the scope (see coverage_reference).', ItemsOfType('string')),
      Prop('startPaused', 'boolean', 'Arm now, record from profile_resume on.'),
+     Prop('exactCounts', 'boolean', 'Count the lines no cheap probe fits too (else they read "1+"), at a debug ' +
+       'event per pass.'),
      Prop('acceptBreakpointBytesLeftBehind', 'boolean', 'Required to collect in a process attached with ' +
        'killOnDetach false: if the debugger died, its breakpoint bytes would stay in that process.')]));
 
@@ -78,6 +80,7 @@ begin
      Prop('name', 'string', AS_IN_START),
      Prop('appendTo', 'string', AS_IN_START),
      ArrayProp('reference', AS_IN_START, ItemsOfType('string')),
+     Prop('exactCounts', 'boolean', AS_IN_START),
      Prop('waitSeconds', 'integer', 'Longest time this call waits. Default 30, at most 600.'),
      Prop('durationSeconds', 'integer', 'End the collection after this long, and the program with it unless ' +
        'keepRunning. Default 0: until the program ends.'),
@@ -180,8 +183,8 @@ begin
      Prop('filter', 'string', 'Only files whose path contains this text, or matches it when it has * or ?.')]));
 
   Tools.Add(MakeTool('profile_annotate_source',
-    'A source file with the session''s hits beside each line (text): "1+" ran, 0 has code and did not ' +
-    'run, blank no code.',
+    'A source file with the session''s hits beside each line (text): a count, "N+" ran at least N times, 0 ' +
+    'has code and did not run, blank no code.',
     [Prop('sourceFile', 'string', 'Source file name or path, as coverage_summary by file lists it.', True),
      Prop('sessionId', 'string', SESSION_ID_DESC),
      Prop('routine', 'string', 'Only the routines matching this name; * and ? allowed.'),

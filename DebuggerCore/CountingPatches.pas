@@ -15,6 +15,9 @@
 //   call form      T:  mov [rsp], lo(T+16); mov [rsp+4], hi(T+16); ret
 //                      payload | displaced run, re-based | jmp S + n
 //   retargeted     T:  payload | jmp callee  (or jmp through the call's operand)
+//   entered        $CC at the site; T: the instruction re-based | jmp S + n,
+//                  or no trampoline at all (stepped in place). The debugger
+//                  counts each pass (CountEntered) and sends the thread to T.
 //
 // The payload is an atomic increment of the site's counter with the flags
 // saved around it: `pushf; lock inc qword [counter]; popf` on x64, a 64-bit
@@ -120,6 +123,23 @@ type
     AllowCallForm: Boolean;
   end;
 
+  /// <summary>Where a thread standing at an address of ours stands for the
+  /// program (<c>TCountingPatchTable.MapAddressFully</c>).</summary>
+  TCountingMapping = record
+    /// <summary>The program's address.</summary>
+    OriginalVA: UInt64;
+    /// <summary>Bytes to add to the thread's stack pointer for the program's.</summary>
+    StackAdjust: Integer;
+    /// <summary>The first byte of a copied instruction: the program itself can
+    /// stand there (not the head of a trampoline, not inside an expanded
+    /// branch, not the continuation).</summary>
+    AtInstructionStart: Boolean;
+    /// <summary>Inside a payload, between its <c>pushf</c> and its
+    /// <c>popf</c>: the program's flags are at the thread's stack pointer, and
+    /// the flags register holds what the payload made of them.</summary>
+    FlagsOnStack: Boolean;
+  end;
+
   /// <summary>The counting probes of one debugged process.</summary>
   TCountingPatchTable = class
   private type
@@ -131,6 +151,9 @@ type
       // program stands before that instruction. False in the head, inside an
       // expanded branch and at the continuation.
       AtStart: Boolean;
+      // Between the payload's pushf and popf: the program's flags are on the
+      // stack, at the thread's stack pointer.
+      FlagsSaved: Boolean;
     end;
 
     TPool = class
@@ -158,8 +181,18 @@ type
       CopyOffset: Word;
       Counter:    UInt64;
       // The counter's value as last read: what is reported once the process
-      // memory is gone.
+      // memory is gone. For the $CC-entered form the debugger's own count.
       LastCount:  UInt64;
+      // What a clear took as zero, and the value at the start of a pause:
+      // the count reported is LastCount (PauseMark while paused) - Baseline.
+      Baseline:   UInt64;
+      PauseMark:  UInt64;
+      // $CC-entered: the program's byte is in the target for a pass stepped
+      // in place.
+      Away:       Boolean;
+      // Withdrawn with the collection (not for a fault, a breakpoint in the
+      // span or a write over it): a later request may install it again.
+      Reusable:   Boolean;
       Positions:  TArray<TPos>;
     end;
 
@@ -195,6 +228,8 @@ type
     FPools:    TObjectList<TPool>;
     FTramps:   TArray<TTrampRef>;
     FKept:     TObjectDictionary<string, TDictionary<Cardinal, UInt64>>;
+    // Line records whose kept count is a lower bound (StoppedCounting).
+    FKeptInexact: TObjectDictionary<string, TDictionary<Cardinal, Boolean>>;
     FInstalled: array[TCountingForm] of Integer;
     FWithdrawn: Integer;
     FLost:      Integer;
@@ -202,6 +237,18 @@ type
     FSteps:     Integer;
     FPoolBytes: UInt64;
     FTrampBytes: UInt64;
+    FExamined:  Int64;
+    // Sites of every form, and of the $CC-entered form, in mappings that are
+    // still there: what Active and HasEntered answer.
+    FSiteCount:    Integer;
+    FEnteredCount: Integer;
+    FEnteredPasses: Int64;
+    FPaused:    Boolean;
+    procedure MarkLost(Site: TSite);
+    function  BuildEnteredSite(Module: TModule; const Plan: TCountingFormChoice; const Prog: TBytes): TSite;
+    function  EnteredSite(VA: UInt64; out Module: TModule): TSite;
+    function  Recorded(Site: TSite): UInt64;
+    function  Reinstall(Module: TModule; Site: TSite; const Live: TCountingLiveState): TCountingSiteRefusal;
     function  ModuleAt(Base: UInt64): TModule;
     function  ModuleHolding(VA: UInt64): TModule;
     function  FindSite(Module: TModule; Rva: Cardinal): TSite;
@@ -220,11 +267,13 @@ type
       var Outcome: TCountingArmOutcome);
     procedure RegisterSites(Module: TModule; const Fresh: TArray<TSite>);
     procedure RestoreSites(Module: TModule; const Sites: TArray<TSite>; const Live: TCountingLiveState;
-      var Outcome: TCountingDisarmOutcome);
+      Reusable: Boolean; var Outcome: TCountingDisarmOutcome);
     procedure ReadCounters(Module: TModule);
     procedure KeepCounts(Module: TModule);
     procedure DropModule(Module: TModule);
     function  LookupTrampoline(VA: UInt64; out Ref: TTrampRef): Boolean;
+    procedure OverlayLocked(VA: UInt64; Buf: Pointer; Size: NativeUInt; const BreakpointAt: TCountingHeldAByte);
+    procedure OverlayEntered(Site: TSite; At: PByte; KeepFirst: Boolean);
     class function BreakpointAt(const Sorted: TArray<TCodePatchForeignByte>; VA: UInt64;
       out OrigByte: Byte): Boolean; static;
     class function AnyBreakpointIn(const Sorted: TArray<TCodePatchForeignByte>; Lo, Hi: UInt64): Boolean; static;
@@ -236,7 +285,7 @@ type
     destructor Destroy; override;
     /// <summary>Whether any site was ever installed in a mapping that is still
     /// there: False costs a breakpoint event, a read or a step one comparison.</summary>
-    function Active: Boolean; inline;
+    function Active: Boolean;
     /// <summary>Sites installed now.</summary>
     function InstalledCount: Integer;
     /// <summary>Whether the table holds the module mapped at an address (its
@@ -291,6 +340,16 @@ type
     /// continuation).</summary>
     function MapAddress(VA: UInt64; out OriginalVA: UInt64; out StackAdjust: Integer;
       out AtInstructionStart: Boolean): Boolean; overload;
+    /// <summary>The same, with everything the table knows about the place:
+    /// whether the program's flags are on the thread's stack there (inside a
+    /// payload). Any thread.</summary>
+    /// <param name="VA">The address.</param>
+    /// <param name="Mapping">Where it stands for the program.</param>
+    /// <returns>False when the address is none of ours.</returns>
+    function MapAddressFully(VA: UInt64; out Mapping: TCountingMapping): Boolean;
+    /// <summary>For tests: the lock <c>MapAddress</c>, <c>Overlay</c> and every
+    /// change of a site's state hold.</summary>
+    property Lock: TCriticalSection read FLock;
     /// <summary>Whether an address lies in a trampoline (not in a site).</summary>
     /// <param name="VA">The address.</param>
     /// <param name="SiteVA">The site the trampoline belongs to.</param>
@@ -307,6 +366,11 @@ type
     /// at an address. Its $CC on a site's first byte is then left as it is.
     /// Nil when the breakpoints were replaced.</param>
     procedure Overlay(VA: UInt64; Buf: Pointer; Size: NativeUInt; const BreakpointAt: TCountingHeldAByte = nil);
+    /// <summary>Whether an installed site owns a byte at an address: the span
+    /// of every site in the target now. A one-shot $CC there would sit in a
+    /// patch, or in bytes that never run while the patch is in.</summary>
+    /// <param name="VA">The address.</param>
+    function SpanHolds(VA: UInt64): Boolean;
     /// <summary>The installed sites whose spans a range of addresses touches:
     /// what has to be taken away before the debugger writes there for the
     /// user (a write into a displaced instruction would otherwise never run).</summary>
@@ -330,6 +394,48 @@ type
     procedure ModuleUnloaded(Base: UInt64);
     /// <summary>The process is gone: everything is dropped, the counts kept.</summary>
     procedure ProcessGone;
+    /// <summary>Whether a site of the <c>$CC</c>-entered form was installed in
+    /// a mapping that is still there: False costs a breakpoint event one
+    /// comparison.</summary>
+    function HasEntered: Boolean; inline;
+    /// <summary>The installed <c>$CC</c>-entered site at an address.</summary>
+    /// <param name="VA">The address of the trap.</param>
+    /// <param name="Copy">Where its copy of the instruction is; 0 when the
+    /// instruction is stepped in place.</param>
+    /// <param name="Away">The program's byte is in the target now (a pass in
+    /// place is under way).</param>
+    /// <returns>False when no such site is installed there.</returns>
+    function EnteredSiteAt(VA: UInt64; out Copy: UInt64; out Away: Boolean): Boolean;
+    /// <summary>Whether a <c>$CC</c>-entered site ever held its byte at an
+    /// address in a mapping that is still there, whatever became of it: a
+    /// trap from there was raised by a byte of ours.</summary>
+    /// <param name="VA">The address.</param>
+    function EnteredHeldAnInt3(VA: UInt64): Boolean;
+    /// <summary>One pass through the <c>$CC</c>-entered site at an address.</summary>
+    /// <param name="VA">The site.</param>
+    procedure CountEntered(VA: UInt64);
+    /// <summary>Puts the program's byte back at a <c>$CC</c>-entered site for
+    /// one pass in place (compared first: a byte that is not our <c>$CC</c>
+    /// is left alone). The process must be stopped or its threads held.</summary>
+    /// <param name="VA">The site.</param>
+    /// <returns>True when the program's byte is in the target now.</returns>
+    function TakeEnteredByteAway(VA: UInt64): Boolean;
+    /// <summary>Writes the <c>$CC</c> of an installed site back after a pass
+    /// in place (compared first). Nothing for a site whose byte is not away.</summary>
+    /// <param name="VA">The site.</param>
+    procedure PutEnteredByteBack(VA: UInt64);
+    /// <summary>Reads every counter and takes its value as the new zero; the
+    /// counts of mappings that are gone are forgotten. A clear, and the start
+    /// of a collection.</summary>
+    procedure ClearCounts;
+    /// <summary>From now on the counts stand still: what the counters gain
+    /// until <c>ResumeCounts</c> is not reported.</summary>
+    procedure PauseCounts;
+    /// <summary>Ends a pause: what the counters gained during it is left out
+    /// for good.</summary>
+    procedure ResumeCounts;
+    /// <summary>Whether the counts are paused.</summary>
+    function CountsPaused: Boolean;
     /// <summary>Counts a fault sent back from a trampoline.</summary>
     procedure CountFaultRedirected;
     /// <summary>Counts a single step that landed in a trampoline.</summary>
@@ -428,6 +534,14 @@ begin
     Inc(Result, CALLFORM_PROLOGUE_LEN);
 end;
 
+// A site stopped counting before its mapping went: taken away for a reason
+// (a fault, a breakpoint inside its span, a write over it), or its bytes were
+// overwritten. What it counted is a lower bound.
+function StoppedCounting(State: TCountingSiteState; Reusable: Boolean): Boolean;
+begin
+  Result := (State = cssLost) or ((State = cssWithdrawn) and not Reusable);
+end;
+
 { TCountingPatchTable }
 
 constructor TCountingPatchTable.Create(const Memory: TCountingMemory);
@@ -441,10 +555,12 @@ begin
   FModules := TObjectList<TModule>.Create(True);
   FPools   := TObjectList<TPool>.Create(True);
   FKept    := TObjectDictionary<string, TDictionary<Cardinal, UInt64>>.Create([doOwnsValues]);
+  FKeptInexact := TObjectDictionary<string, TDictionary<Cardinal, Boolean>>.Create([doOwnsValues]);
 end;
 
 destructor TCountingPatchTable.Destroy;
 begin
+  FKeptInexact.Free;
   FKept.Free;
   FPools.Free;
   FModules.Free;
@@ -454,7 +570,12 @@ end;
 
 function TCountingPatchTable.Active: Boolean;
 begin
-  Result := Length(FTramps) > 0;
+  Result := FSiteCount > 0;
+end;
+
+function TCountingPatchTable.HasEntered: Boolean;
+begin
+  Result := FEnteredCount > 0;
 end;
 
 function TCountingPatchTable.InstalledCount: Integer;
@@ -694,18 +815,23 @@ var
     Head[15] := $C3;                                          // ret
   end;
 
-  procedure AddPos(var List: TArray<TPos>; Offset, Delta, Adjust: Integer; AtStart: Boolean = False);
+  procedure AddPos(var List: TArray<TPos>; Offset, Delta, Adjust: Integer; AtStart: Boolean = False;
+    FlagsSaved: Boolean = False);
   begin
     var P: TPos;
-    P.Offset  := Word(Offset);
-    P.Delta   := Delta;
-    P.Adjust  := Byte(Adjust);
-    P.AtStart := AtStart;
+    P.Offset     := Word(Offset);
+    P.Delta      := Delta;
+    P.Adjust     := Byte(Adjust);
+    P.AtStart    := AtStart;
+    P.FlagsSaved := FlagsSaved;
     List := List + [P];
   end;
 
   // Where a thread standing at each boundary of the head is, for the program:
-  // at the site, with what the head has pushed so far added back.
+  // at the site, with what the head has pushed so far added back. Past the
+  // payload's pushf and up to its popf the program's flags are on the stack:
+  // on x86 the `lock add` changes the flags before the `lock adc` that can
+  // still fault, so the flags register is not the program's there.
   function HeadPositions: TArray<TPos>;
   begin
     Result := nil;
@@ -724,13 +850,13 @@ var
     end;
     AddPos(Result, PayloadAt, 0, Base);
     if Module.Is64 then begin
-      AddPos(Result, PayloadAt + 1, 0, Base + Ptr);
-      AddPos(Result, PayloadAt + 9, 0, Base + Ptr);
+      AddPos(Result, PayloadAt + 1, 0, Base + Ptr, False, True);
+      AddPos(Result, PayloadAt + 9, 0, Base + Ptr, False, True);
       Exit;
     end;
-    AddPos(Result, PayloadAt + 1, 0, Base + Ptr);
-    AddPos(Result, PayloadAt + 9, 0, Base + Ptr);
-    AddPos(Result, PayloadAt + 17, 0, Base + Ptr);
+    AddPos(Result, PayloadAt + 1, 0, Base + Ptr, False, True);
+    AddPos(Result, PayloadAt + 9, 0, Base + Ptr, False, True);
+    AddPos(Result, PayloadAt + 17, 0, Base + Ptr, False, True);
   end;
 
 begin
@@ -755,6 +881,8 @@ begin
   Refusal := CheckLive(Module, Plan, Live, Prog);
   if Refusal <> csrNone then
     Exit;
+  if Plan.Form = cfEntered then
+    Exit(BuildEnteredSite(Module, Plan, Prog));
 
   var Mode := dmmLegacy32;
   if Module.Is64 then
@@ -844,6 +972,69 @@ begin
     AddPos(Result.Positions, HeadLen + P.CopyOffset, Integer(Delta), P.StackAdjust, P.AtInstructionStart);
   end;
   Inc(FTrampBytes, Total);
+end;
+
+// The $CC-entered form: one byte written, the debugger counts. The copy of the
+// instruction, when the relocator takes it, is what the thread is sent to at
+// every pass: one debug event. A call is never copied (calls are never
+// displaced: the return address must stay the compiler's), nor is anything
+// else the relocator refuses: such a site has no copy and is stepped in place,
+// the program's byte back for one single step, two debug events. A copy that
+// fails the decoder's check is not used either: stepping in place is always
+// right.
+function TCountingPatchTable.BuildEnteredSite(Module: TModule; const Plan: TCountingFormChoice;
+  const Prog: TBytes): TSite;
+begin
+  var S := Module.Base + Plan.SiteRva;
+  var N := Plan.SpanLength;
+  Result := TSite.Create;
+  Result.LineRva  := Plan.LineRva;
+  Result.SiteRva  := Plan.SiteRva;
+  Result.Form     := cfEntered;
+  Result.State    := cssInstalled;
+  Result.Span     := Byte(N);
+  Result.Written  := 1;
+  Move(Prog[0], Result.Saved[0], N);
+  Result.Patch[0] := INT3;
+  var Mode := dmmLegacy32;
+  if Module.Is64 then
+    Mode := dmmLong64;
+  var Relocation := PrepareRelocation(Mode, S, @Prog[0], N, Default(TRelocOptions));
+  if not Relocation.Ok then
+    Exit;
+  var Pool := PoolFor(Module, 0, Relocation.CopyLength, Relocation, S + 1);
+  if Pool = nil then
+    Exit;
+  var T := Pool.Base + UInt64(Pool.CodeUsed);
+  var Copy: TBytes;
+  var Why: string;
+  if not Relocation.Emit(T, Copy, Why) then
+    Exit;
+  var Checker := TRelocationChecker.Prepare(Relocation);
+  var Problem: string;
+  if not Checker.Check(T, Copy, Problem) then
+    Exit;
+  var Needed := Pool.PendingLen + Relocation.CopyLength;
+  if Needed > Length(Pool.Pending) then
+    SetLength(Pool.Pending, Max(Needed, 2 * Length(Pool.Pending)));
+  Move(Copy[0], Pool.Pending[Pool.PendingLen], Relocation.CopyLength);
+  Inc(Pool.PendingLen, Relocation.CopyLength);
+  Inc(Pool.CodeUsed, Relocation.CopyLength);
+  Result.Trampoline := T;
+  Result.TrampLen   := Word(Relocation.CopyLength);
+  Result.CopyOffset := 0;
+  for var P in Relocation.Positions do begin
+    var Pos := Default(TPos);
+    var Delta := Int64(P.Address) - Int64(S);
+    if (Delta < Low(Integer)) or (Delta > High(Integer)) then
+      Delta := 0;
+    Pos.Offset  := Word(P.CopyOffset);
+    Pos.Delta   := Integer(Delta);
+    Pos.Adjust  := Byte(P.StackAdjust);
+    Pos.AtStart := P.AtInstructionStart;
+    Result.Positions := Result.Positions + [Pos];
+  end;
+  Inc(FTrampBytes, Relocation.CopyLength);
 end;
 
 // The site bytes, in runs of nearby sites inside one region: one read and one
@@ -936,18 +1127,26 @@ procedure TCountingPatchTable.RegisterSites(Module: TModule; const Fresh: TArray
 begin
   if Length(Fresh) = 0 then
     Exit;
-  var Refs: TArray<TTrampRef>;
-  SetLength(Refs, Length(Fresh));
-  for var I := 0 to High(Fresh) do begin
-    Refs[I].Start  := Fresh[I].Trampoline;
-    Refs[I].Len    := Fresh[I].TrampLen;
-    Refs[I].Site   := Fresh[I];
-    Refs[I].Module := Module;
+  // A $CC-entered site stepped in place has no trampoline.
+  var Refs: TArray<TTrampRef> := nil;
+  for var Site in Fresh do begin
+    if Site.Trampoline = 0 then
+      Continue;
+    var Ref: TTrampRef;
+    Ref.Start  := Site.Trampoline;
+    Ref.Len    := Site.TrampLen;
+    Ref.Site   := Site;
+    Ref.Module := Module;
+    Refs := Refs + [Ref];
   end;
   FLock.Enter;
   try
-    for var Site in Fresh do
+    for var Site in Fresh do begin
       Module.Sites.Add(Site);
+      Inc(FSiteCount);
+      if Site.Form = cfEntered then
+        Inc(FEnteredCount);
+    end;
     Module.BySite := Module.BySite + Fresh;
     TArray.Sort<TSite>(Module.BySite, TComparer<TSite>.Construct(
       function(const A, B: TSite): Integer
@@ -989,7 +1188,13 @@ begin
     Module.Base := Base;
     Module.Size := Size;
     Module.Is64 := Is64;
-    FModules.Add(Module);
+    // Readers off the pump thread (MapAddress, Overlay) walk the modules.
+    FLock.Enter;
+    try
+      FModules.Add(Module);
+    finally
+      FLock.Leave;
+    end;
   end;
   var LiveSorted := Live;
   LiveSorted.Breakpoints := Copy(Live.Breakpoints);
@@ -1012,10 +1217,34 @@ begin
   var Pending: TArray<TPendingWrite> := nil;
   var Fresh: TArray<TSite> := nil;
   var LastSiteEnd: UInt64 := 0;
+  // A site installed again during a pause starts its pause from its counter
+  // as it is.
+  if FPaused then
+    ReadCounters(Module);
   for var Plan in Sorted do begin
     if Plan.Form = cfNone then
       Continue;
     Inc(Outcome.Requested);
+    // A site taken away with an earlier collection comes back in place, with
+    // its own trampoline and counter, when the program's bytes there are
+    // still the ones it saved.
+    var Existing := FindSite(Module, Plan.SiteRva);
+    if (Existing <> nil) and Existing.Reusable and (Existing.State = cssWithdrawn) and
+       (Existing.Form = Plan.Form) and (Existing.Span = Plan.SpanLength) and (UInt64(Plan.SiteRva) >= LastSiteEnd) then begin
+      var Again := Reinstall(Module, Existing, LiveSorted);
+      if Again <> csrNone then begin
+        Inc(Outcome.Refused[Again]);
+        Continue;
+      end;
+      LastSiteEnd := UInt64(Plan.SiteRva) + Existing.Span;
+      var Item: TPendingWrite;
+      Item.Site   := Existing;
+      Item.Module := Module;
+      var Orig: Byte;
+      Item.UnderBreakpoint := BreakpointAt(LiveSorted.Breakpoints, Base + Plan.SiteRva, Orig);
+      Pending := Pending + [Item];
+      Continue;
+    end;
     // Two spans never overlap, and a site is counted once per mapping.
     if (UInt64(Plan.SiteRva) < LastSiteEnd) or OverlapsASite(Module, Plan.SiteRva, Plan.SpanLength) then begin
       Inc(Outcome.Refused[csrBadSite]);
@@ -1054,27 +1283,97 @@ begin
   Result := True;
 end;
 
+function TCountingPatchTable.Reinstall(Module: TModule; Site: TSite; const Live: TCountingLiveState): TCountingSiteRefusal;
+begin
+  var S := Module.Base + Site.SiteRva;
+  var Prog: TBytes;
+  SetLength(Prog, Site.Span);
+  if not Live.ProgramRead(S, @Prog[0], Site.Span) then
+    Exit(csrUnreadable);
+  if not CompareMem(@Prog[0], @Site.Saved[0], Site.Span) then
+    Exit(csrNotTheProgramsBytes);
+  var Plan := Default(TCountingFormChoice);
+  Plan.LineRva    := Site.LineRva;
+  Plan.SiteRva    := Site.SiteRva;
+  Plan.Form       := Site.Form;
+  Plan.SpanLength := Site.Span;
+  Result := CheckLive(Module, Plan, Live, Prog);
+  if Result <> csrNone then
+    Exit;
+  FLock.Enter;
+  try
+    Site.State    := cssInstalled;
+    Site.Reusable := False;
+    Site.Away     := False;
+    if FPaused then
+      Site.PauseMark := Site.LastCount;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 { taking sites away }
 
-procedure TCountingPatchTable.RestoreSites(Module: TModule; const Sites: TArray<TSite>;
-  const Live: TCountingLiveState; var Outcome: TCountingDisarmOutcome);
+procedure TCountingPatchTable.MarkLost(Site: TSite);
 begin
-  for var Site in Sites do begin
-    if Site.State <> cssInstalled then
-      Continue;
-    var S := Module.Base + Site.SiteRva;
-    var W := Site.Written;
-    // A thread standing inside the written bytes (after the nops in front of
-    // a retargeted call through memory) goes back to the site: the nops did
-    // nothing, and the instruction it would resume in the middle of is about
-    // to be the program's again.
+  FLock.Enter;
+  try
+    if Site.State = cssInstalled then
+      Dec(FInstalled[Site.Form]);
+    Site.State := cssLost;
+    Inc(FLost);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TCountingPatchTable.RestoreSites(Module: TModule; const Sites: TArray<TSite>;
+  const Live: TCountingLiveState; Reusable: Boolean; var Outcome: TCountingDisarmOutcome);
+
+  procedure Withdrawn(Site: TSite);
+  begin
+    FLock.Enter;
+    try
+      Site.State := cssWithdrawn;
+      Site.Reusable := Reusable;
+      Dec(FInstalled[Site.Form]);
+      Inc(FWithdrawn);
+    finally
+      FLock.Leave;
+    end;
+    Inc(Outcome.Restored);
+  end;
+
+  // A thread standing inside the written bytes (after the nops in front of a
+  // retargeted call through memory) goes back to the site: the nops did
+  // nothing, and the instruction it would resume in the middle of is about to
+  // be the program's again. Only for a span that is still ours: bytes the
+  // program wrote there are its own, and so is a thread inside them.
+  procedure MoveThreadsToTheSite(S: UInt64; W: Integer);
+  begin
+    if not Assigned(Live.SetThreadPc) then
+      Exit;
     for var T := 0 to High(Live.ThreadPcs) do begin
       var Pc := Live.ThreadPcs[T];
-      if (Pc > S) and (Pc < S + W) and Assigned(Live.SetThreadPc) then begin
+      if (Pc > S) and (Pc < S + UInt64(W)) then begin
         Live.SetThreadPc(Live.ThreadIds[T], S);
         Inc(Outcome.ThreadsMoved);
       end;
     end;
+  end;
+
+begin
+  for var Site in Sites do begin
+    if Site.State <> cssInstalled then
+      Continue;
+    // A pass in place has the program's byte in the target already.
+    if Site.Away then begin
+      Site.Away := False;
+      Withdrawn(Site);
+      Continue;
+    end;
+    var S := Module.Base + Site.SiteRva;
+    var W := Site.Written;
     var Now: array[0..COUNTING_MAX_SPAN - 1] of Byte;
     var Orig: Byte;
     var UnderBreakpoint := BreakpointAt(Live.Breakpoints, S, Orig);
@@ -1085,16 +1384,13 @@ begin
       CompareMem(@Now[First], @Site.Patch[First], W - First) and
       ((First = 0) or (Now[0] = INT3));
     if not Ours then begin
-      Site.State := cssLost;
-      Dec(FInstalled[Site.Form]);
-      Inc(FLost);
+      MarkLost(Site);
       Inc(Outcome.Lost);
       Continue;
     end;
-    if not FMemory.Code.Write(S + UInt64(First), @Site.Saved[First], W - First) then begin
-      Site.State := cssLost;
-      Dec(FInstalled[Site.Form]);
-      Inc(FLost);
+    MoveThreadsToTheSite(S, W);
+    if (W > First) and not FMemory.Code.Write(S + UInt64(First), @Site.Saved[First], W - First) then begin
+      MarkLost(Site);
       Inc(Outcome.Lost);
       Continue;
     end;
@@ -1102,10 +1398,7 @@ begin
       Live.SetBreakpointByte(S, Site.Saved[0]);
       Inc(Outcome.UnderBreakpoint);
     end;
-    Site.State := cssWithdrawn;
-    Dec(FInstalled[Site.Form]);
-    Inc(FWithdrawn);
-    Inc(Outcome.Restored);
+    Withdrawn(Site);
   end;
 end;
 
@@ -1123,9 +1416,10 @@ begin
         Exit(1);
       Result := 0;
     end));
+  // Taken away with the collection: a later request may install them again.
   for var Module in FModules do
     if (Base = 0) or (Module.Base = Base) then
-      RestoreSites(Module, Module.BySite, LiveSorted, Result);
+      RestoreSites(Module, Module.BySite, LiveSorted, True, Result);
 end;
 
 function TCountingPatchTable.WithdrawSite(SiteVA: UInt64; const Live: TCountingLiveState): Boolean;
@@ -1148,7 +1442,9 @@ begin
         Exit(1);
       Result := 0;
     end));
-  RestoreSites(Module, [Site], LiveSorted, Outcome);
+  // Taken away for a reason (a fault, a breakpoint in the span, a write over
+  // it): the site does not come back in this mapping.
+  RestoreSites(Module, [Site], LiveSorted, False, Outcome);
   Result := Outcome.Restored = 1;
 end;
 
@@ -1167,6 +1463,21 @@ begin
     Exit(False);
   SiteVA := Module.Base + Site.SiteRva;
   Result := True;
+end;
+
+function TCountingPatchTable.SpanHolds(VA: UInt64): Boolean;
+begin
+  if InstalledCount = 0 then
+    Exit(False);
+  var Module := ModuleHolding(VA);
+  if Module = nil then
+    Exit(False);
+  var Rva := Cardinal(VA - Module.Base);
+  var Index := Module.IndexAtOrBefore(Rva);
+  if Index < 0 then
+    Exit(False);
+  var Site := Module.BySite[Index];
+  Result := (Site.State = cssInstalled) and (Rva < Site.SiteRva + Site.Span);
 end;
 
 function TCountingPatchTable.OwnedAByte(VA: UInt64): Boolean;
@@ -1209,9 +1520,17 @@ end;
 function TCountingPatchTable.MapAddress(VA: UInt64; out OriginalVA: UInt64; out StackAdjust: Integer;
   out AtInstructionStart: Boolean): Boolean;
 begin
-  OriginalVA  := VA;
-  StackAdjust := 0;
-  AtInstructionStart := False;
+  var Mapping: TCountingMapping;
+  Result := MapAddressFully(VA, Mapping);
+  OriginalVA := Mapping.OriginalVA;
+  StackAdjust := Mapping.StackAdjust;
+  AtInstructionStart := Mapping.AtInstructionStart;
+end;
+
+function TCountingPatchTable.MapAddressFully(VA: UInt64; out Mapping: TCountingMapping): Boolean;
+begin
+  Mapping := Default(TCountingMapping);
+  Mapping.OriginalVA := VA;
   if Length(FTramps) = 0 then
     Exit(False);
   FLock.Enter;
@@ -1225,14 +1544,16 @@ begin
           Best := I;
       var S := Ref.Module.Base + Ref.Site.SiteRva;
       if Best < 0 then begin
-        OriginalVA := S;
+        Mapping.OriginalVA := S;
         Exit(True);
       end;
+      var Pos := Ref.Site.Positions[Best];
       {$IFOPT Q+}{$DEFINE CP_RESTORE_Q}{$Q-}{$ENDIF}
-      OriginalVA := UInt64(Int64(S) + Ref.Site.Positions[Best].Delta);
+      Mapping.OriginalVA := UInt64(Int64(S) + Pos.Delta);
       {$IFDEF CP_RESTORE_Q}{$Q+}{$UNDEF CP_RESTORE_Q}{$ENDIF}
-      StackAdjust := Ref.Site.Positions[Best].Adjust;
-      AtInstructionStart := Ref.Site.Positions[Best].AtStart and (Ref.Site.Positions[Best].Offset = Offset);
+      Mapping.StackAdjust := Pos.Adjust;
+      Mapping.AtInstructionStart := Pos.AtStart and (Pos.Offset = Offset);
+      Mapping.FlagsOnStack := Pos.FlagsSaved;
       Exit(True);
     end;
     // Inside the bytes a patch wrote: only after the nops in front of a
@@ -1248,7 +1569,7 @@ begin
     var Site := Module.BySite[Index];
     if (Site.State <> cssInstalled) or (Rva = Site.SiteRva) or (Rva >= Site.SiteRva + Site.Written) then
       Exit(False);
-    OriginalVA := Module.Base + Site.SiteRva;
+    Mapping.OriginalVA := Module.Base + Site.SiteRva;
     Result := True;
   finally
     FLock.Leave;
@@ -1278,6 +1599,19 @@ procedure TCountingPatchTable.Overlay(VA: UInt64; Buf: Pointer; Size: NativeUInt
 begin
   if (Size = 0) or (InstalledCount = 0) then
     Exit;
+  // Any thread may read code (a front end's disassembly, a stack walk): the
+  // modules and the state of the sites change under the same lock.
+  FLock.Enter;
+  try
+    OverlayLocked(VA, Buf, Size, BreakpointAt);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TCountingPatchTable.OverlayLocked(VA: UInt64; Buf: Pointer; Size: NativeUInt;
+  const BreakpointAt: TCountingHeldAByte);
+begin
   var WindowEnd := VA + Size;
   for var Module in FModules do begin
     if (WindowEnd <= Module.Base) or (VA >= Module.Base + Module.Size) then
@@ -1289,6 +1623,7 @@ begin
     while Index < Length(Module.BySite) do begin
       var Site := Module.BySite[Index];
       Inc(Index);
+      Inc(FExamined);
       var S := Module.Base + Site.SiteRva;
       if S >= WindowEnd then
         Break;
@@ -1299,6 +1634,10 @@ begin
       // the site, in a buffer that shows breakpoints, stays visible.
       var KeepFirst := (S >= VA) and Assigned(BreakpointAt) and
         (PByte(NativeUInt(Buf) + NativeUInt(S - VA))^ = INT3) and BreakpointAt(S);
+      if Site.Form = cfEntered then begin
+        OverlayEntered(Site, PByte(NativeUInt(Buf) + NativeUInt(S - VA)), KeepFirst);
+        Continue;
+      end;
       var Ours := True;
       for var K := 0 to Site.Written - 1 do begin
         var At := S + UInt64(K);
@@ -1310,9 +1649,7 @@ begin
         end;
       end;
       if not Ours then begin
-        Site.State := cssLost;
-        Dec(FInstalled[Site.Form]);
-        Inc(FLost);
+        MarkLost(Site);
         Continue;
       end;
       for var K := 0 to Site.Written - 1 do begin
@@ -1324,21 +1661,47 @@ begin
   end;
 end;
 
+// One byte, $CC while the site is in, the program's during a pass stepped in
+// place. Anything else under a site that is not away was written by the
+// program: its byte, and the site given up.
+procedure TCountingPatchTable.OverlayEntered(Site: TSite; At: PByte; KeepFirst: Boolean);
+begin
+  if KeepFirst then
+    Exit;
+  if At^ = INT3 then begin
+    At^ := Site.Saved[0];
+    Exit;
+  end;
+  if not Site.Away then
+    MarkLost(Site);
+end;
+
+// Through the index, as the overlay: the first site that can reach into the
+// window starts at most COUNTING_MAX_SPAN below it.
 function TCountingPatchTable.SitesTouching(VA: UInt64; Size: NativeUInt): TArray<UInt64>;
 begin
   Result := nil;
   if (Size = 0) or (InstalledCount = 0) then
     Exit;
   var WindowEnd := VA + Size;
-  for var Module in FModules do
-    for var Site in Module.BySite do begin
-      if Site.State <> cssInstalled then
-        Continue;
+  for var Module in FModules do begin
+    if (WindowEnd <= Module.Base) or (VA >= Module.Base + Module.Size) then
+      Continue;
+    var FromRva: Cardinal := 0;
+    if VA > Module.Base + COUNTING_MAX_SPAN then
+      FromRva := Cardinal(VA - Module.Base - COUNTING_MAX_SPAN);
+    var Index := Max(0, Module.IndexAtOrBefore(FromRva));
+    while Index < Length(Module.BySite) do begin
+      var Site := Module.BySite[Index];
+      Inc(Index);
+      Inc(FExamined);
       var S := Module.Base + Site.SiteRva;
-      if (S >= WindowEnd) or (S + Site.Span <= VA) then
-        Continue;
-      Result := Result + [S];
+      if S >= WindowEnd then
+        Break;
+      if (Site.State = cssInstalled) and (S + Site.Span > VA) then
+        Result := Result + [S];
     end;
+  end;
 end;
 
 { counts }
@@ -1388,23 +1751,171 @@ begin
     Kept := TDictionary<Cardinal, UInt64>.Create;
     FKept.Add(Module.Key, Kept);
   end;
+  var Inexact: TDictionary<Cardinal, Boolean>;
+  if not FKeptInexact.TryGetValue(Module.Key, Inexact) then begin
+    Inexact := TDictionary<Cardinal, Boolean>.Create;
+    FKeptInexact.Add(Module.Key, Inexact);
+  end;
   for var Site in Module.Sites do begin
-    if Site.LastCount = 0 then
+    var Count := Recorded(Site);
+    if Count = 0 then
       Continue;
     var Old: UInt64 := 0;
     Kept.TryGetValue(Site.LineRva, Old);
-    Kept.AddOrSetValue(Site.LineRva, Old + Site.LastCount);
+    Kept.AddOrSetValue(Site.LineRva, Old + Count);
+    if StoppedCounting(Site.State, Site.Reusable) then
+      Inexact.AddOrSetValue(Site.LineRva, True);
   end;
+end;
+
+// What a site has recorded: the counter as last read (as it stood at the start
+// of a pause, while paused) minus what the last clear took as zero.
+function TCountingPatchTable.Recorded(Site: TSite): UInt64;
+begin
+  var Raw := Site.LastCount;
+  if FPaused then
+    Raw := Site.PauseMark;
+  if Raw <= Site.Baseline then
+    Exit(0);
+  Result := Raw - Site.Baseline;
+end;
+
+procedure TCountingPatchTable.ClearCounts;
+begin
+  ReadAllCounters;
+  for var Module in FModules do
+    for var Site in Module.Sites do begin
+      Site.Baseline  := Site.LastCount;
+      Site.PauseMark := Site.LastCount;
+    end;
+  FKept.Clear;
+  FKeptInexact.Clear;
+end;
+
+procedure TCountingPatchTable.PauseCounts;
+begin
+  if FPaused then
+    Exit;
+  ReadAllCounters;
+  for var Module in FModules do
+    for var Site in Module.Sites do
+      Site.PauseMark := Site.LastCount;
+  FPaused := True;
+end;
+
+procedure TCountingPatchTable.ResumeCounts;
+begin
+  if not FPaused then
+    Exit;
+  ReadAllCounters;
+  for var Module in FModules do
+    for var Site in Module.Sites do
+      if Site.LastCount > Site.PauseMark then
+        Site.Baseline := Site.Baseline + (Site.LastCount - Site.PauseMark);
+  FPaused := False;
+end;
+
+function TCountingPatchTable.CountsPaused: Boolean;
+begin
+  Result := FPaused;
+end;
+
+{ the $CC-entered form }
+
+function TCountingPatchTable.EnteredSite(VA: UInt64; out Module: TModule): TSite;
+begin
+  Result := nil;
+  Module := ModuleHolding(VA);
+  if Module = nil then
+    Exit;
+  var Site := FindSite(Module, Cardinal(VA - Module.Base));
+  if (Site <> nil) and (Site.Form = cfEntered) then
+    Result := Site;
+end;
+
+function TCountingPatchTable.EnteredSiteAt(VA: UInt64; out Copy: UInt64; out Away: Boolean): Boolean;
+begin
+  Copy := 0;
+  Away := False;
+  var Module: TModule;
+  var Site := EnteredSite(VA, Module);
+  if (Site = nil) or (Site.State <> cssInstalled) then
+    Exit(False);
+  Copy := Site.Trampoline;
+  Away := Site.Away;
+  Result := True;
+end;
+
+function TCountingPatchTable.EnteredHeldAnInt3(VA: UInt64): Boolean;
+begin
+  var Module: TModule;
+  Result := EnteredSite(VA, Module) <> nil;
+end;
+
+procedure TCountingPatchTable.CountEntered(VA: UInt64);
+begin
+  var Module: TModule;
+  var Site := EnteredSite(VA, Module);
+  if Site = nil then
+    Exit;
+  Inc(Site.LastCount);
+  Inc(FEnteredPasses);
+end;
+
+function TCountingPatchTable.TakeEnteredByteAway(VA: UInt64): Boolean;
+begin
+  var Module: TModule;
+  var Site := EnteredSite(VA, Module);
+  if (Site = nil) or (Site.State <> cssInstalled) then
+    Exit(False);
+  if Site.Away then
+    Exit(True);
+  var Now: Byte := 0;
+  if not FMemory.Code.Read(VA, @Now, 1) then
+    Exit(False);
+  if Now <> INT3 then begin
+    // The program wrote there: its byte, and the site given up.
+    MarkLost(Site);
+    Exit(False);
+  end;
+  if not FMemory.Code.Write(VA, @Site.Saved[0], 1) then
+    Exit(False);
+  Site.Away := True;
+  Result := True;
+end;
+
+procedure TCountingPatchTable.PutEnteredByteBack(VA: UInt64);
+begin
+  var Module: TModule;
+  var Site := EnteredSite(VA, Module);
+  if (Site = nil) or not Site.Away then
+    Exit;
+  Site.Away := False;
+  if Site.State <> cssInstalled then
+    Exit;
+  var Now: Byte := 0;
+  if not FMemory.Code.Read(VA, @Now, 1) then
+    Exit;
+  // A breakpoint planted meanwhile wrote the $CC itself.
+  if Now = INT3 then
+    Exit;
+  if (Now <> Site.Saved[0]) or not FMemory.Code.Write(VA, @Site.Patch[0], 1) then
+    MarkLost(Site);
 end;
 
 function TCountingPatchTable.Counts(const Key: string): TArray<TCountingProbeCount>;
 begin
   var Sum := TDictionary<Cardinal, UInt64>.Create;
+  var Inexact := TDictionary<Cardinal, Boolean>.Create;
   try
     var Kept: TDictionary<Cardinal, UInt64>;
     if FKept.TryGetValue(Key, Kept) then
       for var Pair in Kept do
         Sum.AddOrSetValue(Pair.Key, Pair.Value);
+    var KeptInexact: TDictionary<Cardinal, Boolean>;
+    if FKeptInexact.TryGetValue(Key, KeptInexact) then
+      for var Rva in KeptInexact.Keys do
+        Inexact.AddOrSetValue(Rva, True);
     for var Module in FModules do begin
       if Module.Key <> Key then
         Continue;
@@ -1412,7 +1923,9 @@ begin
       for var Site in Module.Sites do begin
         var Old: UInt64 := 0;
         Sum.TryGetValue(Site.LineRva, Old);
-        Sum.AddOrSetValue(Site.LineRva, Old + Site.LastCount);
+        Sum.AddOrSetValue(Site.LineRva, Old + Recorded(Site));
+        if StoppedCounting(Site.State, Site.Reusable) then
+          Inexact.AddOrSetValue(Site.LineRva, True);
       end;
     end;
     var Keys := Sum.Keys.ToArray;
@@ -1421,8 +1934,10 @@ begin
     for var I := 0 to High(Keys) do begin
       Result[I].Rva   := Keys[I];
       Result[I].Count := Sum[Keys[I]];
+      Result[I].Exact := not Inexact.ContainsKey(Keys[I]);
     end;
   finally
+    Inexact.Free;
     Sum.Free;
   end;
 end;
@@ -1447,6 +1962,7 @@ begin
     Result[I].TrampolineLength := Site.TrampLen;
     Result[I].CopyOffset := Site.CopyOffset;
     Result[I].Counter := Site.Counter;
+    Result[I].InPlace := (Site.Form = cfEntered) and (Site.Trampoline = 0);
   end;
 end;
 
@@ -1468,9 +1984,13 @@ begin
       end;
     SetLength(Kept, N);
     FTramps := Kept;
-    for var Site in Module.Sites do
+    for var Site in Module.Sites do begin
       if Site.State = cssInstalled then
         Dec(FInstalled[Site.Form]);
+      Dec(FSiteCount);
+      if Site.Form = cfEntered then
+        Dec(FEnteredCount);
+    end;
     FModules.Remove(Module);
   finally
     FLock.Leave;
@@ -1490,6 +2010,8 @@ begin
     DropModule(FModules[FModules.Count - 1]);
   FPools.Clear;
   FTramps := nil;
+  FSiteCount := 0;
+  FEnteredCount := 0;
 end;
 
 procedure TCountingPatchTable.CountFaultRedirected;
@@ -1513,6 +2035,12 @@ begin
   Result.PoolBytes := FPoolBytes;
   Result.TrampolineBytes := FTrampBytes;
   Result.StepsThroughTrampolines := FSteps;
+  Result.SitesExamined := FExamined;
+  Result.EnteredPasses := FEnteredPasses;
+  for var Module in FModules do
+    for var Site in Module.Sites do
+      if (Site.Form = cfEntered) and (Site.State = cssInstalled) and (Site.Trampoline = 0) then
+        Inc(Result.EnteredInPlace);
 end;
 
 end.

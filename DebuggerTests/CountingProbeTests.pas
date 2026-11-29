@@ -58,6 +58,17 @@ type
     [Test] procedure Detach_WithCountingSites_TheProgramRunsOnAndComputesTheSame;
     [Test] procedure MemoryWrite_OverASpan_TakesTheSiteAwayFirst;
     [Test] procedure WithoutCountingProbes_NothingIsAllocatedAndNothingMapped;
+    // The review of increment 10, fixed at the start of increment 11.
+    [Test] procedure GuardPageFault_InATrampoline_TheProgramSeesItAtItsOwnAddress;
+    [Test] procedure PayloadFault_AfterThePayloadChangedTheFlags_TheProgramRunsOnWithItsOwn;
+    [Test] procedure OneShots_AreNeverArmedInsideACountingSpan;
+    [Test] procedure ThreadInsideAPayload_RegistersShowTheProgram_AndControlWritesAreRefused;
+    [Test] procedure Sampler_WithTheEnginesPcMapper_WalksAThreadInAPayloadFromItsSite;
+    // The $CC-entered form.
+    [Test] procedure Entered_LinesNoPatchFits_AreCountedAsTheProgramCountsThem;
+    [Test] procedure Entered_BreakpointOnASite_InBothOrders_BothOwnersGetEveryPass;
+    [Test] procedure Entered_Steps_AcrossEnteredSites_LandWhereTheyLandWithoutThem;
+    [Test] procedure Entered_Detach_TheProgramRunsOnAndComputesTheSame;
   end;
 
 implementation
@@ -66,7 +77,7 @@ uses
   Winapi.Windows, System.StrUtils,
   DebugTarget, DebugInfoTypes, DebugSessionTypes, DebugSession,
   TD32FileReader, CodeMap, PeImageFile, ZydisApi, ZydisDisassembler,
-  LiveCodeAnalysis, CodePatchMap, CountingProbeForms, LineProbes, TestTempDirs;
+  LiveCodeAnalysis, CodePatchMap, CountingProbeForms, LineProbes, SampleWalk, TestTempDirs;
 
 const
   SAMPLE_NAME     = 'CountingSample';
@@ -430,9 +441,10 @@ begin
   Assert.IsTrue(Supports(Session.Debugger, ICountingPatchTarget, Result), 'the engine has no ICountingPatchTarget');
 end;
 
-// A standing request for counting probes on every line of a module.
+// A standing request for counting probes on every line of a module; Entered
+// adds the $CC-entered form for the records no patch fits.
 function ArmCounting(Session: TDebugSession; const ModuleName: string; out Report: TLineProbeReport;
-  IgnoreWindows: Boolean = False; Accept: Boolean = False): Boolean;
+  IgnoreWindows: Boolean = False; Accept: Boolean = False; Entered: Boolean = False): Boolean;
 begin
   var Deadline := GetTickCount64 + 15000;
   while Session.DebugInfo.AnyBackgroundIndexingPending and (GetTickCount64 < Deadline) do
@@ -443,8 +455,42 @@ begin
   Request.Counting    := True;
   Request.CountingOptions := TCountingFormOptions.AllForms;
   Request.CountingOptions.IgnoreUnwinderWindows := IgnoreWindows;
+  Request.CountingOptions.AllowEntered := Entered;
   Request.AcceptBreakpointBytesLeftBehindIfTheDebuggerDies := Accept;
   Result := Session.LineProbes.Arm(Request, Report);
+end;
+
+// The lines marked {COUNT:n}, and n: each runs as often as counter n says.
+function CountLines: TArray<TPair<Integer, Integer>>;
+begin
+  Result := nil;
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(TargetDir + SAMPLE_SOURCE);
+    for var I := 0 to Lines.Count - 1 do begin
+      var At := Lines[I].IndexOf('{COUNT:');
+      if At < 0 then
+        Continue;
+      var Close := Lines[I].IndexOf('}', At);
+      var Index := StrToIntDef(Lines[I].Substring(At + 7, Close - At - 7), -1);
+      if Index >= 0 then
+        Result := Result + [TPair<Integer, Integer>.Create(I + 1, Index)];
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// The installed site of a line record, by the record.
+function SiteOfLine(const Sites: TArray<TCountingSiteInfo>; LineRva: Cardinal; out Site: TCountingSiteInfo): Boolean;
+begin
+  for var Candidate in Sites do
+    if (Candidate.LineRva = LineRva) and (Candidate.State = cssInstalled) then begin
+      Site := Candidate;
+      Exit(True);
+    end;
+  Site := Default(TCountingSiteInfo);
+  Result := False;
 end;
 
 function DescribeOutcome(const Report: TLineProbeReport): string;
@@ -1301,6 +1347,645 @@ begin
         Binary.Caption + ': an address was mapped without a counting probe');
     finally
       EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 11. the review of increment 10 }
+
+const
+  // CF, PF, AF, ZF, SF, OF: what an instruction of the program can read.
+  ARITHMETIC_FLAGS = $8D5;
+
+// The stopped thread put at an address of a payload, as if it had executed
+// the payload up to there: the program's flags (Pushed) on its stack, the
+// flags register as the payload has made it (Register).
+function PutIntoPayload(Session: TDebugSession; Tid: Cardinal; Address: UInt64; Is64: Boolean;
+  out Pushed: Cardinal; RegisterXor: Cardinal; PushedXor: Cardinal = 0): Boolean;
+const
+  THREAD_GET_SET_CONTEXT = $0018;
+begin
+  Pushed := 0;
+  var TH := OpenThread(THREAD_GET_SET_CONTEXT, False, Tid);
+  if TH = 0 then
+    Exit(False);
+  try
+    var Process := Session.Debugger.ProcessHandle;
+    var Written: SIZE_T;
+    if Is64 then begin
+      var Ctx := Default(TContext);
+      Ctx.ContextFlags := CONTEXT_CONTROL;
+      if not GetThreadContext(TH, Ctx) then
+        Exit(False);
+      var Current := Ctx.EFlags and not TRAP_FLAG;
+      Pushed := Current xor PushedXor;
+      var Saved: UInt64 := Pushed;
+      Ctx.Rsp := Ctx.Rsp - 8;
+      if not WriteProcessMemory(Process, Pointer(Ctx.Rsp), @Saved, 8, Written) then
+        Exit(False);
+      Ctx.EFlags := Current xor RegisterXor;
+      Ctx.Rip := Address;
+      Exit(SetThreadContext(TH, Ctx));
+    end;
+    var Ctx32 := Default(TWow64Context);
+    Ctx32.ContextFlags := WOW64_CONTEXT_CONTROL;
+    if not Wow64GetThreadContext(TH, Ctx32) then
+      Exit(False);
+    var Current32 := Ctx32.EFlags and not TRAP_FLAG;
+    Pushed := Current32 xor PushedXor;
+    Ctx32.Esp := Ctx32.Esp - 4;
+    if not WriteProcessMemory(Process, Pointer(Ctx32.Esp), @Pushed, 4, Written) then
+      Exit(False);
+    Ctx32.EFlags := Current32 xor RegisterXor;
+    Ctx32.Eip := Cardinal(Address);
+    Result := Wow64SetThreadContext(TH, Ctx32);
+  finally
+    CloseHandle(TH);
+  end;
+end;
+
+// Stops the program on an executed jump site and gives back the site, its
+// trampoline and the stopped thread; the breakpoint is gone again.
+function StopOnAJumpSite(Session: TDebugSession; Is64: Boolean; out Site: TExecutedSite; out SiteVA,
+  Trampoline: UInt64; out Tid: Cardinal): Boolean;
+begin
+  Result := False;
+  SiteVA := 0;
+  Trampoline := 0;
+  Tid := 0;
+  if not SiteOfForm(Is64, cfJump, Site) then
+    Exit;
+  var Report: TLineProbeReport;
+  if not ArmCounting(Session, ExtractFileName(SampleBinary(Is64).Exe), Report) then
+    Exit;
+  SiteVA := Session.Debugger.ImageBase + Site.Info.SiteRva;
+  Trampoline := SiteNow(Session, Site.Info.SiteRva).Trampoline;
+  var Bp := Session.SetAddressBreakpoint(SiteVA, '', '', '');
+  Session.Pump;
+  if not RunToNextStop(Session) then
+    Exit;
+  Tid := Session.GetStoppedThreadId;
+  Session.RemoveAddressBreakpoint(Bp.Id);
+  Session.Pump;
+  Result := Trampoline <> 0;
+end;
+
+procedure TCountingProbeTests.GuardPageFault_InATrampoline_TheProgramSeesItAtItsOwnAddress;
+// CountingSample -guard reads a guard page it set itself, three times, on a
+// line a jump displaces. A guard page faults once: the system takes the guard
+// away as it raises the fault. Sent back as it stood, the first read would
+// have run without a fault at the program's address and the program would
+// have seen two guard faults instead of three. The debugger puts the guard
+// back first, and the program sees all three, raised in its own code.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    var Session: TDebugSession := nil;
+    try
+      var RefExit: DWORD;
+      Assert.IsTrue(RunUndebugged(Binary, '-guard -out "' + Dir + '\ref.txt"', RefExit) and (RefExit = 0),
+        Binary.Caption + ': the undebugged run with -guard did not end normally');
+      var Ref := ReadResults(Dir + '\ref.txt');
+      Check(Ref.Text.Contains('guard=3/3'), Binary.Caption + ': alone the program did not see its three guard faults: ' +
+        Ref.Text);
+      Session := Launch(Binary, '-guard -out "' + Dir + '\guard.txt"');
+      var Report: TLineProbeReport;
+      Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report), Binary.Caption + ': ' + Report.Note);
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Probed := ReadResults(Dir + '\guard.txt');
+      Check(Probed.Text.Contains('guard=3/3'), Binary.Caption + ': with counting probes the program saw ' +
+        Probed.Text.Substring(Probed.Text.IndexOf('guard=')).Split([#13])[0] + ', alone guard=3/3');
+      var Difference: string;
+      Check(SameResults(Ref, Probed, Difference), Binary.Caption + ': ' + Difference);
+      Check(Counting(Session).CountingPatchStats.FaultsRedirected >= 2, Binary.Caption +
+        ': the guard page fault was not raised in a trampoline: the test exercises nothing');
+    finally
+      EndSession(Session);
+      DeleteTempDirWithRetry(Dir);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.PayloadFault_AfterThePayloadChangedTheFlags_TheProgramRunsOnWithItsOwn;
+// On x86 the payload's `lock add` changes the flags before the `lock adc`
+// that can still fault. The thread is put on the last locked instruction of a
+// payload with the program's flags on its stack and other flags in the
+// register, and the counter is made inaccessible: the fault is sent back to
+// the site, which must run with the program's flags. A breakpoint on the site
+// stops the thread there to read them. The thread comes from the entry stop:
+// a breakpoint planted where the stopped thread was reported does not stop
+// its next pass, so the stop must be somewhere else; the program is ended
+// once the flags are read (the thread runs a line out of its routine). Both
+// halves of a counter share a page, so a real program needs its protection
+// changed between the two instructions; the test makes the state directly.
+// x64: the same at `lock inc`.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '');
+    try
+      var Site: TExecutedSite;
+      Assert.IsTrue(SiteOfForm(Is64, cfJump, Site), Binary.Caption + ': no executed jump site');
+      var Report: TLineProbeReport;
+      Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report), Binary.Caption + ': ' + Report.Note);
+      var SiteVA := Session.Debugger.ImageBase + Site.Info.SiteRva;
+      var Trampoline := SiteNow(Session, Site.Info.SiteRva).Trampoline;
+      var Tid := Session.GetStoppedThreadId;
+      var LockedAt: UInt64 := 1;
+      if not Is64 then
+        LockedAt := 9;
+      // The flags on the stack are what the program has at the site; the
+      // register holds others. Neither the register nor the thread's flags
+      // before the move can pass for the stack's.
+      var Pushed: Cardinal;
+      Assert.IsTrue(PutIntoPayload(Session, Tid, Trampoline + LockedAt, Is64, Pushed, 0, ARITHMETIC_FLAGS),
+        Binary.Caption + ': the thread could not be moved');
+      var Counter := SiteNow(Session, Site.Info.SiteRva).Counter;
+      var Old: DWORD;
+      Assert.IsTrue(VirtualProtectEx(Session.Debugger.ProcessHandle, Pointer(Counter), 8, PAGE_NOACCESS, Old),
+        Binary.Caption + ': the counter could not be made inaccessible');
+      var Bp := Session.SetAddressBreakpoint(SiteVA, '', '', '');
+      Session.Pump;
+      var FaultsBefore := Counting(Session).CountingPatchStats.FaultsRedirected;
+      var Stopped := RunToNextStop(Session);
+      Check(Stopped and (Session.GetStoppedThreadId = Tid), Binary.Caption + ': the redirected thread did not stop ' +
+        'on the site: ' + HowItEnded);
+      Check(Counting(Session).CountingPatchStats.FaultsRedirected > FaultsBefore, Binary.Caption + ': no fault was ' +
+        'sent back: the thread did not fault in the payload, and the test exercises nothing');
+      if Stopped then begin
+        var Regs := Session.Debugger.GetRegisters;
+        Check(Regs.Pc = SiteVA, Format('%s: stopped at $%x, not at the site $%x', [Binary.Caption, Regs.Pc, SiteVA]));
+        Check(Regs.EFlags and ARITHMETIC_FLAGS = Pushed and ARITHMETIC_FLAGS, Format('%s: the site runs with flags ' +
+          '$%x; the program''s are $%x, the payload''s $%x', [Binary.Caption, Regs.EFlags and ARITHMETIC_FLAGS,
+          Pushed and ARITHMETIC_FLAGS, (Pushed xor ARITHMETIC_FLAGS) and ARITHMETIC_FLAGS]));
+        Session.RemoveAddressBreakpoint(Bp.Id);
+        Session.Pump;
+      end;
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.OneShots_AreNeverArmedInsideACountingSpan;
+// A one-shot asked for on the first byte of a counting site, or on a byte
+// further in its span, is refused: on the site it would overwrite the patch's
+// first byte, further in it would sit in bytes that do not run while the
+// patch is in. Every other address asked for is armed, and the program
+// computes the same.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    var Session := Launch(Binary, '-out "' + Dir + '\oneshots.txt"');
+    try
+      var Report: TLineProbeReport;
+      Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report), Binary.Caption + ': ' + Report.Note);
+      var Base := Session.Debugger.ImageBase;
+      var Sites := Counting(Session).CountingProbeSites(Base);
+      var Wanted := TDictionary<Cardinal, Boolean>.Create;
+      try
+        for var Site in Sites do
+          if Site.State = cssInstalled then begin
+            Wanted.AddOrSetValue(Site.SiteRva, True);
+            Wanted.AddOrSetValue(Site.SiteRva + 1, True);
+          end;
+        var Expected := Wanted.Count;
+        // Line records no counting site took: a one-shot goes there.
+        for var Site in ExecutedSites(Is64) do
+          if not Wanted.ContainsKey(Site.Info.LineRva) and (Site.Info.State <> cssInstalled) then
+            Wanted.AddOrSetValue(Site.Info.LineRva, True);
+        var Patches: ICodePatchTarget;
+        Assert.IsTrue(Supports(Session.Debugger, ICodePatchTarget, Patches), 'the engine has no ICodePatchTarget');
+        var Request := Default(TCodePatchArmRequest);
+        Request.ModuleBase := Base;
+        Request.ResultKey  := ModuleKey(Binary);
+        Request.Rvas       := Wanted.Keys.ToArray;
+        var Outcome: TCodePatchArmOutcome;
+        var Refusal: string;
+        Assert.IsTrue(Patches.ArmOneShotProbes(Request, Outcome, Refusal), Binary.Caption + ': ' + Refusal);
+        Check(Outcome.InsideCountingSpan = Expected, Format('%s: %d one-shot(s) refused inside a counting span, %d asked ' +
+          'for there', [Binary.Caption, Outcome.InsideCountingSpan, Expected]));
+        var InSpan := 0;
+        for var Rva in Patches.ArmedProbes(Base) do
+          for var Site in Sites do
+            if (Site.State = cssInstalled) and (Rva >= Site.SiteRva) and (Rva < Site.SiteRva + Cardinal(Site.SpanLength)) then
+              Inc(InSpan);
+        Check(InSpan = 0, Format('%s: %d one-shot(s) armed inside a counting span', [Binary.Caption, InSpan]));
+      finally
+        Wanted.Free;
+      end;
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Difference: string;
+      Check(SameResults(Reference(Is64), ReadResults(Dir + '\oneshots.txt'), Difference), Binary.Caption + ': ' + Difference);
+      Check(Counting(Session).CountingPatchStats.Lost = 0, Binary.Caption + ': counting sites were lost');
+    finally
+      EndSession(Session);
+      DeleteTempDirWithRetry(Dir);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.ThreadInsideAPayload_RegistersShowTheProgram_AndControlWritesAreRefused;
+// A stop that leaves a thread inside a payload (past the pushf, with flags in
+// the register that are not the program's) shows it where it stands for the
+// program everywhere a user looks: frame 0 (pinned elsewhere), the register
+// view -- program counter, stack pointer, flags from the stack -- and the
+// session's register rows. A write of the program counter, the stack pointer
+// or the flags there is refused; another register is written as always.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    var Session := Launch(Binary, '-out "' + Dir + '\regs.txt"');
+    try
+      var Site: TExecutedSite;
+      var SiteVA, Trampoline: UInt64;
+      var Tid: Cardinal;
+      Assert.IsTrue(StopOnAJumpSite(Session, Is64, Site, SiteVA, Trampoline, Tid), Binary.Caption +
+        ': did not stop on a jump site');
+      var AtSite := Session.Debugger.GetRegisters;
+      var Pushed: Cardinal;
+      Assert.IsTrue(PutIntoPayload(Session, Tid, Trampoline + 1, Is64, Pushed, ARITHMETIC_FLAGS),
+        Binary.Caption + ': the thread could not be moved');
+      var Shown := Session.Debugger.GetRegisters;
+      Check(Shown.Pc = SiteVA, Format('%s: the register view shows $%x, not the site $%x', [Binary.Caption, Shown.Pc,
+        SiteVA]));
+      Check(Shown.StackPtr = AtSite.StackPtr, Format('%s: the register view shows the stack pointer $%x, $%x at the ' +
+        'site', [Binary.Caption, Shown.StackPtr, AtSite.StackPtr]));
+      Check(Shown.EFlags and ARITHMETIC_FLAGS = Pushed and ARITHMETIC_FLAGS, Format('%s: the register view shows the ' +
+        'flags $%x, the program''s are $%x', [Binary.Caption, Shown.EFlags and ARITHMETIC_FLAGS,
+        Pushed and ARITHMETIC_FLAGS]));
+      var PcName := 'eip';
+      var GprName := 'eax';
+      if Is64 then begin
+        PcName := 'rip';
+        GprName := 'rax';
+      end;
+      var RowPc: UInt64 := 0;
+      var RowGpr: UInt64 := 0;
+      for var Row in Session.GetRegisters do begin
+        if SameText(Row.Name, PcName) then
+          RowPc := Row.Value;
+        if SameText(Row.Name, GprName) then
+          RowGpr := Row.Value;
+      end;
+      Check(RowPc = SiteVA, Format('%s: the session''s %s row reads $%x, not the site $%x', [Binary.Caption, PcName,
+        RowPc, SiteVA]));
+      Check(not Session.SetRegister(PcName, SiteVA), Binary.Caption + ': a write of the program counter was accepted ' +
+        'on a thread inside a payload');
+      Check(not Session.SetInstructionPointer(SiteVA), Binary.Caption + ': a jump to a line was accepted on a thread ' +
+        'inside a payload');
+      Check(Session.SetRegister(GprName, RowGpr), Binary.Caption + ': a write of ' + GprName + ' was refused');
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Difference: string;
+      Check(SameResults(Reference(Is64), ReadResults(Dir + '\regs.txt'), Difference), Binary.Caption + ': ' + Difference);
+    finally
+      EndSession(Session);
+      DeleteTempDirWithRetry(Dir);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.Sampler_WithTheEnginesPcMapper_WalksAThreadInAPayloadFromItsSite;
+// The sampler of increment 13 will be created from the engine's
+// IStackSampleTarget; what it is to assign to its PcMapper is the engine's
+// SamplePcMapper. With it, a sample of a thread inside a payload starts at the
+// site; without it, at the trampoline address.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '');
+    try
+      var Site: TExecutedSite;
+      var SiteVA, Trampoline: UInt64;
+      var Tid: Cardinal;
+      Assert.IsTrue(StopOnAJumpSite(Session, Is64, Site, SiteVA, Trampoline, Tid), Binary.Caption +
+        ': did not stop on a jump site');
+      var Pushed: Cardinal;
+      Assert.IsTrue(PutIntoPayload(Session, Tid, Trampoline + 1, Is64, Pushed, 0), Binary.Caption +
+        ': the thread could not be moved');
+      var Target: IStackSampleTarget;
+      Assert.IsTrue(Supports(Session.Debugger, IStackSampleTarget, Target), 'the engine has no IStackSampleTarget');
+      var Handle: THandle := 0;
+      for var Ref in Target.SampleThreads do
+        if Ref.ThreadId = Tid then
+          Handle := Ref.Handle;
+      var Reader: TSampleReadProc :=
+        function(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+        begin
+          Result := Target.ReadProgramBytes(VA, Buf, Size);
+        end;
+      for var Mapped in [True, False] do begin
+        var Table := TSampleModuleTable.Create(Target.SampleTargetIs64Bit, Reader);
+        var Sampler := TStackSampler.Create(Target.SampleProcessHandle, Target.SampleTargetIs64Bit, Table);
+        try
+          Table.SyncModules(Target.SampleModules);
+          if Mapped then
+            Sampler.PcMapper := Target.SamplePcMapper;
+          var Frames: array[0..63] of UInt64;
+          var Shot: TSampleShot;
+          var Sampled := Sampler.Sample(Sampler.DescribeThread(Tid, Handle), @Frames[0], 64, Shot);
+          Check(Sampled and (Shot.Walk.Count > 0), Binary.Caption + ': no sample');
+          if not (Sampled and (Shot.Walk.Count > 0)) then
+            Continue;
+          if Mapped then
+            Check(Frames[0] = SiteVA, Format('%s: with the engine''s mapper frame 0 is $%x, not the site $%x',
+              [Binary.Caption, Frames[0], SiteVA]))
+          else
+            Check(Frames[0] = Trampoline + 1, Format('%s: without a mapper frame 0 is $%x, not the payload address $%x: ' +
+              'the mapper is not what makes the difference', [Binary.Caption, Frames[0], Trampoline + 1]));
+        finally
+          Sampler.Free;
+          Table.Free;
+        end;
+      end;
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 12. the $CC-entered form }
+
+procedure TCountingProbeTests.Entered_LinesNoPatchFits_AreCountedAsTheProgramCountsThem;
+// With the $CC-entered form allowed, every confirmed record has a counting
+// form. The lines marked {COUNT:n} -- a statement too short for a jump, and a
+// call through a register that is stepped in place -- count exactly what the
+// program's own counter says, and so does every Tick line; the program
+// computes what it computes alone.
+begin
+  var Ticks := TickLines;
+  var Marked := CountLines;
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Ref := Reference(Is64);
+    var Sample := TSampleFile.Create(Binary.Exe);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    var Session := Launch(Binary, '-out "' + Dir + '\entered.txt"');
+    try
+      var Report: TLineProbeReport;
+      Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report, False, False, True),
+        Binary.Caption + ': ' + Report.Note);
+      Check(Report.Forms[cfNone] = 0, Format('%s: %d confirmed record(s) without a form although the $CC-entered ' +
+        'form is allowed', [Binary.Caption, Report.Forms[cfNone]]));
+      Check(Report.CountingOutcome.Installed[cfEntered] > 0, Binary.Caption + ': no $CC-entered site installed: ' +
+        DescribeOutcome(Report));
+      var Sites := Counting(Session).CountingProbeSites(Session.Debugger.ImageBase);
+      var InPlace := 0;
+      var Copied := 0;
+      for var Mark in Marked do
+        for var Rva in Sample.RvasOfLine(Mark.Key) do begin
+          var Site: TCountingSiteInfo;
+          if not SiteOfLine(Sites, Rva, Site) then begin
+            Check(False, Format('%s: line %d has no counting site', [Binary.Caption, Mark.Key]));
+            Continue;
+          end;
+          Check(Site.Form = cfEntered, Format('%s: line %d got the form %s, not the $CC-entered one: the fixture does ' +
+            'not exercise it', [Binary.Caption, Mark.Key, CountingFormName(Site.Form)]));
+          if Site.InPlace then
+            Inc(InPlace)
+          else
+            Inc(Copied);
+        end;
+      Check((InPlace > 0) and (Copied > 0), Format('%s: %d marked site(s) stepped in place, %d copied: both kinds ' +
+        'must be exercised', [Binary.Caption, InPlace, Copied]));
+
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Difference: string;
+      Check(SameResults(Ref, ReadResults(Dir + '\entered.txt'), Difference), Binary.Caption + ': ' + Difference);
+      var Counts := Session.LineProbes.Counts(ExtractFileName(Binary.Exe));
+      for var Mark in Marked do begin
+        var Rvas := Sample.RvasOfLine(Mark.Key);
+        if Length(Rvas) = 0 then
+          Continue;
+        var Got := LineCount(Counts, Rvas);
+        Check(Got = UInt64(Ref.Ticks[Mark.Value]), Format('%s: line %d counted %d, the program ran it %d time(s)',
+          [Binary.Caption, Mark.Key, Got, Ref.Ticks[Mark.Value]]));
+      end;
+      var Compared := 0;
+      for var Index := 0 to MAX_TICK do begin
+        if (Ticks[Index] = 0) or (Ref.Ticks[Index] = 0) then
+          Continue;
+        var Rvas := Sample.RvasOfLine(Ticks[Index]);
+        if not AllInstalled(Sites, Rvas) then
+          Continue;
+        Inc(Compared);
+        var Got := LineCount(Counts, Rvas);
+        Check(Got = UInt64(Ref.Ticks[Index]), Format('%s: line %d (Tick(%d)) counted %d, the program ran it %d time(s)',
+          [Binary.Caption, Ticks[Index], Index, Got, Ref.Ticks[Index]]));
+      end;
+      Check(Compared >= 20, Format('%s: only %d Tick lines carried a probe on every record', [Binary.Caption, Compared]));
+      var Stats := Counting(Session).CountingPatchStats;
+      Check(Stats.EnteredPasses > 0, Binary.Caption + ': no pass through a $CC-entered site was counted');
+    finally
+      EndSession(Session);
+      Sample.Free;
+      DeleteTempDirWithRetry(Dir);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.Entered_BreakpointOnASite_InBothOrders_BothOwnersGetEveryPass;
+// A breakpoint on a $CC-entered site is on top of it: its hit is its own, and
+// the thread is counted when it runs on (its re-arm single step executes the
+// site's $CC). On the copied site and on the one stepped in place, the
+// breakpoint planted after the site and before it: it stops at every pass, the
+// line counts every pass, and the program computes the same.
+begin
+  var Marked := CountLines;
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Ref := Reference(Is64);
+    var Sample := TSampleFile.Create(Binary.Exe);
+    try
+      for var Mark in Marked do
+        for var BreakpointFirst in [False, True] do begin
+          var Rvas := Sample.RvasOfLine(Mark.Key);
+          if Length(Rvas) <> 1 then
+            Continue;
+          var Caption := Format('%s, line %d, breakpoint %s', [Binary.Caption, Mark.Key,
+            IfThen(BreakpointFirst, 'first', 'second')]);
+          var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+          var Session := Launch(Binary, '-out "' + Dir + '\bp.txt"');
+          try
+            var SiteVA := Session.Debugger.ImageBase + Rvas[0];
+            var Bp := Default(TSessionBreakpoint);
+            if BreakpointFirst then begin
+              Bp := Session.SetAddressBreakpoint(SiteVA, '', '', '');
+              Session.Pump;
+            end;
+            var Report: TLineProbeReport;
+            Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report, False, False, True),
+              Caption + ': ' + Report.Note);
+            if not BreakpointFirst then begin
+              Bp := Session.SetAddressBreakpoint(SiteVA, '', '', '');
+              Session.Pump;
+            end;
+            var Site: TCountingSiteInfo;
+            Check(SiteOfLine(Counting(Session).CountingProbeSites(Session.Debugger.ImageBase), Rvas[0], Site) and
+              (Site.Form = cfEntered), Caption + ': no $CC-entered site under the breakpoint');
+            var Stops := 0;
+            while RunToNextStop(Session) do begin
+              var Frames := Session.GetCallStack;
+              if (Length(Frames) > 0) and (Frames[0].IP = SiteVA) then
+                Inc(Stops);
+              if Stops > 1000 then
+                Break;
+            end;
+            Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0), Caption + ': the program did not end ' +
+              'normally: ' + HowItEnded);
+            Check(Stops = Ref.Ticks[Mark.Value], Format('%s: %d stop(s) on the site, the line ran %d time(s)', [Caption,
+              Stops, Ref.Ticks[Mark.Value]]));
+            var Got := LineCount(Session.LineProbes.Counts(ExtractFileName(Binary.Exe)), Rvas);
+            Check(Got = UInt64(Ref.Ticks[Mark.Value]), Format('%s: the line counted %d, it ran %d time(s)', [Caption, Got,
+              Ref.Ticks[Mark.Value]]));
+            var Difference: string;
+            Check(SameResults(Ref, ReadResults(Dir + '\bp.txt'), Difference), Caption + ': ' + Difference);
+          finally
+            EndSession(Session);
+            DeleteTempDirWithRetry(Dir);
+          end;
+        end;
+    finally
+      Sample.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+// The lines a sequence of steps lands on from a breakpoint on Line, with
+// counting probes that include the $CC-entered form, or with none.
+function StepLinesEntered(const Binary: TSampleBinary; Line: Integer; WithProbes, Into: Boolean; Steps: Integer): string;
+begin
+  Result := '';
+  var Session := Launch(Binary, '');
+  try
+    if WithProbes then begin
+      var Report: TLineProbeReport;
+      Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report, False, False, True),
+        Binary.Caption + ': ' + Report.Note);
+    end;
+    var Specs: TArray<TBpLineSpec>;
+    SetLength(Specs, 1);
+    Specs[0] := Default(TBpLineSpec);
+    Specs[0].Line := Line;
+    Session.SetBreakpoints(SAMPLE_SOURCE, Specs);
+    Session.Pump;
+    if not RunToNextStop(Session) then
+      Exit('(the breakpoint did not stop)');
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    Session.Pump;
+    for var Step := 1 to Steps do begin
+      var FnName, SrcFile: string;
+      var Current := 0;
+      Session.GetCurrentLocation(FnName, SrcFile, Current);
+      Result := Result + Current.ToString + ' ';
+      if Into then
+        Session.StepInto
+      else
+        Session.StepOver;
+      PumpUntilStoppedOrExited(Session);
+      if Session.State <> dsStopped then
+        Exit(Result + '(no stop)');
+    end;
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TCountingProbeTests.Entered_Steps_AcrossEnteredSites_LandWhereTheyLandWithoutThem;
+// From the call of ShortLines in the first half: step into goes through the
+// short lines (copied $CC-entered sites) and, after them, into the routine
+// whose call through a register is stepped in place; step over passes both
+// calls. The landings are the plain engine's.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Line := LineContaining('  ShortLines;');
+    for var Into in [False, True] do begin
+      // Step over leaves the first half after a dozen steps and the program
+      // ends soon after: eight of them stay inside it.
+      var Steps := 8;
+      if Into then
+        Steps := 16;
+      var Plain := StepLinesEntered(Binary, Line, False, Into, Steps);
+      var Probed := StepLinesEntered(Binary, Line, True, Into, Steps);
+      Check(Plain = Probed, Format('%s: step %s from line %d: without probes %s, with %s',
+        [Binary.Caption, IfThen(Into, 'into', 'over'), Line, Plain, Probed]));
+      Check(not Plain.Contains('('), Format('%s: the plain sequence is not a sequence: %s', [Binary.Caption, Plain]));
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TCountingProbeTests.Entered_Detach_TheProgramRunsOnAndComputesTheSame;
+// Attached and armed with the $CC-entered form; the program stops before its
+// wait, the detach takes every site back -- the $CC bytes included -- and the
+// second half runs with nobody attached, through lines that carried them.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Dir := MakeTestScratchDir(SCRATCH_PREFIX);
+    var RefExit: DWORD;
+    Assert.IsTrue(RunUndebugged(Binary, '-wait-detach -out "' + Dir + '\ref.txt"', RefExit) and (RefExit = 0),
+      Binary.Caption + ': the undebugged run with -wait-detach did not end normally');
+    var Ref := ReadResults(Dir + '\ref.txt');
+    var Process: TWaitingProcess;
+    Assert.IsTrue(Process.Start(Binary, '-wait-detach -out "' + Dir + '\detached.txt"'), Binary.Caption +
+      ': CreateProcess failed');
+    try
+      var Session := TDebugSession.Create;
+      try
+        GWatch.Reset;
+        Session.OnSessionExited := GWatch.HandleExit;
+        var Opts := Default(TAttachOptions);
+        Opts.ProgramPath := Binary.Exe;
+        Opts.MapPath     := Binary.Map;
+        Opts.RsmPath     := Binary.Rsm;
+        Opts.SourceRoot  := Binary.SourceRoot;
+        Opts.ExceptionFilters    := Default(TExceptionFilters);
+        Opts.ExceptionFiltersSet := True;
+        Session.Attach(Process.Info.dwProcessId, False, Opts);
+        var Deadline := GetTickCount64 + 150;
+        while GetTickCount64 < Deadline do
+          Session.Pump;
+        var Report: TLineProbeReport;
+        Assert.IsTrue(ArmCounting(Session, ExtractFileName(Binary.Exe), Report, False, True, True),
+          Binary.Caption + ': ' + Report.Note);
+        Check(Report.CountingOutcome.Installed[cfEntered] > 0, Binary.Caption + ': no $CC-entered site installed');
+        var Specs: TArray<TBpLineSpec>;
+        SetLength(Specs, 1);
+        Specs[0] := Default(TBpLineSpec);
+        Specs[0].Line := LineContaining('{BP:CS_BEFORE_DETACH}');
+        Session.SetBreakpoints(SAMPLE_SOURCE, Specs);
+        PumpUntilStoppedOrExited(Session);
+        Check(Session.State = dsStopped, Binary.Caption + ': did not stop before the wait: ' + HowItEnded);
+        Check(Counting(Session).CountingPatchStats.EnteredPasses > 0, Binary.Caption +
+          ': no $CC-entered site was passed before the detach');
+        Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+        Session.Pump;
+        Session.Detach;
+      finally
+        Session.Free;
+      end;
+      var ExitCode: DWORD;
+      var Ended := Process.WaitForTheEnd(ExitCode);
+      Check(Ended and (ExitCode = 0), Format('%s: the detached program ended %s with code %d',
+        [Binary.Caption, IfThen(Ended, 'normally', 'not at all'), Integer(ExitCode)]));
+      var Difference: string;
+      Check(SameResults(Ref, ReadResults(Dir + '\detached.txt'), Difference), Binary.Caption + ': ' + Difference);
+    finally
+      Process.Close;
+      DeleteTempDirWithRetry(Dir);
     end;
   end;
   AssertNoProblems;

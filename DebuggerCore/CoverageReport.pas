@@ -305,10 +305,17 @@ begin
     Result := Result + ' (code that no measured module links counts as not run)';
 end;
 
+// How to read the hits: exact counts (counting probes), "N+" lower bounds
+// (one-shots: a line no counting probe fits, or a session of stage 1), or both.
 function HitsLegend(const Totals: TCoverageTotals): string;
 begin
+  if Totals.AllHitsExact and Totals.AnyHitsExact then
+    Exit('hits are exact counts; line coverage, not branch coverage');
   if Totals.AllHitsExact then
     Exit('line coverage, not branch coverage');
+  if Totals.AnyHitsExact then
+    Exit('hits are exact counts, except "N+" = ran, at least N times (no counting probe fits the line; exactCounts ' +
+      'counts it); line coverage, not branch coverage');
   Result := 'hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage';
 end;
 
@@ -847,7 +854,12 @@ begin
 
     Text.AppendFormat('%s  session=%s state=%s', [SourceFile.DisplayPath, Info.Id, State]).Append(EOL);
     var Legend := 'hits: 0 = has code and did not run; blank = no code';
-    if not Totals.AllHitsExact then
+    if Totals.AllHitsExact and Totals.AnyHitsExact then
+      Legend := 'hits: exact counts; 0 = has code and did not run; blank = no code'
+    else if Totals.AnyHitsExact then
+      Legend := 'hits: exact counts, "N+" = ran, at least N times (not counted); 0 = has code and did not run; ' +
+        'blank = no code'
+    else if not Totals.AllHitsExact then
       Legend := 'hits: "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no code';
     Text.AppendFormat('%s. %d of %d line(s) with code ran (%s)', [Legend, Ran, Length(Lines),
       PercentText(Ran, Length(Lines))]).Append(EOL);

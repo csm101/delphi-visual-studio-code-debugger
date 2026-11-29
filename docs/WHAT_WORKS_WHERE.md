@@ -93,6 +93,9 @@ same holds for B: `dcc32` builds the identical sources.
 | Coverage against a reference (`coverage_reference`, `reference`): the total is the project's | yes | yes\* | — | — |
 | Coverage paused, resumed and cleared in the middle of a run | yes | yes | — | — |
 | Coverage of two sessions compared (`coverage_diff`), archives, rename, delete | yes | — | — | — |
+| Coverage counts: each line's count equal to the program's own counters (`CountingSample.exe`) | yes | yes | — | — |
+| Coverage with `exactCounts`: the lines no cheap probe fits counted too (``-entered, copied and stepped in place) | yes | yes | — | — |
+| Coverage counts paused, cleared, snapshot, appended, pass by pass | yes | yes | — | — |
 
 Notes on the starred cells:
 
@@ -137,8 +140,9 @@ Notes on the starred cells:
   counts by source file). What differs is one line per unit: dcc32 gives a
   unit's final `end.` a line record that can land on the first byte of the
   next routine, where it reads as a line of that routine.
-* **Coverage, everywhere.** Stage 1: a line ran or did not (`N+`: in at least
-  N runs), by line, not by branch; without a reference the total is the lines
+* **Coverage, everywhere.** Stage 2 (increment 11): a line's count, exact where a
+  counting probe fits it, `N+` (a lower bound) where none does unless
+  `exactCounts`, by line, not by branch; without a reference the total is the lines
   the measured modules hold. The rows above say where it was run, not that the
   figures are complete: see `MCP_SERVER.md`, "Coverage: which lines ran", for
   what is not measured. The lifecycle rows are untested with runtime packages

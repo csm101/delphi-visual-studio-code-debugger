@@ -1129,6 +1129,10 @@ var
       Choice := Default(TCountingFormChoice);
       Choice.LineRva := Line.Rva;
       Choice.Reason  := cfrEntryUnproven;
+      // A $CC writes nothing a decode from data could have misplaced: the
+      // record carries a one-shot all the same, and can be entered by one.
+      if Options.AllowEntered then
+        ChooseEnteredForm(Analysis, Line, Choice);
     end else
       Choice := ChooseCountingForm(Mode, Analysis, Code, State.Base + Analysis.StartRva, Line, Options);
     Inc(LocalTally.Confirmed);

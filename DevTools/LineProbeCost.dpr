@@ -43,6 +43,11 @@
 //     counts are reported. The exit code of this tool is 1 when the two runs
 //     of the program ended differently.
 //
+//   -exact (with -live -counting)
+//     A third run with the $CC-entered form on the records no patch fits
+//     (the exactCounts of a coverage collection): its passes, its sites
+//     stepped in place, and the cost of one pass, (exact - counting) / passes.
+//
 // Every target-starting mode sets the error mode first, so a target that
 // crashes produces no window (CLAUDE.md, "A test never opens a dialog").
 // Set DAP_LOG=0 before measuring: the engine's log costs more than a hit.
@@ -86,12 +91,13 @@ type
     Stride:     Integer;
     Args:       string;
     Counting:   Boolean;
+    Exact:      Boolean;
   end;
 
 procedure PrintUsage;
 begin
   Writeln('Usage: LineProbeCost -file [-counting] <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>]');
-  Writeln('       LineProbeCost -live [-counting] [-n <reps>] [-timeout <s>] <exe> [args...]');
+  Writeln('       LineProbeCost -live [-counting [-exact]] [-n <reps>] [-timeout <s>] <exe> [args...]');
   Writeln('       LineProbeCost -synthetic <stride> <exe> [args...]');
 end;
 
@@ -123,6 +129,8 @@ begin
       Options.Mode := tmLive
     else if SameText(Arg, '-counting') then
       Options.Counting := True
+    else if SameText(Arg, '-exact') then
+      Options.Exact := True
     else if SameText(Arg, '-synthetic') and HasValue then begin
       Options.Mode := tmSynthetic;
       if not TryStrToInt(ParamStr(I + 1), Options.Stride) or (Options.Stride < 1) then
@@ -478,7 +486,7 @@ begin
   Exited := True;
 end;
 
-function OneCountingRun(const Options: TOptions; WithProbes: Boolean): TCountingRun;
+function OneCountingRun(const Options: TOptions; WithProbes: Boolean; Entered: Boolean = False): TCountingRun;
 begin
   Result := Default(TCountingRun);
   var ModuleName := ExtractFileName(Options.BinaryPath);
@@ -495,6 +503,7 @@ begin
       Request.WholeModule     := True;
       Request.Counting        := True;
       Request.CountingOptions := TCountingFormOptions.AllForms;
+      Request.CountingOptions.AllowEntered := Entered;
       if not Session.LineProbes.Arm(Request, Result.Report) then
         raise Exception.Create('the request was refused: ' + Result.Report.Note);
     end;
@@ -537,13 +546,21 @@ begin
   var Plain: TArray<Double>;
   var Probed: TArray<Double>;
   var Same := True;
+  var Exacts: TArray<Double>;
   var LastPlain := Default(TCountingRun);
   var Last := Default(TCountingRun);
+  var LastExact := Default(TCountingRun);
   for var Rep := 1 to Options.Reps do begin
     LastPlain := OneCountingRun(Options, False);
     Last      := OneCountingRun(Options, True);
     Plain  := Plain + [LastPlain.RunMs];
     Probed := Probed + [Last.RunMs];
+    if Options.Exact then begin
+      LastExact := OneCountingRun(Options, True, True);
+      Exacts := Exacts + [LastExact.RunMs];
+      if (LastExact.Exited <> LastPlain.Exited) or (LastExact.ExitCode <> LastPlain.ExitCode) then
+        Same := False;
+    end;
     if (LastPlain.Exited <> Last.Exited) or (LastPlain.ExitCode <> Last.ExitCode) then
       Same := False;
   end;
@@ -565,6 +582,17 @@ begin
   Writeln(Format('  exit code: unprobed %d, probed %d', [LastPlain.ExitCode, Last.ExitCode]));
   Writeln(Format('  run to the end, no probes         %10.1f ms  (median)', [Median(Plain)]));
   Writeln(Format('  run to the end, counting probes   %10.1f ms  (median)', [Median(Probed)]));
+  if Options.Exact then begin
+    var E := LastExact.Report;
+    Writeln(Format('  exact: planned / installed entered by $CC   %d / %d, %d stepped in place, %d without a form',
+      [E.Forms[cfEntered], E.CountingOutcome.Installed[cfEntered], LastExact.Stats.EnteredInPlace, E.Forms[cfNone]]));
+    Writeln(Format('  exact: passes through entered sites   %10d  (of %d counted)', [LastExact.Stats.EnteredPasses,
+      LastExact.Counted]));
+    Writeln(Format('  run to the end, exact counts      %10.1f ms  (median)', [Median(Exacts)]));
+    if LastExact.Stats.EnteredPasses > 0 then
+      Writeln(Format('  one pass through an entered site  %10.1f us  ((exact - counting) / passes)',
+        [1000 * (Median(Exacts) - Median(Probed)) / LastExact.Stats.EnteredPasses]));
+  end;
   if not Same then begin
     Writeln('  THE TWO RUNS ENDED DIFFERENTLY');
     ExitCode := 1;

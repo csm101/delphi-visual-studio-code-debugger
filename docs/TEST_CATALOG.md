@@ -4417,6 +4417,100 @@ passes stop exactly eight times since. Found by section AF's
 `ParkedOnAProbeAnotherThreadGaveBack_...`, which suspends the owner itself to
 stage its race: the byte parked for a suspended owner was planted over a
 probe's and took it from the probe; a probe's `$CC` is now left to the probe.
+## AT. Coverage stage 2: counts, the `$CC`-entered form, the review of increment 10 (PROFILER_COVERAGE_PLAN.md increment 11)
+
+`DebuggerTests\CountingPatchTableTests.pas` (fixture `TCountingPatchTableTests`,
+no process: a fake address space with a module of hand-written code and the
+pools the table allocates), `DebuggerTests\CountingProbeTests.pas`
+(`TCountingProbeTests`, protocol-free, both bitnesses, failures collected) and
+`DebuggerTests\McpE2ETests.pas` (`TMcpCollectionLifecycleTests`,
+`TMcpCoverageTests`, through the MCP server). Fixture `CountingSample.dpr` gained
+`ShortLines` (a statement too short for a jump, `{COUNT:70}`), `ThroughARegister`
+(a call through a register as a line's first instruction, stepped in place,
+`{COUNT:71}`) and `-guard`. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Counting probes" and "Coverage collector", "Stage 2: counts". Every negative
+control below was run by reverting the code; the result is in brackets.
+
+The review of increment 10:
+
+- [x] **A withdraw moves a thread only out of a span still ours**
+      (`Withdraw_MovesAThreadOnlyOutOfASpanThatIsStillOurs`) [move before the
+      compare: both threads moved].
+- [x] **The flags of a payload fault** (`MapAddress_InsideAPayload_SaysTheProgramsFlagsAreOnTheStack`,
+      both bitnesses, the table's answer;
+      `PayloadFault_AfterThePayloadChangedTheFlags_TheProgramRunsOnWithItsOwn`,
+      a thread put on the last locked instruction of a payload with the
+      program's flags on its stack and others in the register, its counter
+      inaccessible: the site runs with the stack's flags) [not restored: the
+      register's flags, both bitnesses].
+- [x] **A guard page faults once** (`GuardPageFault_InATrampoline_TheProgramSeesItAtItsOwnAddress`,
+      `CountingSample -guard`: `guard=3/3` as alone, at least one fault sent
+      back) [the guard not put back: `guard=2/2`].
+- [x] **The overlay takes the table's lock** (`Overlay_TakesTheTablesLock`: a
+      reader thread waits while another thread holds it) [without the lock:
+      the overlay ran at once].
+- [x] **One-shots never inside a span** (`OneShots_AreNeverArmedInsideACountingSpan`)
+      [no guard: 560 / 614 one-shots in spans, both programs die with
+      `$C0000005`].
+- [x] **The user's view of a thread inside a payload**
+      (`ThreadInsideAPayload_RegistersShowTheProgram_AndControlWritesAreRefused`:
+      program counter, stack pointer, flags from the stack, the session's
+      register row; a write of the program counter and a jump to a line
+      refused, a write of `rax`/`eax` accepted) [unmapped and accepted: the
+      trampoline, a short stack, the payload's flags; both programs crash
+      after the accepted write].
+- [x] **The range scans use the index** (`SitesTouching_GoesThroughTheIndex_AndFindsWhatAFullScanFinds`:
+      at most 4 of 200 sites looked at, the same answer as a scan of every
+      site over windows of every size) [scan of every site: 200].
+- [x] **The sampler's mapper** (`Sampler_WithTheEnginesPcMapper_WalksAThreadInAPayloadFromItsSite`:
+      with `IStackSampleTarget.SamplePcMapper` frame 0 is the site; without a
+      mapper the payload address -- the test's own control).
+
+The `$CC`-entered form:
+
+- [x] **In the table** (`Entered_WritesOneByte_CopiesTheInstruction_AndCountsInTheDebugger`,
+      `Entered_ACallIsNotCopied_TheByteGoesAwayAndComesBack`, both bitnesses):
+      one `$CC`, the copy and its jump back, the mapping, readers, counts in
+      the debugger, reinstalled with its count by the next request; a call
+      stepped in place, its byte away and back, a program write giving it up.
+- [x] **Lines no patch fits counted as the program counts them**
+      (`Entered_LinesNoPatchFits_AreCountedAsTheProgramCountsThem`: no
+      record without a form, both kinds -- copied and in place -- exercised,
+      the marked lines and every Tick line equal to the program's counters, the
+      program computes the same) [no `$CC` back after a pass in place: 1 of 7].
+- [x] **A breakpoint on an entered site, both orders**
+      (`Entered_BreakpointOnASite_InBothOrders_BothOwnersGetEveryPass`: a
+      stop at every pass and every pass counted, copied and in place) [counted
+      at the breakpoint's trap too: 18 for 9; in place it loops].
+- [x] **Steps** (`Entered_Steps_AcrossEnteredSites_LandWhereTheyLandWithoutThem`,
+      into 16 and over 8 steps from the call of `ShortLines`).
+- [x] **Detach** (`Entered_Detach_TheProgramRunsOnAndComputesTheSame`).
+
+Counts (stage 2):
+
+- [x] **Pause, clear, counts withdrawn sites keep** (`CountsHonourAPauseAndAClear`,
+      a payload counter and an entered count alike).
+- [x] **Through the MCP server, against the program's own counters**
+      (`Counts_AgreeWithTheProgramsOwnCounters_InTheQueryTools_ExactCountsAndAppendTo`,
+      both bitnesses: every Tick line of `profile_annotate_source` equals its
+      counter; `coverage_summary` by routine gives Fib's calls as counted; a
+      never-run line in `coverage_uncovered`; the lines no patch fits read
+      `1+`, with `exactCounts` their counts, and only the line whose displaced
+      read faults reads `N+`; a run appended doubles the counts).
+- [x] **Pass by pass** (`Counts_OverPauseResumeClearAndSnapshot_AreExactPassByPass`,
+      both bitnesses: a breakpoint before each of 17 passes; 0, 0 after a pass
+      paused, 1 after the resume and a snapshot, 2, 0 after a clear, 1, and 14
+      at the end).
+- [x] **The text tables** (`TextTables_HaveTheirColumnsAndSayWhatTheTotalIs`):
+      the legends pinned -- `hits are exact counts, except "N+" = ...` and the
+      annotation's `hits: exact counts, "N+" = ...`; the calls column holds a
+      count (a DLL's main block: 2, attach and detach).
+- [x] The stage 1 assertions of `TMcpCoverageTests` and
+      `TMcpCollectionLifecycleTests` that read `1+`, `2+` or one-shot
+      invariants now read a count or a lower bound (`CovRanOnce`,
+      `CovReadsTwice`, `probeForms`); `exactCounts` is accepted and `level` is
+      the field refused by name.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

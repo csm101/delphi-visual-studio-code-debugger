@@ -32,7 +32,14 @@
 //   -wait-debugger   first wait for a debugger to attach;
 //   -wait-detach     in the middle, wait until no debugger is attached any
 //                    more: the second half runs through lines whose patches a
-//                    clean detach must have taken back.
+//                    clean detach must have taken back;
+//   -guard           also read a guard page the program set itself, three
+//                    times, and write `guard=<faults seen>/<raised in the
+//                    program's own code>`.
+//
+// Lines marked {COUNT:n} run exactly as often as counter n says: lines no
+// patch form fits, for the $CC-entered form (one of them a call through a
+// register, stepped in place).
 //
 // Exit codes: 0 when every check of the program's own passed; 3 when an
 // exception was not caught where it had to be, or a sum is wrong; 4 when the
@@ -126,6 +133,56 @@ begin
     if I = 2 then
       Break;
   end;
+end;
+
+{ ------------------------------------------------- lines no patch fits -- }
+
+// A statement too short for a jump, followed by a line of its own: no patch
+// form fits it, so it is a line exact counts enter by $CC (from a copy of its
+// instruction). The counter on the line below says how often it ran.
+procedure ShortLines;
+var
+  K: Integer;
+begin
+  K := 0;
+  while K < 9 do begin
+    Inc(K);                                  // {COUNT:70}
+    Tick(70);
+  end;
+end;
+
+procedure IncTick71;
+begin
+  AtomicIncrement(GTicks[71]);
+end;
+
+// A call through a register as the first instruction of its line: no patch
+// fits it, and the relocator copies no call (calls are never displaced), so
+// the $CC-entered site there has no copy and is stepped in place.
+procedure ThroughARegister; assembler;
+asm
+{$IFDEF CPUX64}
+  .NOFRAME
+  push rbx
+  sub rsp, 32
+  mov ebx, 7
+@Again:
+  mov rax, offset IncTick71
+  call rax                                   // {COUNT:71}
+  dec ebx
+  jnz @Again
+  add rsp, 32
+  pop rbx
+{$ELSE}
+  push ebx
+  mov ebx, 7
+@Again:
+  mov eax, offset IncTick71
+  call eax                                   // {COUNT:71}
+  dec ebx
+  jnz @Again
+  pop ebx
+{$ENDIF}
 end;
 
 { ---------------------------------------------------------------- case -- }
@@ -284,6 +341,60 @@ begin
     Inc(GBad);
 end;
 
+{ ---------------------------------------------------------- guard pages -- }
+
+// -guard: a guard page the program sets itself, read on a line whose first two
+// instructions load the pointer and read through it (as in NilRead): a jump
+// patch there displaces the read, and the guard page fault is raised in the
+// trampoline. A guard page faults ONCE -- the system takes the guard away as
+// it raises the fault -- so the program sees it only if the debugger sends it
+// back with the guard on again. A vectored handler counts the faults and
+// whether they came from the program's own code.
+
+function AddVectoredExceptionHandler(First: ULONG; Handler: Pointer): Pointer; stdcall;
+  external kernel32 name 'AddVectoredExceptionHandler';
+function RemoveVectoredExceptionHandler(Handle: Pointer): ULONG; stdcall;
+  external kernel32 name 'RemoveVectoredExceptionHandler';
+
+var
+  GGuarded:      PInteger = nil;
+  GGuardSeen:    Integer = 0;
+  GGuardInImage: Integer = 0;
+
+function GuardHandler(Info: PExceptionPointers): Integer; stdcall;
+const
+  CONTINUE_SEARCH    = 0;
+  CONTINUE_EXECUTION = -1;
+begin
+  if Info.ExceptionRecord.ExceptionCode <> STATUS_GUARD_PAGE_VIOLATION then
+    Exit(CONTINUE_SEARCH);
+  Inc(GGuardSeen);
+  var At := NativeUInt(Info.ExceptionRecord.ExceptionAddress);
+  if (At >= GImageBase) and (At < GImageBase + GImageSize) then
+    Inc(GGuardInImage);
+  Result := CONTINUE_EXECUTION;
+end;
+
+procedure GuardRead;
+var
+  P: PInteger;
+begin
+  P := GGuarded;
+  GSink := GSink + P^;
+end;
+
+procedure GuardPages;
+begin
+  GGuarded := VirtualAlloc(nil, 4096, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
+  var Handler := AddVectoredExceptionHandler(1, @GuardHandler);
+  for var Round := 1 to 3 do begin
+    var Old: DWORD;
+    VirtualProtect(GGuarded, 4096, PAGE_READWRITE or PAGE_GUARD, Old);
+    GuardRead;
+  end;
+  RemoveVectoredExceptionHandler(Handler);
+end;
+
 { ------------------------------------------------- a procedure variable -- }
 
 procedure Note(Value: Integer);
@@ -437,6 +548,8 @@ begin
     Exit;
   var Text := Format('digest=%u'#13#10'stack=%u'#13#10'frames=%d'#13#10'valid=%d'#13#10'package=%d'#13#10'sink=%d'#13#10,
     [GDigest, GStackDigest, GFramesInExe, GValidSites, GPkgResult, GSink]);
+  if GGuarded <> nil then
+    Text := Text + Format('guard=%d/%d'#13#10, [GGuardSeen, GGuardInImage]);
   for var I := 0 to MAX_TICK do
     if GTicks[I] <> 0 then
       Text := Text + Format('tick.%d=%d'#13#10, [I, GTicks[I]]);
@@ -455,6 +568,10 @@ procedure FirstHalf;
 begin
   Fold(Cardinal(Twice(21)));
   Loops;
+  ShortLines;
+  ThroughARegister;
+  if FindCmdLineSwitch('guard') then
+    GuardPages;
   Cases;
   Fold(Cardinal(Nested(3)));
   Fold(Cardinal(Fib(15)));

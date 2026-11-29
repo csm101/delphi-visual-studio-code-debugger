@@ -109,6 +109,11 @@ type
     /// <summary>The program's bytes at an address: what the code is without
     /// the breakpoints and code patches the debugger wrote over it.</summary>
     function ReadProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>What a sampler created for this target assigns to its
+    /// <c>PcMapper</c>: a thread sampled in the trampoline of a counting probe
+    /// is walked from the program's address (CountingPatches.pas). Callable
+    /// from any thread.</summary>
+    function SamplePcMapper: TSamplePcMapper;
     /// <summary>The engine's own walk of a thread that is not running (the
     /// process stopped, or the thread suspended by the caller), as raw
     /// addresses. Origins names, frame by frame, the mechanism that produced

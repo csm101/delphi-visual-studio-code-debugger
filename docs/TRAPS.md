@@ -50,6 +50,12 @@ absurdly.
   tail. Two are there already: one attaches to a process found by NAME, the other
   asserts it can open `TestTarget.exe` EXCLUSIVELY. Both were silently correct
   only because nothing else used to run at the same time.
+- **A PowerShell pipeline whose sink fails leaves the runner running.**
+  `cmd /c run_tests.bat 2>&1 | Out-File <folder that does not exist>` failed at
+  `Out-File` and returned, while `RunTests.exe` went on without anybody reading
+  it; the next run died with "Cannot create file ... TestResults.xml ... used
+  by another process". Redirect with `> file 2>&1` into a folder that exists,
+  and after an aborted run look for a `RunTests.exe` (and its fixture) first.
 - **Capture the WHOLE log.** The habitual `Select-Object -Last 40` truncates the
   pass/fail counts off the top when the failure list is long. That once looked
   exactly like a regression.
@@ -176,6 +182,10 @@ absurdly.
   `LineProbeCost.dpr` lost theirs that way in one session, silently (they are
   ASCII today, so nothing failed). Check `git show HEAD:<file> | head -c 3`
   before a scripted rewrite and keep what was there; the Edit tool keeps it.
+- **...and adds one to a file that had none when told to.** A scripted
+  replace that wrote `McpE2ETests.pas` back with `UTF8Encoding($true)` gave a
+  BOM to a file that never had one (the diff showed one changed first line).
+  Read the first three bytes and write back what was there.
 - **A PowerShell double-quoted string eats the backtick of Delphi comment text.**
   A comment written through `"..."` that quotes `` `rep` `` turned `` `r `` into a
   carriage return: the line read "(a ^Mep string ...)" and dcc64 stopped with a
@@ -366,6 +376,24 @@ absurdly.
 - **Time a microsecond-scale operation in rounds and report the median round.**
   One mean over a loop, on a machine that is also building, made a 61-frame
   walk slower than a 126-frame one. `SampleWalkCost -frames` does seven rounds.
+- **A test that a routine takes a lock must not reach the lock another way.**
+  `Overlay_TakesTheTablesLock` first overlaid a buffer of `$E9` bytes: the site
+  looked overwritten, the overlay marked it lost through `MarkLost`, which
+  locks, and the control without the lock in `Overlay` still waited. The reader
+  now overlays the bytes the target holds.
+- **A breakpoint planted on the address the stopped thread was reported at
+  does not stop that thread's next pass -- even after the test moved the
+  thread.** The engine arms a re-arm for it ("a breakpoint on the line a
+  thread stands on does not stop that pass"), so a thread put somewhere else
+  (into a payload, to provoke a fault that is sent back to that address) is
+  rewound and stepped there, and the stop the test reads is the NEXT pass,
+  with the next pass's registers: the payload-flags test passed with the fix
+  reverted. Start such a thread from another stop (the entry stop) and end
+  the program after reading it.
+- **A marker in both branches of an `{$IFDEF}` belongs to one bitness.**
+  `ThroughARegister` has its `{COUNT:71}` line in the x64 and in the x86 asm;
+  a helper that kept the last line of a marker read the x86 line on x64 (no
+  code: `""`). Keep every line of a marker and take the one with code.
 - **State which half is proven and which is only guarded.** Some fixes cannot be
   reproduced in the fixtures; say so rather than letting a green suite imply
   coverage.

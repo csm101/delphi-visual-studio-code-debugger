@@ -845,11 +845,14 @@ of that hold found two ways it could freeze the program (an owner left behind
 by a `rep` run during an evaluation; an owner suspended by the program
 itself); both are fixed, with a 250 ms watchdog as a backstop. Fixed with them:
 an evaluation that calls a function at a pause or attach stop never worked
-(the stop's event was continued on the wrong thread). Suite on the branch:
-1767 found / 1763 pass / 0 fail / 4 ignored. Next: increment 11,
-starting with the `$CC`-entered form, then hit counts in coverage. The release with coverage stage 1 and the debugger fixes (0.10.0)
-waits until the owner has used the branch on real projects; there is no
-deadline (owner, 2026-11-28).
+(the stop's event was continued on the wrong thread). Increment 11 is done:
+coverage with exact hit counts (counting probes, the `$CC`-entered form for
+`exactCounts`, one-shots as the fallback), through the same MCP tools.
+Suite on the branch: 1785 found / 1781 pass / 0 fail / 4 ignored (one
+intermittent detach test, see `KNOWN_UNKNOWNS.md`). Next: increment 13,
+sampling. The release with coverage and the debugger fixes (0.10.0) waits
+until the owner has used the branch on real projects; there is no deadline
+(owner, 2026-11-28).
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every

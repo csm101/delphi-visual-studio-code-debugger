@@ -86,6 +86,7 @@ uses
   CountingProbeForms in '..\DebuggerCore\CountingProbeForms.pas',
   CountingPatches in '..\DebuggerCore\CountingPatches.pas',
   CountingProbeTests in 'CountingProbeTests.pas',
+  CountingPatchTableTests in 'CountingPatchTableTests.pas',
   StepLandingTests in 'StepLandingTests.pas',
   BreakpointByteTests in 'BreakpointByteTests.pas',
   SqliteApi       in '..\DebuggerCore\SqliteApi.pas',

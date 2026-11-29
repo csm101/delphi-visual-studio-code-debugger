@@ -760,6 +760,7 @@ begin
   if Table = nil then begin
     Table   := NewTable(ALL_RULES);
     Sampler := TStackSampler.Create(Target.SampleProcessHandle, Target.SampleTargetIs64Bit, Table);
+    Sampler.PcMapper := Target.SamplePcMapper;
     if not Target.SampleTargetIs64Bit then
       BareChain := NewTable(ALL_RULES - [swrCodePath]);
   end;

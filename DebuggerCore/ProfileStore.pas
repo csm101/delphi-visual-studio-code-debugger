@@ -292,6 +292,9 @@ type
     /// <summary>True when every hit count is exact; False when some read
     /// "at least" (one-shot probes).</summary>
     AllHitsExact: Boolean;
+    /// <summary>True when at least one line that ran was counted exactly
+    /// (counting probes); False for a session of one-shots only.</summary>
+    AnyHitsExact: Boolean;
     /// <summary>A reference fixes the total.</summary>
     HasReference: Boolean;
     /// <summary>Runs recorded.</summary>
@@ -510,10 +513,13 @@ type
     /// <param name="Module">The registration.</param>
     /// <param name="Rvas">Module-relative addresses that ran.</param>
     /// <param name="Counts">Nil for one-shot probes (the record ran at least
-    /// once: "1+"); otherwise the exact count of each address, cumulative over
-    /// the run.</param>
+    /// once: "1+"); otherwise the count of each address, cumulative over the
+    /// run.</param>
+    /// <param name="Exact">With counts: False when they are lower bounds (a
+    /// counting site that stopped counting, a one-shot folded into a count):
+    /// the lines read "N+". Ignored without counts.</param>
     function AddHits(RunId: Int64; Module: TStoreModule; const Rvas: TArray<Cardinal>;
-      const Counts: TArray<Int64> = nil): TStoreHitResult;
+      const Counts: TArray<Int64> = nil; Exact: Boolean = True): TStoreHitResult;
     /// <summary>Forgets every hit; the lines, the routines and the reference stay.</summary>
     procedure ClearHits;
     /// <summary>Forgets what ONE run added, and lets that run add it again:
@@ -2169,7 +2175,7 @@ begin
 end;
 
 function TProfileStore.AddHits(RunId: Int64; Module: TStoreModule; const Rvas: TArray<Cardinal>;
-  const Counts: TArray<Int64>): TStoreHitResult;
+  const Counts: TArray<Int64>; Exact: Boolean): TStoreHitResult;
 var
   Known:   TDictionary<Cardinal, THitState>;
   Deltas:  TDictionary<TLineKey, Int64>;
@@ -2181,6 +2187,7 @@ var
   Changed: TList<Cardinal>;
   IsNew:   TDictionary<Cardinal, Boolean>;
   OneShot: Boolean;
+  LowerBound: Boolean;
 
   procedure LoadKnownHits;
   begin
@@ -2244,7 +2251,7 @@ var
       Exit;
     end;
     State.Hits := State.Hits + Delta;
-    State.Exact := State.Exact and not OneShot;
+    State.Exact := State.Exact and not LowerBound;
     Known.AddOrSetValue(Rva, State);
     Changed.Add(Rva);
     if not Existed then begin
@@ -2253,13 +2260,13 @@ var
       NewlyRanLines.AddOrSetValue(KeyAt(Index), True);
     end;
     AddTo(Deltas, KeyAt(Index), Delta);
-    if OneShot then
+    if LowerBound then
       Inexact.AddOrSetValue(KeyAt(Index), True);
     if Module.FIsEntry[Index] then begin
       var Sum: Int64 := 0;
       Calls.TryGetValue(Module.FMethodIds[Index], Sum);
       Calls.AddOrSetValue(Module.FMethodIds[Index], Sum + Delta);
-      if OneShot then
+      if LowerBound then
         CallsInexact.AddOrSetValue(Module.FMethodIds[Index], True);
     end;
   end;
@@ -2402,6 +2409,8 @@ begin
   var Clock := TStopwatch.StartNew;
   FLastTimings := '';
   OneShot := Counts = nil;
+  // A one-shot says only that the record ran; a count may be a lower bound too.
+  LowerBound := OneShot or not Exact;
   Known := TDictionary<Cardinal, THitState>.Create;
   Deltas := TDictionary<TLineKey, Int64>.Create;
   Inexact := TDictionary<TLineKey, Boolean>.Create;
@@ -2736,6 +2745,7 @@ begin
   Result.MeasuredOnlyLines := FDb.ScalarInt64('SELECT COUNT(*) FROM (SELECT source_file_id, line FROM ' +
     'coverage_line GROUP BY source_file_id, line HAVING MAX(from_reference) = 0)');
   Result.AllHitsExact := FDb.ScalarInt64('SELECT COUNT(*) FROM coverage_line WHERE hits > 0 AND hits_exact = 0') = 0;
+  Result.AnyHitsExact := FDb.ScalarInt64('SELECT COUNT(*) FROM coverage_line WHERE hits > 0 AND hits_exact = 1') > 0;
   Result.HasReference := HasReference;
   Result.Runs := FDb.ScalarInt64('SELECT COUNT(*) FROM run');
 end;

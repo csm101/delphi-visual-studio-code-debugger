@@ -412,7 +412,18 @@ type
     procedure ReferenceHoldsAnonymousMethodBodies(Is64: Boolean);
     procedure PauseAndResume(Is64, StartPaused: Boolean);
     procedure ClearInTheMiddle(Is64: Boolean);
+    procedure CountsInEveryQueryTool(Is64: Boolean);
+    procedure CountsOverPauseClearSnapshot(Is64: Boolean);
   public
+    // Coverage stage 2 (increment 11). CountingSample keeps its own counters:
+    // profile_annotate_source and coverage_summary show the same numbers,
+    // exact; the lines no cheap probe fits read "1+" and, with exactCounts,
+    // their exact counts; a run appended to the session doubles every count.
+    [Test] procedure Counts_AgreeWithTheProgramsOwnCounters_InTheQueryTools_ExactCountsAndAppendTo;
+    // A pause leaves out what the counters gain meanwhile, a clear takes their
+    // values as zero, a snapshot reads the counts so far: line by line, pass
+    // by pass, at a breakpoint the loop stops at.
+    [Test] procedure Counts_OverPauseResumeClearAndSnapshot_AreExactPassByPass;
     // A run longer than waitSeconds: profile_run answers `running` when its
     // wait is over, the results are readable meanwhile, and profile_wait sees
     // the run to its end -- the line behind the program's sleep reads 0 at
@@ -5154,7 +5165,8 @@ const
     'total = lines with code in scope found in the measured modules (no reference: code that no ' +
     'measured module links is not in the total)';
   COV_LEGEND_LINE =
-    'hits "N+" = ran, at least N times (one-shot probes do not count); line coverage, not branch coverage';
+    'hits are exact counts, except "N+" = ran, at least N times (no counting probe fits the line; exactCounts ' +
+    'counts it); line coverage, not branch coverage';
 
 type
   // What ProfilerSample writes about itself (`-out <file>`).
@@ -5497,6 +5509,19 @@ begin
   Result := (Hits <> '') and (Hits <> '0') and (Hits <> '?');
 end;
 
+// A line that ran once: counted, "1"; on a one-shot (no counting form fits it), "1+".
+function CovRanOnce(const Hits: string): Boolean;
+begin
+  Result := (Hits = '1') or (Hits = '1+');
+end;
+
+// A line that ran once in each of two runs of a session: the counts summed,
+// "2"; on one-shots, one per run, "2+".
+function CovReadsTwice(const Hits: string): Boolean;
+begin
+  Result := (Hits = '2') or (Hits = '2+');
+end;
+
 // The lines / covered figures of the summary row whose name ends with Name.
 function CovSummaryRow(const Table, Name: string; out Lines, Covered: Integer): Boolean;
 begin
@@ -5587,8 +5612,10 @@ const
   // What the twenty tools and the six `profile` properties add to tools/list,
   // and what `instructions` adds to initialize, in characters of JSON: an agent
   // reads all of it at the start of every session, whether it profiles or not.
-  // Measured at 12896 and 1688 (increment 7, with eight tools: 6124 and 1250);
-  // the budgets leave room for a sentence, not for a paragraph.
+  // Measured at 13142 and 1776 (increment 11: exactCounts on profile_start and
+  // profile_run, counts in the instructions; increment 8: 12896 and 1688;
+  // increment 7, with eight tools: 6124 and 1250); the budgets leave room for
+  // a sentence, not for a paragraph.
   SCHEMA_BUDGET_CHARS       = 13800;
   INSTRUCTIONS_BUDGET_CHARS = 1850;
   TOOL_COUNT                = 70;
@@ -5692,9 +5719,19 @@ begin
     try
       Check(Armed.GetValue<Boolean>('armedAtLaunch', not AtLaunch) = AtLaunch, Caption + ': armedAtLaunch is wrong');
       Check(Armed.GetValue<Integer>('probes', 0) > 160, Caption + ': too few probes: ' + Armed.ToJSON);
-      // Every probe is in the program or has fired.
-      Check(Armed.GetValue<Integer>('armed', -1) + Armed.GetValue<Integer>('hits', -1) =
-        Armed.GetValue<Integer>('probes', 0), Caption + ': armed + hits is not the number of probes: ' + Armed.ToJSON);
+      // Every probe is a counting site in the program or a one-shot (armed or
+      // fired); most are counting sites.
+      var Forms := Armed.GetValue('probeForms') as TJSONObject;
+      var CountingSites := 0;
+      var OneShots := -1;
+      if Forms <> nil then begin
+        CountingSites := Forms.GetValue<Integer>('retargetedCall', 0) + Forms.GetValue<Integer>('jump', 0) +
+          Forms.GetValue<Integer>('callForm', 0) + Forms.GetValue<Integer>('entered', 0);
+        OneShots := Forms.GetValue<Integer>('oneShot', -1);
+      end;
+      Check(CountingSites + OneShots = Armed.GetValue<Integer>('probes', 0), Caption + ': counting sites + one-shots ' +
+        'is not the number of probes: ' + Armed.ToJSON);
+      Check(CountingSites > 3 * OneShots, Caption + ': too few counting sites: ' + Armed.ToJSON);
       var Modules := Armed.GetValue('modules') as TJSONArray;
       Check((Modules <> nil) and (Modules.Count = 1) and
         ((Modules.Items[0] as TJSONObject).GetValue<string>('name', '') = 'profilersample.exe') and
@@ -5751,6 +5788,8 @@ begin
     try
       var Marks := CovMarkLines;
       var Compared := 0;
+      var Counted := 0;
+      var LowerBounds := 0;
       for var Mark := 0 to COV_MAX_MARK do begin
         if Marks[Mark] = 0 then
           Continue;
@@ -5766,12 +5805,16 @@ begin
         if Written.Ran[Mark] and not CovRan(Hits) then
           Check(False, Format('%s: the program ran line %d (mark %d), it reads %s',
             [Caption, Marks[Mark], Mark, Hits]));
-        // One run of one-shot probes: a line that ran reads "1+" or, with two
-        // records that both ran, "2+" -- never a bare count.
-        if CovRan(Hits) then
-          Check(Hits.EndsWith('+'), Format('%s: line %d reads %s, not a lower bound', [Caption, Marks[Mark], Hits]));
+        // Counting probes: a line that ran reads its count, unless no counting
+        // form fits it (then a one-shot: "1+").
+        if CovRan(Hits) and Hits.EndsWith('+') then
+          Inc(LowerBounds)
+        else if CovRan(Hits) then
+          Inc(Counted);
       end;
       Check(Compared >= 40, Format('%s: only %d marks were compared: the test exercised nothing', [Caption, Compared]));
+      Check(Counted > 3 * LowerBounds, Format('%s: %d marked line(s) counted, %d read "N+": the lines are not counted',
+        [Caption, Counted, LowerBounds]));
 
       // The other three tools say the same as the annotated file.
       var CodeLines := 0;
@@ -5925,10 +5968,12 @@ begin
           // The start-up of the DLL ran before the entry stop: only a
           // collection armed with the launch has seen it. Started at the
           // entry stop those lines have code, a probe, and no hit.
-          var Expected := '1+';
+          // Each of these lines runs once: counted, "1"; on a one-shot, "1+".
+          var Expected := '1';
           if Place.Never or (Place.BeforeEntry and not AtLaunch) then
             Expected := '0';
-          Check(Hits = Expected, Format('%s: %s reads "%s", expected "%s"', [Caption, Place.Marker, Hits, Expected]));
+          Check((Hits = Expected) or ((Expected = '1') and (Hits = '1+')), Format('%s: %s reads "%s", expected "%s"',
+            [Caption, Place.Marker, Hits, Expected]));
         end;
       finally
         Files.Free;
@@ -6004,7 +6049,7 @@ begin
     RoutineArgs.AddPair('routine', Routine);
     var AtTheStop := CovParseAnnotate(CovTool(C, 'profile_annotate_source', RoutineArgs));
     try
-      Check(CovHits(AtTheStop, EvalLine - 1) = '1+', Format('%s: the line before the breakpoint reads "%s"',
+      Check(CovRanOnce(CovHits(AtTheStop, EvalLine - 1)), Format('%s: the line before the breakpoint reads "%s"',
         [Caption, CovHits(AtTheStop, EvalLine - 1)]));
       Check(CovHits(AtTheStop, NextLine) = '0', Format('%s: at the stop, the line behind the breakpoint reads "%s"',
         [Caption, CovHits(AtTheStop, NextLine)]));
@@ -6044,7 +6089,7 @@ begin
     RoutineArgs.AddPair('routine', Routine);
     var OneStopLater := CovParseAnnotate(CovTool(C, 'profile_annotate_source', RoutineArgs));
     try
-      Check(CovHits(OneStopLater, NextLine) = '1+', Format('%s: one stop later, the line behind the first ' +
+      Check(CovRanOnce(CovHits(OneStopLater, NextLine)), Format('%s: one stop later, the line behind the first ' +
         'breakpoint reads "%s"', [Caption, CovHits(OneStopLater, NextLine)]));
     finally
       OneStopLater.Free;
@@ -6398,7 +6443,7 @@ begin
         // Before the collection started is unknown: the line has a probe and no hit.
         Check(CovHits(Annotated, Marks[FIRST_MARK]) = '0', 'the first line of the program, which ran before the ' +
           'collection started, reads "' + CovHits(Annotated, Marks[FIRST_MARK]) + '"');
-        Check(CovHits(Annotated, Marks[HANDLER_MARK]) = '1+', 'a line that ran while the collection was running ' +
+        Check(CovRanOnce(CovHits(Annotated, Marks[HANDLER_MARK])), 'a line that ran while the collection was running ' +
           'reads "' + CovHits(Annotated, Marks[HANDLER_MARK]) + '"');
         // It ran -- the program says so -- after the collection had ended.
         Check(Written.Ran[LAST_MARK] and (CovHits(Annotated, Marks[LAST_MARK]) = '0'), 'a line that ran after the ' +
@@ -6481,7 +6526,7 @@ begin
     Lines := CovLinesOf(ByRoutine);
     Check(Lines[3] = '   lines  covered       %    calls  routine  (by routine, by name; 3 of 10 rows)',
       'coverage_summary by routine: the column header is "' + Lines[3] + '"');
-    Check((Length(Lines) = 8) and TRegEx.IsMatch(Lines[4], '^ *\d+ +\d+ +\d+\.\d% +1\+ {2}CoverageStartLib\.'),
+    Check((Length(Lines) = 8) and TRegEx.IsMatch(Lines[4], '^ *\d+ +\d+ +\d+\.\d% +\d+\+? {2}CoverageStartLib\.'),
       'coverage_summary by routine: three rows by name and a total were expected: ' + ByRoutine);
 
     // coverage_uncovered: uncov, lines, first, then "routine: ranges", under
@@ -6501,8 +6546,8 @@ begin
     Lines := CovLinesOf(Annotated);
     Check(TRegEx.IsMatch(Lines[0], '\\CoverageStartUnit\.pas {2}session=\S+ state=ready$'),
       'profile_annotate_source: the first line is "' + Lines[0] + '"');
-    Check(Lines[1] = 'hits: "N+" = ran, at least N times (not counted); 0 = has code and did not run; blank = no ' +
-      'code. 6 of 7 line(s) with code ran (85.7%)', 'profile_annotate_source: the legend is "' + Lines[1] + '"');
+    Check(Lines[1] = 'hits: exact counts, "N+" = ran, at least N times (not counted); 0 = has code and did not ' +
+      'run; blank = no code. 6 of 7 line(s) with code ran (85.7%)', 'profile_annotate_source: the legend is "' + Lines[1] + '"');
     Check(Lines[2] = '  line   hits  source', 'profile_annotate_source: the column header is "' + Lines[2] + '"');
     Check(Lines[3] = '     1         unit CoverageStartUnit;', 'profile_annotate_source: the first source line is "' +
       Lines[3] + '"');
@@ -6624,7 +6669,7 @@ begin
     RefusedLaunch('{"mode":"sampling"}', 'mode "sampling" is not available yet');
     RefusedLaunch('{"mode":"speed"}', 'unknown profile mode "speed"');
     RefusedLaunch('{"mode":"coverage","reference":["x.bpl"]}', 'reference: no such file');
-    RefusedLaunch('{"mode":"coverage","exactCounts":true}', 'profile.exactCounts is not available in this version');
+    RefusedLaunch('{"mode":"coverage","level":"routine"}', 'profile.level is not available in this version');
     RefusedLaunch('{"mode":"coverage","bogus":1}', 'Unknown field profile.bogus');
     RefusedLaunch('{"mode":"coverage","include":["nokind:zzz"]}', 'nokind:zzz');
     RefusedLaunch('{"mode":"coverage","include":"unit:A","exclude":[7]}', 'profile.exclude must hold strings only');
@@ -7521,7 +7566,7 @@ begin
     Refused('profile_run', '{"program":' + Exe + ',"bogus":1}', 'Unknown argument bogus. profile_run takes program');
     Refused('profile_run', '{"program":' + Exe + ',"profile":{"mode":"coverage"}}', 'pass the fields of the ' +
       'collection as arguments');
-    Refused('profile_run', '{"program":' + Exe + ',"exactCounts":true}', 'exactCounts is not available');
+    Refused('profile_run', '{"program":' + Exe + ',"level":"routine"}', 'level is not available');
     Refused('profile_run', '{"program":' + Exe + ',"mode":"sampling"}', 'mode "sampling" is not available yet');
     Refused('profile_run', '{"program":' + Exe + ',"waitSeconds":9999}', 'waitSeconds must be an integer in 0..600');
     Refused('profile_run', '{"program":' + Exe + ',"durationSeconds":-1}', 'durationSeconds must be 0');
@@ -7662,11 +7707,11 @@ begin
       'the first', [Caption, Covered, Lines, CoveredA, LinesA]));
     // A line both programs ran reads "at least two runs"; a line one of them
     // ran reads one; a line neither ran reads 0.
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId) = '2+', Caption + ': a line both programs ' +
+    Check(CovReadsTwice(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId)), Caption + ': a line both programs ' +
       'ran reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId) + '"');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A', SessionId) = '1+', Caption + ': a line only the first ' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A', SessionId)), Caption + ': a line only the first ' +
       'program ran reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A', SessionId) + '"');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B', SessionId) = '1+', Caption + ': a line only the second ' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B', SessionId)), Caption + ': a line only the second ' +
       'program ran reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B', SessionId) + '"');
     Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A_NEVER', SessionId) = '0', Caption + ': a line neither ran ' +
       'reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A_NEVER', SessionId) + '"');
@@ -7736,7 +7781,7 @@ begin
       var Afterwards := CovLinesOf(CovTool(Second, 'coverage_summary', CovSessionArg(SessionId)))[0];
       Check(Afterwards.Contains(' state=ready runs=2 '), 'after both runs ended the session line reads: ' + Afterwards);
       // Nothing was lost on either side.
-      Check(LifeMarkerHits(Second, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId) = '2+', 'the line both programs ' +
+      Check(CovReadsTwice(LifeMarkerHits(Second, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId)), 'the line both programs ' +
         'ran reads "' + LifeMarkerHits(Second, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId) + '"');
       Check(CovRan(LifeMarkerHits(Second, ACCUM_ONLY_A, 'CA_ONLY_A_LATE', SessionId)) and
         CovRan(LifeMarkerHits(Second, ACCUM_ONLY_B, 'CA_ONLY_B', SessionId)) and
@@ -8129,16 +8174,19 @@ begin
     var WhilePaused := CovToolJson(C, 'profile_status', nil);
     try
       Check(WhilePaused.GetValue<string>('state', '') = 'paused', Caption + ': not paused: ' + WhilePaused.ToJSON);
-      // Nothing was recorded; the probes the program ran through were taken
-      // away (it runs at full speed over them now) and wait to be written back.
+      // Nothing was recorded. The counting sites stayed in the program and
+      // counted on (the pause leaves out what they gained); the one-shots the
+      // program ran through were taken away and wait to be written back.
       Check(WhilePaused.GetValue<Integer>('hits', -1) = HitsAtThePause, Caption + ': hits were recorded while ' +
         'paused: ' + WhilePaused.ToJSON);
-      Check(WhilePaused.GetValue<Integer>('parked', 0) > 20, Caption + ': too few probes were parked: ' +
-        WhilePaused.ToJSON);
-      // Every probe is in the program, parked, or has fired.
-      Check(WhilePaused.GetValue<Integer>('armed', -1) + WhilePaused.GetValue<Integer>('parked', 0) +
-        WhilePaused.GetValue<Integer>('hits', 0) = WhilePaused.GetValue<Integer>('probes', -1), Caption +
-        ': armed + parked + hits is not the number of probes: ' + WhilePaused.ToJSON);
+      var Forms := WhilePaused.GetValue('probeForms') as TJSONObject;
+      var CountingSites := 0;
+      if Forms <> nil then
+        CountingSites := Forms.GetValue<Integer>('retargetedCall', 0) + Forms.GetValue<Integer>('jump', 0) +
+          Forms.GetValue<Integer>('callForm', 0) + Forms.GetValue<Integer>('entered', 0);
+      Check(CountingSites > 20, Caption + ': too few counting sites stayed in the program: ' + WhilePaused.ToJSON);
+      Check(WhilePaused.GetValue<Integer>('armed', -1) >= CountingSites, Caption + ': the counting sites are not ' +
+        'counted as armed: ' + WhilePaused.ToJSON);
     finally
       WhilePaused.Free;
     end;
@@ -8146,10 +8194,9 @@ begin
     var Resumed := CovToolJson(C, 'profile_resume', nil);
     try
       Check(Resumed.GetValue<string>('state', '') = 'collecting', Caption + ': profile_resume: ' + Resumed.ToJSON);
-      // Every parked probe is back in the program.
-      Check((Resumed.GetValue('parked') = nil) and (Resumed.GetValue<Integer>('armed', -1) =
-        Resumed.GetValue<Integer>('probes', 0) - HitsAtThePause), Caption + ': after the resume the parked ' +
-        'probes are not all armed again: ' + Resumed.ToJSON);
+      // Every parked one-shot is back in the program.
+      Check(Resumed.GetValue<Integer>('parked', 0) = 0, Caption + ': after the resume the parked probes are not ' +
+        'all armed again: ' + Resumed.ToJSON);
     finally
       Resumed.Free;
     end;
@@ -8284,9 +8331,9 @@ begin
     CovWaitUntilArmed(C);
     LifeBreakpointAt(C, 'CoverageAccumB.dpr', 'CA_B_AFTER_SLEEP');
     Assert.AreEqual('stopped', LifeContinue(C), 'the second program did not reach its breakpoint');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH') = '2+', 'before the clear the line both programs ran ' +
+    Check(CovReadsTwice(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH')), 'before the clear the line both programs ran ' +
       'reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH') + '"');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B') = '1+', 'before the clear the line the second program ' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B')), 'before the clear the line the second program ' +
       'ran reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B') + '"');
 
     var Cleared := CovToolJson(C, 'profile_clear', nil);
@@ -8298,23 +8345,275 @@ begin
       Cleared.Free;
     end;
     // This run's part went; the first run's stayed.
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH') = '1+', 'after the clear the line both programs ran ' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH')), 'after the clear the line both programs ran ' +
       'reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH') + '"');
     Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B') = '0', 'after the clear the line only this run had run ' +
       'reads "' + LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B') + '"');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A') = '1+', 'after the clear a line of the first run reads "' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A')), 'after the clear a line of the first run reads "' +
       LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_A') + '"');
 
     CovTool(C, 'remove_all_breakpoints', nil);
     Assert.AreEqual('exited', LifeContinue(C), 'the second program did not run to its end');
     // What ran after the clear is this run's again.
-    Check(LifeMarkerHits(C, ACCUM_ONLY_B, 'CA_ONLY_B', SessionId) = '1+', 'a line that ran after the clear reads "' +
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_ONLY_B, 'CA_ONLY_B', SessionId)), 'a line that ran after the clear reads "' +
       LifeMarkerHits(C, ACCUM_ONLY_B, 'CA_ONLY_B', SessionId) + '"');
     Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_B', SessionId) = '0', 'the cleared line came back');
-    Check(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId) = '1+', 'the line of the first run changed');
+    Check(CovRanOnce(LifeMarkerHits(C, ACCUM_SHARED, 'CA_SHARED_BOTH', SessionId)), 'the line of the first run changed');
   finally
     C.Free;
   end;
+  AssertNoProblems;
+end;
+
+{ coverage stage 2: counts }
+
+const
+  CS_SOURCE  = 'CountingSample.dpr';
+  CS_MAX_TICK = 127;
+
+// The line of every `Tick(n);` that stands alone on it, by n (0 = none), and
+// the lines marked {COUNT:n}, which run as often as counter n says (one per
+// bitness where the source has an {$IFDEF}: CsCodeLine picks the one with code).
+procedure CsLines(out TickLines: TArray<Integer>; out CountLines: TArray<TArray<Integer>>);
+begin
+  SetLength(TickLines, CS_MAX_TICK + 1);
+  SetLength(CountLines, CS_MAX_TICK + 1);
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(CovTargetDir + CS_SOURCE);
+    for var I := 0 to Lines.Count - 1 do begin
+      var Text := Lines[I].Trim;
+      if Text.StartsWith('Tick(') and Text.EndsWith(');') then begin
+        var Index := StrToIntDef(Text.Substring(5, Text.Length - 7), -1);
+        if (Index >= 0) and (Index <= CS_MAX_TICK) then
+          TickLines[Index] := I + 1;
+      end;
+      var At := Lines[I].IndexOf('{COUNT:');
+      if At < 0 then
+        Continue;
+      var Index := StrToIntDef(Lines[I].Substring(At + 7, Lines[I].IndexOf('}', At) - At - 7), -1);
+      if (Index >= 0) and (Index <= CS_MAX_TICK) then
+        CountLines[Index] := CountLines[Index] + [I + 1];
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// Of the candidate lines, the one with code in the annotation; 0 for none.
+function CsCodeLine(Annotated: TDictionary<Integer, string>; const Candidates: TArray<Integer>): Integer;
+begin
+  for var Line in Candidates do
+    if CovHits(Annotated, Line) <> '' then
+      Exit(Line);
+  Result := 0;
+end;
+
+// The program's own counters, from its `-out` file.
+function CsCounters(const Path: string): TArray<Integer>;
+begin
+  SetLength(Result, CS_MAX_TICK + 1);
+  Assert.IsTrue(FileExists(Path), 'CountingSample wrote no results at ' + Path);
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    for var Line in Lines do begin
+      if not Line.StartsWith('tick.') then
+        Continue;
+      var Split := Line.IndexOf('=');
+      var Index := StrToIntDef(Line.Substring(5, Split - 5), -1);
+      if (Index >= 0) and (Index <= CS_MAX_TICK) then
+        Result[Index] := StrToIntDef(Line.Substring(Split + 1), -1);
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// The calls column of the summary row of a routine.
+function CsCalls(const Table, Routine: string): string;
+begin
+  Result := '';
+  for var Line in CovLinesOf(Table) do
+    if Line.EndsWith('  ' + Routine) then begin
+      var Fields := Line.Trim.Split([' '], TStringSplitOptions.ExcludeEmpty);
+      if Length(Fields) >= 5 then
+        Exit(Fields[3]);
+    end;
+end;
+
+procedure TMcpCollectionLifecycleTests.CountsInEveryQueryTool(Is64: Boolean);
+begin
+  var Caption := 'CountingSample ' + CovBits(Is64);
+  var Exe := CovFixture('CountingSample.exe', Is64);
+  var TickLines: TArray<Integer>;
+  var CountLines: TArray<TArray<Integer>>;
+  CsLines(TickLines, CountLines);
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    // 1. The default: counting probes, a one-shot where none fits.
+    var OutA := TPath.Combine(FScratch, 'counts_a_' + CovBits(Is64) + '.txt');
+    var Plain := LifeRunToItsEnd(C, LifeRunArgs(Exe, '-out "' + OutA + '"', '{"include":["file:' + CS_SOURCE + '"]}'),
+      Caption + ', default');
+    var Counters := CsCounters(OutA);
+    var Annotated := CovAnnotate(C, CS_SOURCE, Plain);
+    try
+      var Compared := 0;
+      for var Index := 0 to CS_MAX_TICK do begin
+        if (TickLines[Index] = 0) or (Counters[Index] = 0) then
+          Continue;
+        Inc(Compared);
+        var Hits := CovHits(Annotated, TickLines[Index]);
+        Check(Hits = IntToStr(Counters[Index]), Format('%s: line %d (Tick(%d)) reads "%s", the program ran it %d ' +
+          'time(s)', [Caption, TickLines[Index], Index, Hits, Counters[Index]]));
+      end;
+      Check(Compared >= 20, Format('%s: only %d Tick lines compared', [Caption, Compared]));
+      for var Index := 0 to CS_MAX_TICK do begin
+        if Length(CountLines[Index]) = 0 then
+          Continue;
+        var Line := CsCodeLine(Annotated, CountLines[Index]);
+        Check(CovHits(Annotated, Line) = '1+', Format('%s: line %d, which no patch fits, reads "%s" without ' +
+          'exactCounts, not "1+"', [Caption, Line, CovHits(Annotated, Line)]));
+      end;
+    finally
+      Annotated.Free;
+    end;
+    var Summary := CovTool(C, 'coverage_summary', CovJson('{"by":"routine","top":0,"sessionId":' + CovQ(Plain) + '}'));
+    Check(Summary.Contains('hits are exact counts, except "N+"'), Caption + ': the summary''s header does not say ' +
+      'which hits are exact: ' + Summary);
+    Check(CsCalls(Summary, 'CountingSample.Fib') = IntToStr(Counters[14]), Format('%s: coverage_summary says Fib was ' +
+      'called %s time(s), the program counted %d', [Caption, CsCalls(Summary, 'CountingSample.Fib'), Counters[14]]));
+    var Uncovered := CovTool(C, 'coverage_uncovered', CovJson('{"file":"' + CS_SOURCE + '","top":0,"sessionId":' +
+      CovQ(Plain) + '}'));
+    var Never := CovLineOf(CovTargetDir + CS_SOURCE, 'Halt(EXIT_WRONG);');
+    var Uncov := CovUncoveredLines(Uncovered);
+    try
+      Check(Uncov.Contains(Never), Format('%s: coverage_uncovered does not list line %d, which never runs: %s',
+        [Caption, Never, Uncovered]));
+      Check(not Uncov.Contains(TickLines[14]), Format('%s: coverage_uncovered lists line %d, which ran', [Caption,
+        TickLines[14]]));
+    finally
+      Uncov.Free;
+    end;
+
+    // 2. exactCounts: the lines no patch fits are entered by $CC and counted.
+    var OutB := TPath.Combine(FScratch, 'counts_b_' + CovBits(Is64) + '.txt');
+    var Exact := LifeRunToItsEnd(C, LifeRunArgs(Exe, '-out "' + OutB + '"', '{"include":["file:' + CS_SOURCE +
+      '"],"exactCounts":true}'), Caption + ', exactCounts');
+    var CountersB := CsCounters(OutB);
+    Annotated := CovAnnotate(C, CS_SOURCE, Exact);
+    try
+      for var Index := 0 to CS_MAX_TICK do begin
+        if Length(CountLines[Index]) = 0 then
+          Continue;
+        var Line := CsCodeLine(Annotated, CountLines[Index]);
+        Check(CovHits(Annotated, Line) = IntToStr(CountersB[Index]), Format('%s: with exactCounts line %d reads ' +
+          '"%s", the program ran it %d time(s)', [Caption, Line, CovHits(Annotated, Line), CountersB[Index]]));
+      end;
+      // A lower bound only where a counting site stopped counting: the read
+      // through nil that a jump displaces faults at its first run, and the site
+      // is taken away (the fault sent back to the program's address).
+      var Faulting := CovLineOf(CovTargetDir + CS_SOURCE, 'GSink := GSink + P^;');
+      for var Pair in Annotated do
+        if Pair.Value.EndsWith('+') and (Pair.Key <> Faulting) then
+          Check(False, Format('%s: line %d reads "%s" with exactCounts', [Caption, Pair.Key, Pair.Value]));
+    finally
+      Annotated.Free;
+    end;
+
+    // 3. appendTo: a second run of the same program adds its counts.
+    var OutC := TPath.Combine(FScratch, 'counts_c_' + CovBits(Is64) + '.txt');
+    LifeRunToItsEnd(C, LifeRunArgs(Exe, '-out "' + OutC + '"', '{"include":["file:' + CS_SOURCE +
+      '"],"exactCounts":true,"appendTo":' + CovQ(Exact) + '}'), Caption + ', appended');
+    var CountersC := CsCounters(OutC);
+    Annotated := CovAnnotate(C, CS_SOURCE, Exact);
+    try
+      for var Index in [2, 14, 70, 71] do begin
+        var Line := TickLines[Index];
+        if Line = 0 then
+          Line := CsCodeLine(Annotated, CountLines[Index]);
+        Check(CovHits(Annotated, Line) = IntToStr(CountersB[Index] + CountersC[Index]), Format('%s: after two runs ' +
+          'line %d reads "%s", the two runs ran it %d + %d time(s)', [Caption, Line, CovHits(Annotated, Line),
+          CountersB[Index], CountersC[Index]]));
+      end;
+    finally
+      Annotated.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMcpCollectionLifecycleTests.Counts_AgreeWithTheProgramsOwnCounters_InTheQueryTools_ExactCountsAndAppendTo;
+begin
+  for var Is64 in [True, False] do
+    CountsInEveryQueryTool(Is64);
+  AssertNoProblems;
+end;
+
+procedure TMcpCollectionLifecycleTests.CountsOverPauseClearSnapshot(Is64: Boolean);
+// The `while` loop of Loops runs Tick(2) 17 times; a breakpoint on that line
+// stops before each pass. Pass 1 runs paused, passes 2 and 3 are recorded and
+// then cleared, the rest is recorded: 14 at the end.
+begin
+  var Caption := 'CountingSample ' + CovBits(Is64);
+  var Exe := CovFixture('CountingSample.exe', Is64);
+  var Line := CovLineOf(CovTargetDir + CS_SOURCE, '    Tick(2);');
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '', '{"mode":"coverage","include":["file:' + CS_SOURCE +
+      '"]}')).Free;
+    CovWaitUntilArmed(C);
+    var Bp := TJSONObject.Create;
+    Bp.AddPair('sourceFile', CS_SOURCE);
+    Bp.AddPair('line', TJSONNumber.Create(Line));
+    CovTool(C, 'set_breakpoint', Bp);
+    var Reads: TFunc<string> :=
+      function: string
+      begin
+        var Annotated := CovAnnotate(C, CS_SOURCE);
+        try
+          Result := CovHits(Annotated, Line);
+        finally
+          Annotated.Free;
+        end;
+      end;
+    Assert.AreEqual('stopped', LifeContinue(C), Caption + ': no stop before pass 1');
+    Check(Reads() = '0', Caption + ': before pass 1 the line reads "' + Reads() + '"');
+    CovToolJson(C, 'profile_pause', nil).Free;
+    Assert.AreEqual('stopped', LifeContinue(C), Caption + ': no stop before pass 2');
+    Check(Reads() = '0', Caption + ': pass 1 ran paused, and the line reads "' + Reads() + '"');
+    CovToolJson(C, 'profile_resume', nil).Free;
+    Assert.AreEqual('stopped', LifeContinue(C), Caption + ': no stop before pass 3');
+    var Snapshot := CovToolJson(C, 'profile_snapshot', nil);
+    try
+      Check(Snapshot.GetValue<Integer>('linesCovered', 0) > 5, Caption + ': the snapshot read no line: ' +
+        Snapshot.ToJSON);
+    finally
+      Snapshot.Free;
+    end;
+    Check(Reads() = '1', Caption + ': after pass 2 the line reads "' + Reads() + '", not 1');
+    Assert.AreEqual('stopped', LifeContinue(C), Caption + ': no stop before pass 4');
+    Check(Reads() = '2', Caption + ': after pass 3 the line reads "' + Reads() + '", not 2');
+    CovToolJson(C, 'profile_clear', nil).Free;
+    Check(Reads() = '0', Caption + ': after the clear the line reads "' + Reads() + '"');
+    Assert.AreEqual('stopped', LifeContinue(C), Caption + ': no stop before pass 5');
+    Check(Reads() = '1', Caption + ': pass 4 ran after the clear, and the line reads "' + Reads() + '"');
+    CovTool(C, 'remove_all_breakpoints', nil);
+    Assert.AreEqual('exited', LifeContinue(C), Caption + ': the program did not run to its end');
+    Check(Reads() = '14', Caption + ': at the end the line reads "' + Reads() + '": of 17 passes, 1 ran paused and ' +
+      '2 were cleared');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMcpCollectionLifecycleTests.Counts_OverPauseResumeClearAndSnapshot_AreExactPassByPass;
+begin
+  for var Is64 in [True, False] do
+    CountsOverPauseClearSnapshot(Is64);
   AssertNoProblems;
 end;
 

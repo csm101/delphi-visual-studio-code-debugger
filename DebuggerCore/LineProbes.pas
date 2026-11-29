@@ -61,6 +61,10 @@ type
     Counting: Boolean;
     /// <summary>With <c>Counting</c>: what the choice of forms may use.</summary>
     CountingOptions: TCountingFormOptions;
+    /// <summary>With <c>Counting</c>: a confirmed record that gets no counting
+    /// site (no form fits, or the engine refused the site) carries a one-shot
+    /// instead, so that it is still known to have run ("1+").</summary>
+    OneShotFallback: Boolean;
   end;
 
   /// <summary>Where a request stands for the current mapping of its module.</summary>
@@ -156,6 +160,8 @@ type
     procedure TryArm(Standing: TStanding; const AtWhat: string);
     procedure TryArmCounting(Standing: TStanding; const Target: ICodePatchTarget; Base: UInt64;
       const AtWhat: string);
+    function  ArmOneShotFallback(Standing: TStanding; const Target: ICodePatchTarget;
+      const Counting: ICountingPatchTarget; Base: UInt64; const Plans: TArray<TCountingFormChoice>): Boolean;
     procedure ArmWhatIsDue(const LoadedModule: string; RelocatedBase: UInt64; OnlyWaiting: Boolean;
       const Otherwise: string);
     procedure Log(const Text: string);
@@ -437,11 +443,56 @@ begin
     if Plan.Form = cfNone then
       Inc(Standing.Report.NoForm[Plan.Reason]);
   end;
+  Standing.Report.Outcome := Default(TCodePatchArmOutcome);
+  if Standing.Request.OneShotFallback and not ArmOneShotFallback(Standing, Target, Counting, Base, Plans) then
+    Exit;
   Log(Format('counting probes: %s at $%x armed at %s: %d confirmed, %d retargeted calls, %d jumps, ' +
-    '%d call forms planned, %d without a form; %d installed, %d refused; analysis %.1f ms, install %.1f ms',
+    '%d call forms, %d entered by $CC planned, %d without a form; %d installed, %d refused, %d one-shot(s) ' +
+    'in their place; analysis %.1f ms, install %.1f ms',
     [Standing.Key, Base, AtWhat, Tally.Confirmed, Standing.Report.Forms[cfRetargetedCall],
-     Standing.Report.Forms[cfJump], Standing.Report.Forms[cfCallForm], Standing.Report.Forms[cfNone],
-     Outcome.InstalledTotal, Outcome.RefusedTotal, Tally.Milliseconds, Outcome.Milliseconds]));
+     Standing.Report.Forms[cfJump], Standing.Report.Forms[cfCallForm], Standing.Report.Forms[cfEntered],
+     Standing.Report.Forms[cfNone], Outcome.InstalledTotal, Outcome.RefusedTotal, Standing.Report.Outcome.Armed,
+     Tally.Milliseconds, Outcome.Milliseconds]));
+end;
+
+// The confirmed records that carry no counting site now -- no form fits, or
+// the engine refused the site at the write -- carry a one-shot: their lines
+// are still known to have run, and read "1+".
+function TLineProbeHost.ArmOneShotFallback(Standing: TStanding; const Target: ICodePatchTarget;
+  const Counting: ICountingPatchTarget; Base: UInt64; const Plans: TArray<TCountingFormChoice>): Boolean;
+begin
+  var Counted := TDictionary<Cardinal, Boolean>.Create;
+  try
+    for var Site in Counting.CountingProbeSites(Base) do
+      if Site.State = cssInstalled then
+        Counted.AddOrSetValue(Site.LineRva, True);
+    var Rest: TArray<Cardinal>;
+    SetLength(Rest, Length(Plans));
+    var Count := 0;
+    for var Plan in Plans do begin
+      if Counted.ContainsKey(Plan.LineRva) then
+        Continue;
+      Rest[Count] := Plan.LineRva;
+      Inc(Count);
+    end;
+    SetLength(Rest, Count);
+    if Count = 0 then
+      Exit(True);
+    var Request := Default(TCodePatchArmRequest);
+    Request.ModuleBase := Base;
+    Request.ResultKey  := Standing.Key;
+    Request.Rvas       := Rest;
+    Request.AcceptBreakpointBytesLeftBehindIfTheDebuggerDies :=
+      Standing.Request.AcceptBreakpointBytesLeftBehindIfTheDebuggerDies;
+    var Refusal: string;
+    Result := Target.ArmOneShotProbes(Request, Standing.Report.Outcome, Refusal);
+    if Result then
+      Exit;
+    Standing.Report.State := lpsRefused;
+    Standing.Report.Note  := Refusal;
+  finally
+    Counted.Free;
+  end;
 end;
 
 function TLineProbeHost.Arm(const Request: TLineProbeRequest; out Report: TLineProbeReport): Boolean;
@@ -483,8 +534,10 @@ begin
     var Counting: ICountingPatchTarget;
     if (Target <> nil) and (Standing.ArmedBase <> 0) then begin
       if Standing.Request.Counting and Supports(Target, ICountingPatchTarget, Counting) then
-        Counting.DisarmCountingProbes(Standing.ArmedBase)
-      else
+        Counting.DisarmCountingProbes(Standing.ArmedBase);
+      // One-shots: the request's own, or those standing in for the records no
+      // counting site took.
+      if (not Standing.Request.Counting) or Standing.Request.OneShotFallback then
         Target.DisarmProbes(Standing.ArmedBase);
     end;
     FStanding.Delete(I);

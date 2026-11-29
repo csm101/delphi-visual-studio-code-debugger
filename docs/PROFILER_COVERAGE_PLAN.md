@@ -1,7 +1,6 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 9, 10 without
-its `$CC`-entered form, and 12; each
+Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 12; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1909,6 +1908,59 @@ these, to be fixed at the start of increment 11:
   mapped, not `CurrentRIP` / `CurrentRSP` or the register view;
 - a memory write scans every site;
 - the sampler's `PcMapper` is assigned nowhere yet.
+
+## Verified in increment 11: a hit count for every line
+
+2026-11-29. The fourth counting form (`$CC`-entered), coverage with exact hit
+counts, and the increment 10 review findings fixed. Tests in
+`TEST_CATALOG.md`, "AT" (18 new); mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Counting probes" and "Coverage collector".
+
+**What a number means now.** A plain number is an exact count of passes,
+summed over a line's records (a `for` header counts the entry and every
+back edge: 26 for 25 passes). `N+` is a lower bound in four cases: a line no
+cheap counting form fits, without `exactCounts` (owner decision 2); a site
+that stopped counting (withdrawn for a fault, a breakpoint inside its span or
+a memory write); a one-shot folded into a later mapping's count; a session
+written in stage 1. With `exactCounts` the lines no cheap form fits get the
+`$CC`-entered form (one debug event per pass: 44 µs x64, 53 µs x86; stepped
+in place, two events, when the instruction cannot be relocated). Through the
+MCP tools the counts equal the fixture's own counters line for line, and two
+appended runs add up.
+
+**Lifecycle over counters.** Pause leaves counting sites installed and leaves
+out what they gained while paused; clear makes the current values the new
+zero and forgets this run's hits; snapshot writes cumulative counts. Sites
+withdrawn with their collection come back at the next request for that
+mapping if the program's bytes still hold; sites withdrawn for a reason never
+do. `profile_status` reports `exactCounts`, the forms in use and the entered
+passes.
+
+**Cost.** `PrebuildIdx -verify` with a counting probe on every line: 1.64 s
+-> 7.79 s single-threaded (2.3 ns per pass), 1.22 s -> 10.97 s with eight
+workers. The multi-threaded cost is true sharing of hot counters: one counter
+per cache line changed nothing. Per-thread counters are not built. Without a
+collection the breakpoint path costs the same.
+
+What was built differently from the sections above:
+
+- The plan has a `$CC` site hand the hit to both owners at one trap; for the
+  entered form that double counts or loops. Built: a breakpoint sits on top
+  and the pass is counted when the thread runs on.
+- The entered form does not need a relocatable instruction: one that cannot
+  be relocated (a call) is stepped in place.
+- "Read at both ends and subtract" lives in the engine as counter baselines,
+  not in the collector.
+- A guard-page fault in a trampoline is re-guarded and redirected (passing it
+  on from the trampoline address would reach no handler on x64).
+- At a stop inside a payload, everything the user sees is the program's: the
+  registers (with the flags from the stack), frame 0, the attach address;
+  writes of RIP/RSP/EFLAGS are refused there.
+- A DLL's main block reads `calls 2` (attach and detach): visible only now
+  that counts are exact.
+
+Not done: the "a stage 1 database still opens" test; counts of a package and
+of an attach-armed collection through MCP.
 
 ## Verified in increment 12: the sampling walkers
 

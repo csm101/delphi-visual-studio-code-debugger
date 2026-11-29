@@ -415,7 +415,8 @@ begin
   var Json := TJSONObject.Create;
   try
     Json.AddPair('mode', PROFILE_SPEC_COVERAGE);
-    Json.AddPair('stage', 'one-shot probes: which lines ran, not how often');
+    Json.AddPair('stage', 'counting probes: how often each line ran; a one-shot ("1+") where no counting form fits');
+    Json.AddPair('exactCounts', TJSONBool.Create(Spec.ExactCounts));
     Json.AddPair('include', TextArray(Spec.Include));
     Json.AddPair('exclude', TextArray(Spec.Exclude));
     Json.AddPair('sourceRoot', Scope.SourceRoot);
@@ -484,7 +485,7 @@ begin
   Run.ProgramPath := FFacts.ProgramPath;
   Run.Arguments   := FFacts.Arguments;
   FCollector := TCoverageCollector.Create(FEnv, Scope, Store, Run, Spec.AcceptBreakpointBytesLeftBehind,
-    Spec.StartPaused);
+    Spec.StartPaused, Spec.ExactCounts);
   if not FCollector.Start(Error) then begin
     // The engine's own refusal for an attached process says the same as
     // AttachRefusal in the engine's words; a front end gets the field's name.

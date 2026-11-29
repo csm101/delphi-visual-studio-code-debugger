@@ -25,8 +25,14 @@
 //   * a module unloaded and loaded again is armed again by its standing
 //     request and keeps what it had recorded: results are kept by module name.
 //
-// Stage 1 means one-shot probes: a line is known to have run, not how often,
-// and a stored count reads "ran in at least N runs".
+// Stage 2 (increment 11): every confirmed record in scope carries a COUNTING
+// probe where one fits -- a retargeted call, a jump, the call form, and with
+// exact counts the $CC-entered form -- and a one-shot otherwise. A count is
+// exact; a one-shot reads "1+", as does a count that stopped before the end (a
+// site taken away for a fault, a breakpoint inside its span, a write over it).
+// Counts are written cumulative over the run, as the engine reports them
+// (paused intervals and what came before a clear left out), and the store adds
+// what is new since the run's last write.
 //
 // The unit knows neither the session class nor a front end: what it needs
 // from the session comes in a TCollectorEnvironment, and nothing here speaks
@@ -41,7 +47,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections,
-  DebugSessionTypes, CodeMap, CodePatchMap, LiveCodeAnalysis, LineProbes,
+  DebugSessionTypes, CodeMap, CodePatchMap, CountingProbeForms, LiveCodeAnalysis, LineProbes,
   ProfileScope, ProfileStore;
 
 type
@@ -123,6 +129,11 @@ type
     Probes: Integer;
     /// <summary>Records recorded as executed so far.</summary>
     Hits: Integer;
+    /// <summary>Counting sites in the program now, by form.</summary>
+    Forms: array[TCountingForm] of Integer;
+    /// <summary>Records that carry or carried a one-shot: no counting site
+    /// took them, and their lines read "1+".</summary>
+    OneShots: Integer;
     /// <summary>Mappings of the module that were armed.</summary>
     Loads: Integer;
     /// <summary>Time the last consideration took (code map, scope, analysis,
@@ -168,6 +179,15 @@ type
     ExitCode: Integer;
     /// <summary>Probes hit while paused that wait to be written back.</summary>
     Parked: Integer;
+    /// <summary>The collection asked for exact counts on every line.</summary>
+    ExactCounts: Boolean;
+    /// <summary>Counting sites in the program now, by form, over every module.</summary>
+    Forms: array[TCountingForm] of Integer;
+    /// <summary>Records on one-shots, over every module.</summary>
+    OneShots: Integer;
+    /// <summary>Passes counted through $CC-entered sites (one debug event
+    /// each).</summary>
+    EnteredPasses: Int64;
   end;
 
   /// <summary>Describes a loaded module.</summary>
@@ -224,6 +244,10 @@ type
       StoreModule:    TStoreModule;      // owned; nil until registered and once the collection ended
       ProbeCount:     Integer;           // records registered: they carry or carried a probe
       HitsWritten:    Integer;
+      // What the last write passed: one-shot hits and the sum of the counts.
+      // A snapshot with both unchanged writes nothing.
+      CountsWritten:  UInt64;
+      RanWritten:     Integer;
       Loads:          Integer;
       Milliseconds:   Double;
       destructor Destroy; override;
@@ -246,7 +270,12 @@ type
     FHasExitCode: Boolean;
     FExitCode:    Integer;
     FStartPaused: Boolean;
+    FExactCounts: Boolean;
     procedure Log(const Text: string);
+    function  Counting: ICountingPatchTarget;
+    procedure CountForms(Entry: TModuleEntry; const CountingTarget: ICountingPatchTarget; var Module: TCollectedModule);
+    procedure ReadResults(Entry: TModuleEntry; out Exact, Lower: TArray<TCountingProbeCount>; out Ran: Integer;
+      out Sum: UInt64);
     function  Live: Boolean;
     function  OtherRunIsCollecting: Boolean;
     function  EntryFor(const ModuleName: string): TModuleEntry;
@@ -270,9 +299,12 @@ type
     /// every request (see <c>TProfileSpec</c>).</param>
     /// <param name="StartPaused">Start paused: the probes go in, and nothing
     /// is recorded until <c>Resume</c>.</param>
+    /// <param name="ExactCounts">Exact counts on every line: the records no
+    /// patch fits are entered by $CC instead of carrying a one-shot.</param>
     /// <exception cref="EArgumentNilException">An argument is missing.</exception>
     constructor Create(const Environment: TCollectorEnvironment; Scope: TProfileScope; Store: TProfileStore;
-      const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean; StartPaused: Boolean = False);
+      const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean; StartPaused: Boolean = False;
+      ExactCounts: Boolean = False);
     /// <summary>Ends the collection if it is still going, and releases it.</summary>
     destructor Destroy; override;
     /// <summary>Starts collecting: a run in the store, and every module
@@ -407,7 +439,7 @@ end;
 
 constructor TCoverageCollector.Create(const Environment: TCollectorEnvironment; Scope: TProfileScope;
   Store: TProfileStore; const Run: TStoreRunInfo; AcceptBreakpointBytesLeftBehind: Boolean;
-  StartPaused: Boolean);
+  StartPaused: Boolean; ExactCounts: Boolean);
 begin
   inherited Create;
   if (Environment.LineProbes = nil) or (Environment.Analysis = nil) or (not Assigned(Environment.Engine)) or
@@ -420,6 +452,7 @@ begin
   FRun     := Run;
   FAccept  := AcceptBreakpointBytesLeftBehind;
   FStartPaused := StartPaused;
+  FExactCounts := ExactCounts;
   FState   := TCollectionState.Idle;
   FModules := TObjectList<TModuleEntry>.Create(True);
 end;
@@ -555,9 +588,17 @@ begin
   if Target = nil then
     Exit;
   // A probe hit during a pause is neither armed nor a hit at this moment, and
-  // it is a probe of the module all the same: it goes back at the resume.
+  // it is a probe of the module all the same: it goes back at the resume. A
+  // counting site is one in whatever state, and so is a count kept from a
+  // mapping that went.
   var Probes := SortedUnion(SortedUnion(Target.ArmedProbes(Module.Base), Target.ParkedProbes(Module.Base)),
     FEnv.LineProbes.Hits(Entry.Name));
+  var Counted: TArray<Cardinal>;
+  var Counts := FEnv.LineProbes.Counts(Entry.Name);
+  SetLength(Counted, Length(Counts));
+  for var I := 0 to High(Counts) do
+    Counted[I] := Counts[I].Rva;
+  Probes := SortedUnion(Probes, Counted);
   if (Entry.StoreModule <> nil) and (Length(Entry.StoreModule.Rvas) = Length(Probes)) then
     Exit;   // this build is registered with exactly these records
   if Length(Probes) = 0 then begin
@@ -576,7 +617,9 @@ begin
   Entry.ProbeCount  := Length(Registered.Rvas);
   // What was written under the earlier registration is in the store; the
   // write is idempotent within the run, so the next one may pass everything.
-  Entry.HitsWritten := 0;
+  Entry.HitsWritten   := 0;
+  Entry.CountsWritten := 0;
+  Entry.RanWritten    := 0;
 end;
 
 procedure TCoverageCollector.ConsiderLoaded(Entry: TModuleEntry; const Module: TSessionModule);
@@ -630,10 +673,16 @@ begin
   if (Length(Fresh) > 0) or not ArmedHere then begin
     // Without new addresses this still asks the line probes to arm the
     // standing request in THIS mapping, now: a module that came back.
+    // Counting probes where a form fits (with exact counts the $CC-entered
+    // form takes the rest), a one-shot on every record no counting site took.
     var Request := Default(TLineProbeRequest);
     Request.ModuleName := Entry.Name;
     Request.Rvas       := Fresh;
     Request.AcceptBreakpointBytesLeftBehindIfTheDebuggerDies := FAccept;
+    Request.Counting        := True;
+    Request.CountingOptions := TCountingFormOptions.AllForms;
+    Request.CountingOptions.AllowEntered := FExactCounts;
+    Request.OneShotFallback := True;
     if not FEnv.LineProbes.Arm(Request, Report) then begin
       Entry.State := TCollectedModuleState.Refused;
       Entry.Note  := Report.Note;
@@ -903,20 +952,118 @@ begin
     Inc(FStops);
 end;
 
+function TCoverageCollector.Counting: ICountingPatchTarget;
+begin
+  Result := nil;
+  var Target := FEnv.Engine();
+  if Target <> nil then
+    Supports(Target, ICountingPatchTarget, Result);
+end;
+
+// The probes of a module in the program now: counting sites by form, and the
+// records on one-shots (armed, parked during a pause, or hit).
+procedure TCoverageCollector.CountForms(Entry: TModuleEntry; const CountingTarget: ICountingPatchTarget;
+  var Module: TCollectedModule);
+begin
+  var Target := FEnv.Engine();
+  if (Entry.Base = 0) or (Target = nil) then
+    Exit;
+  if CountingTarget <> nil then
+    for var Site in CountingTarget.CountingProbeSites(Entry.Base) do
+      if Site.State = cssInstalled then
+        Inc(Module.Forms[Site.Form]);
+  Module.OneShots := Length(SortedUnion(SortedUnion(Target.ArmedProbes(Entry.Base), Target.ParkedProbes(Entry.Base)),
+    FEnv.LineProbes.Hits(Entry.Name)));
+end;
+
+// What a module has recorded, as the store takes it: exact counts, and lower
+// bounds -- a count that stopped before the end, a one-shot (1), and a
+// one-shot folded into the count of the same record (a later mapping where its
+// counting site was refused). Ran is the records that ran; Sum the counts and
+// one-shots together, which only grow within a run.
+procedure TCoverageCollector.ReadResults(Entry: TModuleEntry; out Exact, Lower: TArray<TCountingProbeCount>;
+  out Ran: Integer; out Sum: UInt64);
+begin
+  Exact := nil;
+  Lower := nil;
+  Ran := 0;
+  Sum := 0;
+  var Counts := FEnv.LineProbes.Counts(Entry.Name);
+  var ByRva := TDictionary<Cardinal, TCountingProbeCount>.Create;
+  try
+    for var Count in Counts do
+      if Count.Count > 0 then
+        ByRva.AddOrSetValue(Count.Rva, Count);
+    for var Rva in FEnv.LineProbes.Hits(Entry.Name) do begin
+      var Count: TCountingProbeCount;
+      if not ByRva.TryGetValue(Rva, Count) then begin
+        Count := Default(TCountingProbeCount);
+        Count.Rva := Rva;
+      end;
+      Inc(Count.Count);
+      Count.Exact := False;
+      ByRva.AddOrSetValue(Rva, Count);
+    end;
+    var Rvas := ByRva.Keys.ToArray;
+    TArray.Sort<Cardinal>(Rvas);
+    SetLength(Exact, Length(Rvas));
+    SetLength(Lower, Length(Rvas));
+    var ExactCount := 0;
+    var LowerCount := 0;
+    for var Rva in Rvas do begin
+      var Count := ByRva[Rva];
+      Inc(Sum, Count.Count);
+      Inc(Ran);
+      if Count.Exact then begin
+        Exact[ExactCount] := Count;
+        Inc(ExactCount);
+      end else begin
+        Lower[LowerCount] := Count;
+        Inc(LowerCount);
+      end;
+    end;
+    SetLength(Exact, ExactCount);
+    SetLength(Lower, LowerCount);
+  finally
+    ByRva.Free;
+  end;
+end;
+
 function TCoverageCollector.WriteHits(const Kind, Note: string): Int64;
+
+  function Written(Module: TStoreModule; const Counts: TArray<TCountingProbeCount>; Exact: Boolean): Int64;
+  begin
+    if Length(Counts) = 0 then
+      Exit(0);
+    var Rvas: TArray<Cardinal>;
+    var Values: TArray<Int64>;
+    SetLength(Rvas, Length(Counts));
+    SetLength(Values, Length(Counts));
+    for var I := 0 to High(Counts) do begin
+      Rvas[I] := Counts[I].Rva;
+      Values[I] := Int64(Counts[I].Count);
+    end;
+    Result := FStore.AddHits(FRunId, Module, Rvas, Values, Exact).NewlyRan;
+  end;
+
 begin
   Result := 0;
   var Final := Kind <> 'snapshot';
   for var Entry in FModules do begin
     if Entry.StoreModule = nil then
       Continue;
-    var Hits := FEnv.LineProbes.Hits(Entry.Name);
-    // A one-shot only ever adds: the same number of hits is the same hits.
-    if (Length(Hits) = Entry.HitsWritten) and not Final then
+    var Exact, Lower: TArray<TCountingProbeCount>;
+    var Ran: Integer;
+    var Sum: UInt64;
+    ReadResults(Entry, Exact, Lower, Ran, Sum);
+    // Counts only grow within a run (a clear starts the run's writes over): the
+    // same sum and the same records are the same results.
+    if (Sum = Entry.CountsWritten) and (Ran = Entry.RanWritten) and not Final then
       Continue;
-    var Written := FStore.AddHits(FRunId, Entry.StoreModule, Hits, nil);
-    Entry.HitsWritten := Length(Hits);
-    Inc(Result, Written.NewlyRan);
+    Inc(Result, Written(Entry.StoreModule, Exact, True));
+    Inc(Result, Written(Entry.StoreModule, Lower, False));
+    Entry.CountsWritten := Sum;
+    Entry.RanWritten    := Ran;
   end;
   if Final or (Result > 0) then
     FStore.AddSegment(Kind, Result, Note);
@@ -1001,7 +1148,9 @@ begin
     for var Entry in FModules do begin
       if Entry.StoreModule <> nil then
         Registered := Registered + [Entry.StoreModule];
-      Entry.HitsWritten := 0;
+      Entry.HitsWritten   := 0;
+      Entry.CountsWritten := 0;
+      Entry.RanWritten    := 0;
     end;
     FStore.ClearRunHits(FRunId, Registered);
     FStore.AddSegment('clear', 0, Format('%d probe(s) written back', [Rearmed]));
@@ -1064,7 +1213,9 @@ begin
   end;
   // The database is the interchange format from here on: nothing keeps it open.
   for var Entry in FModules do begin
-    Entry.HitsWritten := Length(FEnv.LineProbes.Hits(Entry.Name));
+    var Exact, Lower: TArray<TCountingProbeCount>;
+    var Sum: UInt64;
+    ReadResults(Entry, Exact, Lower, Entry.HitsWritten, Sum);
     FreeAndNil(Entry.StoreModule);
   end;
   FreeAndNil(FStore);
@@ -1085,6 +1236,13 @@ begin
   Result.HasExitCode := FHasExitCode;
   Result.ExitCode   := FExitCode;
   Result.Parked     := FEnv.LineProbes.Stats.Parked;
+  Result.ExactCounts := FExactCounts;
+  var CountingTarget := Counting;
+  if CountingTarget <> nil then begin
+    var Stats := CountingTarget.CountingPatchStats;
+    Inc(Result.ArmedNow, Stats.InstalledTotal);
+    Result.EnteredPasses := Stats.EnteredPasses;
+  end;
   SetLength(Result.Modules, FModules.Count);
   var Count := 0;
   // The main executable first, then in the order the modules were met.
@@ -1103,14 +1261,21 @@ begin
       Module.Loads          := Entry.Loads;
       Module.Milliseconds   := Entry.Milliseconds;
       Module.Probes := Entry.ProbeCount;
-      if Entry.StoreModule <> nil then
-        Module.Hits := Length(FEnv.LineProbes.Hits(Entry.Name))
+      if Entry.StoreModule <> nil then begin
+        var Exact, Lower: TArray<TCountingProbeCount>;
+        var Sum: UInt64;
+        ReadResults(Entry, Exact, Lower, Module.Hits, Sum);
+      end
       else if Entry.ProbeCount > 0 then
         Module.Hits := Entry.HitsWritten;
+      CountForms(Entry, CountingTarget, Module);
       if IsPending(Entry) then
         Inc(Result.Pending);
       Inc(Result.Probes, Module.Probes);
       Inc(Result.Hits, Module.Hits);
+      for var Form := Low(TCountingForm) to High(TCountingForm) do
+        Inc(Result.Forms[Form], Module.Forms[Form]);
+      Inc(Result.OneShots, Module.OneShots);
       Result.Modules[Count] := Module;
       Inc(Count);
     end;

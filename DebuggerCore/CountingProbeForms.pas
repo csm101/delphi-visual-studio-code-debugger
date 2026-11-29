@@ -6,7 +6,9 @@
 // which a caller asks the engine for them.
 //
 // A counting probe survives its own hit, so whatever it overwrites has to run
-// somewhere else. Three forms are built, in the order of their cost:
+// somewhere else. Four forms are built, in the order of their cost (the
+// fourth, the $CC-entered form, only when exact counts are asked for: one
+// debug event per pass, for the records none of the others fits):
 //
 //   retargeted call   the call that ends the line's first straight-line block
 //                     keeps its address and its return address; only its
@@ -19,6 +21,10 @@
 //   call form (x64)   the same with a five-byte `call`, whose trampoline first
 //                     drops the address the call pushed. For a site the system
 //                     unwinder may read (rule 6 of the jump rule).
+//   entered by $CC    one $CC on the record; the debugger counts the pass and
+//                     sends the thread to a copy of the instruction (which
+//                     jumps back), or steps it in place when the relocator
+//                     refuses it (a call).
 //
 // The choice is made here from the routine analysis alone (RoutineAnalysis.pas)
 // and the program's bytes: it is the same for a file and for a live module, so
@@ -72,7 +78,14 @@ type
     /// <summary>x64: a five-byte <c>call</c> to a trampoline that drops the
     /// address the call pushed, then counts and runs the displaced
     /// instructions. Where the system unwinder may read the site.</summary>
-    cfCallForm
+    cfCallForm,
+    /// <summary>One <c>$CC</c> on the line record. The debugger counts each
+    /// pass and runs the instruction: from a relocated copy that jumps back
+    /// when the relocator takes it, otherwise stepped in place (the program's
+    /// byte for one single step). One debug event per pass, two in place: for
+    /// records no cheaper form fits, and only when exact counts are asked
+    /// for.</summary>
+    cfEntered
   );
 
   /// <summary>Why a record got the form it got, or none.</summary>
@@ -123,7 +136,12 @@ type
     /// system unwinder reads it. The negative control of rule 6. Never set in
     /// production.</summary>
     IgnoreUnwinderWindows: Boolean;
-    /// <summary>Every form, rule 6 kept.</summary>
+    /// <summary>The <c>$CC</c>-entered form for a confirmed record no patch
+    /// fits: exact, at a debug event per pass. Asked for by a collection with
+    /// exact counts; without it such a record gets <c>cfNone</c>.</summary>
+    AllowEntered: Boolean;
+    /// <summary>Every patch form, rule 6 kept; not the <c>$CC</c>-entered
+    /// form, which costs a debug event per pass and is asked for apart.</summary>
     class function AllForms: TCountingFormOptions; static;
   end;
 
@@ -153,6 +171,11 @@ type
     Rva: Cardinal;
     /// <summary>Times the line was entered while the probe was installed.</summary>
     Count: UInt64;
+    /// <summary>False when the count is a lower bound: a site of the record
+    /// stopped counting before the end (taken away for a fault, a breakpoint
+    /// inside its span or a write over it, or its bytes were overwritten), so
+    /// the line may have run more often.</summary>
+    Exact: Boolean;
   end;
 
   /// <summary>What became of one counting site in the target.</summary>
@@ -188,8 +211,12 @@ type
     /// <summary>Offset in the trampoline of the relocated code (the copy, or
     /// the jump to the callee).</summary>
     CopyOffset: Integer;
-    /// <summary>Address of the counter.</summary>
+    /// <summary>Address of the counter; 0 for the <c>$CC</c>-entered form,
+    /// whose counter is kept by the debugger.</summary>
     Counter: UInt64;
+    /// <summary><c>$CC</c>-entered form without a copy: the instruction is
+    /// stepped in place at every pass.</summary>
+    InPlace: Boolean;
   end;
 
   /// <summary>Why the engine did not install a site it was asked for.</summary>
@@ -286,6 +313,16 @@ type
     TrampolineBytes: UInt64;
     /// <summary>Single steps that landed in a trampoline and were stepped on.</summary>
     StepsThroughTrampolines: Integer;
+    /// <summary>Sites the range scans (the overlay for readers, the check
+    /// before a memory write) have looked at since the process started: what
+    /// the index of the sites saves.</summary>
+    SitesExamined: Int64;
+    /// <summary>Passes counted through a <c>$CC</c>-entered site: one debug
+    /// event each (two for one stepped in place).</summary>
+    EnteredPasses: Int64;
+    /// <summary>Of the installed <c>$CC</c>-entered sites, those stepped in
+    /// place (the relocator refused the instruction).</summary>
+    EnteredInPlace: Integer;
     /// <summary>Every installed site.</summary>
     function InstalledTotal: Integer;
   end;
@@ -347,6 +384,19 @@ type
 /// <returns>The form, the site and the span, or <c>cfNone</c> with the reason.</returns>
 function ChooseCountingForm(Mode: TDisasmMachineMode; const Analysis: TRoutineAnalysis; const Code: TBytes;
   CodeAddress: UInt64; const Line: TRoutineLine; const Options: TCountingFormOptions): TCountingFormChoice;
+
+/// <summary>The <c>$CC</c>-entered form for a record no cheaper form fits: on
+/// the record itself, its span the instruction there. It asks for nothing but
+/// a confirmed boundary, as a one-shot does: a <c>$CC</c> displaces nothing,
+/// and the copy of the instruction is decoded at the install from the
+/// program's bytes, only ever run by a thread that trapped on the record.</summary>
+/// <param name="Analysis">The analysis of the routine that holds the record.</param>
+/// <param name="Line">The record.</param>
+/// <param name="Choice">Left as it is unless the form applies; then the form,
+/// the site and the span.</param>
+/// <returns>True when the form applies.</returns>
+function ChooseEnteredForm(const Analysis: TRoutineAnalysis; const Line: TRoutineLine;
+  var Choice: TCountingFormChoice): Boolean;
 
 /// <summary>Name of a form, for reports.</summary>
 /// <param name="Form">The form.</param>
@@ -508,7 +558,35 @@ begin
   Result := Relocation.Ok;
 end;
 
+function ChooseEnteredForm(const Analysis: TRoutineAnalysis; const Line: TRoutineLine;
+  var Choice: TCountingFormChoice): Boolean;
+begin
+  if Line.Verdict <> lvConfirmed then
+    Exit(False);
+  var Length_ := Analysis.InstructionLength(Line.Rva);
+  if (Length_ <= 0) or (Length_ > COUNTING_MAX_SPAN) then
+    Exit(False);
+  Choice.LineRva      := Line.Rva;
+  Choice.Form         := cfEntered;
+  Choice.SiteRva      := Line.Rva;
+  Choice.SpanLength   := Length_;
+  Choice.Reason       := cfrChosen;
+  Choice.RelocRefusal := rrNone;
+  Result := True;
+end;
+
+function ChooseCheapForm(Mode: TDisasmMachineMode; const Analysis: TRoutineAnalysis; const Code: TBytes;
+  CodeAddress: UInt64; const Line: TRoutineLine; const Options: TCountingFormOptions): TCountingFormChoice; forward;
+
 function ChooseCountingForm(Mode: TDisasmMachineMode; const Analysis: TRoutineAnalysis; const Code: TBytes;
+  CodeAddress: UInt64; const Line: TRoutineLine; const Options: TCountingFormOptions): TCountingFormChoice;
+begin
+  Result := ChooseCheapForm(Mode, Analysis, Code, CodeAddress, Line, Options);
+  if (Result.Form = cfNone) and Options.AllowEntered then
+    ChooseEnteredForm(Analysis, Line, Result);
+end;
+
+function ChooseCheapForm(Mode: TDisasmMachineMode; const Analysis: TRoutineAnalysis; const Code: TBytes;
   CodeAddress: UInt64; const Line: TRoutineLine; const Options: TCountingFormOptions): TCountingFormChoice;
 var
   Choice: TCountingFormChoice;
@@ -595,6 +673,7 @@ begin
     cfRetargetedCall: Result := 'retargeted call';
     cfJump:           Result := 'jump';
     cfCallForm:       Result := 'call form';
+    cfEntered:        Result := 'entered by $CC';
   else
     Result := 'none';
   end;

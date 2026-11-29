@@ -316,6 +316,7 @@ begin
       end;
     FTable   := TSampleModuleTable.Create(FTarget.SampleTargetIs64Bit, Reader);
     FSampler := TStackSampler.Create(FTarget.SampleProcessHandle, FTarget.SampleTargetIs64Bit, FTable);
+    FSampler.PcMapper := FTarget.SamplePcMapper;
   end;
   FTable.SyncModules(FTarget.SampleModules);
 end;

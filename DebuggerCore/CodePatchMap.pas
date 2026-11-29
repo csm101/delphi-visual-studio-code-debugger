@@ -185,6 +185,10 @@ type
     Unreadable: Integer;
     /// <summary>Not armed: the write failed.</summary>
     WriteFailed: Integer;
+    /// <summary>Not armed: the address lies in the span of a counting probe
+    /// in the target (CountingPatches.pas). A $CC there would overwrite the
+    /// patch, or sit in bytes that do not run while it is in.</summary>
+    InsideCountingSpan: Integer;
     /// <summary>True when nothing was armed because the map holds armed
     /// patches of a module at the same address under another result key (or
     /// another image size): the caller named one module two ways.</summary>
@@ -300,7 +304,8 @@ type
     /// <param name="ModuleBase">Load address of the module.</param>
     function ModuleIsArmed(ModuleBase: UInt64): Boolean;
     /// <summary>Forgets every recorded hit. Armed probes stay armed; a probe
-    /// that has fired stays fired.</summary>
+    /// that has fired stays fired. The engine's counting probes take their
+    /// counters' values as the new zero (CountingPatches.pas).</summary>
     procedure ClearProbeHits;
     /// <summary>Forgets every recorded hit and writes the probes that had
     /// fired back into the program, so that the lines they stand on are
@@ -310,7 +315,9 @@ type
     function RearmFiredProbes: Integer;
     /// <summary>From now on a probe that is hit is taken away without being
     /// recorded (it is "parked"). Every probe stays where it is: nothing is
-    /// written. Possible before the process exists.</summary>
+    /// written. Possible before the process exists. The engine's counting
+    /// probes go on counting; what they gain until the pause ends is left out
+    /// of their counts.</summary>
     procedure PauseProbes;
     /// <summary>Ends a pause.</summary>
     /// <param name="Rearm">True: the probes parked meanwhile are written back

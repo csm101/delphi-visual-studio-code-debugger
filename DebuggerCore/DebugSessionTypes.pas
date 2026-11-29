@@ -447,6 +447,10 @@ type
     /// <summary>Start paused: the probes go in and nothing is recorded until
     /// the collection is resumed.</summary>
     StartPaused: Boolean;
+    /// <summary>Exact counts on every line: a line no patch fits is entered by
+    /// a $CC the debugger counts (one debug event per pass) instead of a
+    /// one-shot that reads "1+".</summary>
+    ExactCounts: Boolean;
     /// <summary>Whether a collection is asked for.</summary>
     function Requested: Boolean;
   end;

@@ -51,8 +51,9 @@ const
     'collection) reads the built binaries of the project under test, so code no test links counts ' +
     'as not run. Results are kept in a database per session and stay readable after the debuggee is ' +
     'gone: profile_sessions lists them, and every query tool takes sessionId (default: the last ' +
-    'session). Hits read "N+": the line ran in at least N runs, how often is not counted; it is line ' +
-    'coverage, not branch coverage. The debugger stays usable while a collection runs.';
+    'session). Hits are exact counts; "N+" (ran at least N times) marks the few lines no cheap counting ' +
+    'probe fits, which exactCounts: true counts too at a debug event per pass. It is line coverage, not ' +
+    'branch coverage. The debugger stays usable while a collection runs.';
 
   /// <summary>Default of <c>waitSeconds</c>: how long profile_run and
   /// profile_wait hold their answer.</summary>
@@ -132,7 +133,7 @@ implementation
 
 uses
   ProfilerHost, CoverageCollector, CoverageReport, ProfileStore, ProfileSessions, ProfileReference,
-  McpJson, DdkTarget;
+  CountingProbeForms, McpJson, DdkTarget;
 
 const
   DEFAULT_SUMMARY_ROWS   = 40;
@@ -142,10 +143,10 @@ const
   // The fields of a collection this version reads, and the ones the plan
   // names for later: asking for one of those is refused by name rather than
   // ignored, so that nobody believes exact counts or a sampler are in force.
-  KNOWN_FIELDS: array[0..7] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
-    'appendTo', 'reference', 'startPaused');
-  LATER_FIELDS: array[0..2] of string = ('level', 'exactCounts', 'intervalMs');
-  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference and startPaused';
+  KNOWN_FIELDS: array[0..8] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
+    'appendTo', 'reference', 'startPaused', 'exactCounts');
+  LATER_FIELDS: array[0..1] of string = ('level', 'intervalMs');
+  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference, startPaused and exactCounts';
   // What profile_run takes beside the fields of the collection.
   RUN_ARGUMENTS: array[0..19] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
     'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
@@ -241,6 +242,7 @@ begin
   Spec.Name := Source.GetValue<string>('name', '');
   Spec.AppendTo := Source.GetValue<string>('appendTo', '');
   Spec.StartPaused := Source.GetValue<Boolean>('startPaused', False);
+  Spec.ExactCounts := Source.GetValue<Boolean>('exactCounts', False);
   Spec.AcceptBreakpointBytesLeftBehind := Source.GetValue<Boolean>('acceptBreakpointBytesLeftBehind', False);
   if not TryReadList(Source.FindValue('include'), Where + 'include', SCOPE_EXAMPLE, Spec.Include, Error) then
     Exit(False);
@@ -272,7 +274,7 @@ end;
 function TryParseRunSpec(Args: TJSONObject; out Spec: TProfileSpec; out Error: string): Boolean;
 const
   RUN_TAKES = 'profile_run takes program / project / configFile, the launch arguments of launch_debuggee, the ' +
-    'fields of a collection (include, exclude, name, appendTo, reference, startPaused), waitSeconds, ' +
+    'fields of a collection (include, exclude, name, appendTo, reference, startPaused, exactCounts), waitSeconds, ' +
     'durationSeconds and keepRunning';
 begin
   Spec := Default(TProfileSpec);
@@ -378,9 +380,21 @@ begin
   AddCollectionFacts(Result, Session, Status);
   Result.AddPair('mode', Status.Mode);
   Result.AddPair('armedAtLaunch', TJSONBool.Create(Status.StartedAtLaunch));
+  Result.AddPair('exactCounts', TJSONBool.Create(Collection.ExactCounts));
   Result.AddPair('scope', Collection.ScopeBasis);
   Result.AddPair('database', Status.Session.DatabasePath);
   Result.AddPair('armed', TJSONNumber.Create(Collection.ArmedNow));
+  // The probes in the program now: counting sites by form, and the records on
+  // one-shots, whose lines read "1+".
+  var Forms := TJSONObject.Create;
+  Forms.AddPair('retargetedCall', TJSONNumber.Create(Collection.Forms[cfRetargetedCall]));
+  Forms.AddPair('jump', TJSONNumber.Create(Collection.Forms[cfJump]));
+  Forms.AddPair('callForm', TJSONNumber.Create(Collection.Forms[cfCallForm]));
+  Forms.AddPair('entered', TJSONNumber.Create(Collection.Forms[cfEntered]));
+  Forms.AddPair('oneShot', TJSONNumber.Create(Collection.OneShots));
+  Result.AddPair('probeForms', Forms);
+  if Collection.EnteredPasses > 0 then
+    Result.AddPair('enteredPasses', TJSONNumber.Create(Collection.EnteredPasses));
   if (Collection.State = TCollectionState.Paused) or (Collection.Parked > 0) then
     Result.AddPair('parked', TJSONNumber.Create(Collection.Parked));
   Result.AddPair('pending', TJSONNumber.Create(Collection.Pending));
