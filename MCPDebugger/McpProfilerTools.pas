@@ -147,10 +147,10 @@ const
   LATER_FIELDS: array[0..2] of string = ('level', 'exactCounts', 'intervalMs');
   FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference and startPaused';
   // What profile_run takes beside the fields of the collection.
-  RUN_ARGUMENTS: array[0..18] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
+  RUN_ARGUMENTS: array[0..19] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
     'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
     'delphiExceptionClasses', 'exceptionRules', 'exceptionRulesFile', 'stepIsolation', 'stepIsolationReleaseMs',
-    'waitSeconds', 'durationSeconds');
+    'holdThreadsAtBreakpoints', 'waitSeconds', 'durationSeconds');
   RUN_ARGUMENT_KEEP = 'keepRunning';
 
 function IsOneOf(const Text: string; const Items: array of string): Boolean;

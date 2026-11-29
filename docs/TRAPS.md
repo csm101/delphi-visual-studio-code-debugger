@@ -186,6 +186,14 @@ absurdly.
   first.** A scripted cut "from the line of `function Foo(...)`" cut the unit at
   its interface section and the rest was lost (restored from git). Anchor on
   `TClass.Foo` or on the implementation's text, and check the index.
+- **A perl one-liner typed in PowerShell loses its backslashes when the
+  expression has no space.** PowerShell passes such an argument unquoted, and
+  Git's msys `perl.exe` treats an unquoted backslash as an escape:
+  `perl -i -pe 's/(?<!\r)\n/\r\n/' file` reached perl as `s/(?<!r)n/rn/` and
+  turned every `n` of a 7 600-line document into `rn` (restored from git). The
+  same one-liner with a space in it arrives intact, which is why it fails only
+  sometimes. Check with `perl -e 'print join("|", @ARGV)' '<expr>'`, or put the
+  edit in a script file.
 - **In a CRLF file `.` matches the `\r` of a blank line.** Re-indenting a range
   with `perl -pi -e 's/^(?=.)/  / if $. >= A && $. <= B'` indented the blank
   lines too (two spaces before the `\r`). Match `(?=[^\r\n])`, or strip
@@ -918,6 +926,20 @@ absurdly.
   the instruction. The engine runs past a `rep` in a re-arm and in every step
   (`StartRunPast`); new code that sets the trap flag again at an arbitrary
   instruction goes through `KeepSingleStepping`.
+- **A thread one byte past the address it owes a re-arm has trapped on it.**
+  When an owner's address is planted again under it (another owner of the same
+  address completed, a probe, a byte parked for it), the owner executes that
+  `$CC`, and its trap can sit in the queue behind other events. Judging owners
+  by where they stand (`RearmOwnerHasLeft`) without that case completed the
+  entry, and the queued trap then counted as a new hit: the threads test of
+  `BreakpointByteTests` stopped nine times for eight passes, one run in eight on
+  x64. `Pending.VA + 1` is "on its own trap", never "gone".
+- **The event a pause or an attach stop holds is the break-in thread's.** Code
+  that continues "the stop" goes through `ReleasePendingEvent` (`ResumeTid`),
+  never `ContinueEvent(..., FStoppedTid, ...)`: under the reported thread's id
+  the continue fails without a word, the process stays frozen, and whatever
+  waits for the program waits for ever. Every synthetic call at a pause did
+  exactly that, and was abandoned by its 8 s watchdog.
 - **A transient step breakpoint rejected by the recursion guard must be STEPPED
   OFF before the INT3 goes back.** The hit handler has already restored the
   original byte and rewound the PC onto that address, so re-planting in place
@@ -988,6 +1010,15 @@ absurdly.
   enumerates the STRINGS, not the rows.** `Row[0]` then fails with "E2157
   Element 0 inaccessible - use 'Length' or 'SetLength'" (it is a character of
   a string). Loop on the index (`for var I := 0 to High(CONST_TABLE)`).
+- **`TDictionary.Clear` frees the hash table** (`SetLength(FItems, 0)`), so a set
+  that is filled and cleared on every pass of a hot path reallocates and rehashes
+  its way back up each time: the hold's set of held threads, cleared at every
+  release, cost 25 to 35 us more per breakpoint pass with 64 threads than the
+  list it replaced. Remove the keys (`Remove` never shrinks) or keep the table.
+- **A method's untyped string constant in an `array of const` inside a nested
+  procedure of that method** failed with "E2250 There is no overloaded version
+  of 'Format'" (`WATCHED` in `BreakpointByteTests`); the same call with a local
+  `string` variable holding the constant compiles. Copy it into a typed local.
 - **`var S := '?';` infers `Char`, not `string`**: the next `S := Insn.Text` fails
   with "E2010 Incompatible types: 'Char' and 'string'" at the use, far from the
   cause. Declare the type (`var S: string := '?';`).

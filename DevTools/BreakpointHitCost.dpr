@@ -9,7 +9,7 @@
 // before"), so it uses nothing a released DebuggerCore lacks: build it against
 // two versions of DebuggerCore and compare.
 //
-//   BreakpointHitCost -count <passes> [-n <reps>] [-timeout <s>]
+//   BreakpointHitCost -count <passes> [-n <reps>] [-timeout <s>] [-nohold]
 //                     <source-file>:<line|MARKER> <exe> [args...]
 //
 // Runs <exe> to its end under a TDebugSession, alternately with no breakpoint
@@ -18,6 +18,11 @@
 // host's decision, the restore, and the single step that plants the byte
 // again -- and no stop. (median with - median without) / passes is the cost of
 // one pass. MARKER is the text inside a `{BP:...}` tag of the source file.
+//
+// -nohold turns off the hold of the other threads while one steps over a
+// breakpoint's instruction (holdThreadsAtBreakpoints false): what the hold costs.
+// It is the one thing a DebuggerCore older than 2026-11-29 lacks: to compare
+// with such a build, take this file from that commit.
 //
 // Set DAP_LOG=0 before measuring: the engine's log costs more than a pass.
 
@@ -43,11 +48,12 @@ type
     Passes:     Integer;
     Reps:       Integer;
     TimeoutSec: Integer;
+    NoHold:     Boolean;
   end;
 
 procedure PrintUsage;
 begin
-  Writeln('Usage: BreakpointHitCost -count <passes> [-n <reps>] [-timeout <s>]');
+  Writeln('Usage: BreakpointHitCost -count <passes> [-n <reps>] [-timeout <s>] [-nohold]');
   Writeln('                         <source-file>:<line|MARKER> <exe> [args...]');
 end;
 
@@ -97,6 +103,8 @@ begin
       if not TryStrToInt(ParamStr(I + 1), Options.Reps) or (Options.Reps < 1) then
         Exit(False);
       Inc(I);
+    end else if SameText(Arg, '-nohold') then begin
+      Options.NoHold := True;
     end else if SameText(Arg, '-timeout') and HasValue then begin
       if not TryStrToInt(ParamStr(I + 1), Options.TimeoutSec) or (Options.TimeoutSec < 1) then
         Exit(False);
@@ -139,6 +147,7 @@ begin
     Opts.StopAtEntry         := True;
     Opts.ExceptionFilters    := Default(TExceptionFilters);
     Opts.ExceptionFiltersSet := True;
+    Opts.BreakpointThreadHoldOff := Options.NoHold;
     if not Session.Launch(Opts) then
       raise Exception.Create('Launch returned False');
     var Deadline := GetTickCount64 + UInt64(Options.TimeoutSec) * 1000;
@@ -175,6 +184,8 @@ begin
   Writeln(Format('%s %s', [Options.ExePath, Options.Args]));
   Writeln(Format('  breakpoint on %s:%d, hit condition "%s", %d passes, %d repetitions',
     [ExtractFileName(Options.SourcePath), Options.Line, NEVER, Options.Passes, Options.Reps]));
+  if Options.NoHold then
+    Writeln('  the other threads are NOT held while one steps over the breakpoint (-nohold)');
   if GetEnvironmentVariable('DAP_LOG') = '1' then
     Writeln('  warning: DAP_LOG=1, the engine logs every event; set DAP_LOG=0 to measure');
   var Plain: TArray<Double>;

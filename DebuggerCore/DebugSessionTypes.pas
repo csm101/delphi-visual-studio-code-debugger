@@ -467,6 +467,10 @@ type
     // Step isolation (see ResolveStepIsolation): applied only when Set.
     StepIsolationReleaseMs: Integer;
     StepIsolationSet:       Boolean;
+    // holdThreadsAtBreakpoints false: the other threads are NOT held while one
+    // thread steps over a breakpoint's instruction (the hold is on by default,
+    // which is why the field says "off": a record nobody filled keeps it on).
+    BreakpointThreadHoldOff: Boolean;
     // A collection armed before the first instruction of the process
     // (Profile.Requested). The launch still stops where it would have.
     Profile:                TProfileSpec;
@@ -485,6 +489,8 @@ type
     DelphiClassFilter:   string;
     StepIsolationReleaseMs: Integer;
     StepIsolationSet:       Boolean;
+    // holdThreadsAtBreakpoints false (see TLaunchOptions).
+    BreakpointThreadHoldOff: Boolean;
     // A collection armed at the attach (Profile.Requested): every module
     // present is armed at its synthesized load event.
     Profile:                TProfileSpec;

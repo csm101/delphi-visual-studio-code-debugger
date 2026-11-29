@@ -121,6 +121,18 @@ test('the debug types: delphi is primary, delphi-win64 stays as the alias, both 
   assert.ok(ddkSnippet && ddkSnippet.body.ddkProject && !ddkSnippet.body.program, 'the DDK snippet is the two-line form');
 });
 
+test('the breakpoint thread hold is a boolean attribute, on by default, of every launch and attach', () => {
+  contributes.debuggers.forEach((d) => {
+    ['launch', 'attach'].forEach((request) => {
+      const hold = d.configurationAttributes[request].properties.holdThreadsAtBreakpoints;
+      assert.ok(hold, d.type + ' ' + request + ' lacks holdThreadsAtBreakpoints');
+      assert.strictEqual(hold.type, 'boolean');
+      assert.strictEqual(hold.default, true);
+      assert.match(hold.description, /passes the breakpoint unseen/);
+    });
+  });
+});
+
 test('every when-clause that gates on the debug type accepts both types', () => {
   const clauses = [];
   Object.keys(contributes.menus || {}).forEach((menu) => contributes.menus[menu].forEach((e) => { if (e.when) clauses.push(e.when); }));

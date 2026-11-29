@@ -478,6 +478,17 @@ begin
   Result := ResolveStepIsolation(Args.GetValue<string>('stepIsolation', ''), HasRelease, ReleaseMs, Setting);
 end;
 
+// holdThreadsAtBreakpoints false, on every launch and attach tool (a tool
+// argument only, never read from a launch.json: it is a run-control choice).
+function BreakpointThreadHoldOffFromJson(Args: TJSONObject): Boolean;
+begin
+  Result := False;
+  if Args = nil then
+    Exit;
+  var V := Args.FindValue('holdThreadsAtBreakpoints');
+  Result := (V is TJSONBool) and not TJSONBool(V).AsBoolean;
+end;
+
 // The agent's exception rules: the only ones an MCP session runs under. They
 // come inline (an array in the call) or from a file the agent names, read once
 // at the call -- never watched, and never a location the server looks in by
@@ -655,6 +666,7 @@ begin
        Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
     Exit(False);
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
+  Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   Result := True;
 end;
 
@@ -668,6 +680,7 @@ begin
   if not LaunchConfig.LoadLaunchConfig(CfgFile, ArgText(Args, 'configName'),
        ArgText(Args, 'workspaceFolder'), Opts, Err) then
     Exit(False);
+  Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   Result := ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
     Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err);
 end;
@@ -695,6 +708,7 @@ begin
        Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
     Exit(False);
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
+  Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   Extra := WarningsPayload(Target);
   Result := True;
 end;
@@ -918,6 +932,7 @@ begin
     Exit;
   end;
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
+  Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   // A pid disambiguates several running instances; otherwise the name goes
   // through the same single-instance / candidate-list rule attach_to_process has.
   PerformAttach(IdJson, Pid, PName, KillOnDetach, Opts, WarningsPayload(Target));
@@ -1261,6 +1276,7 @@ begin
       Opts.SourceRoot       := ArgStr('sourceRoot');
       Opts.ExtraSourcePaths := LaunchConfig.ExpandSearchPaths(ArgStrArray('sourceSearchPaths'), ArgStr('workspaceFolder'));
       Opts.StepIsolationSet := StepIsolationArg(Opts.StepIsolationReleaseMs);
+      Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
       var Err: string;
       if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
            Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
@@ -1289,6 +1305,7 @@ begin
         SendToolError(IdJson, Err);
         Exit;
       end;
+      Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
       if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
            Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then begin
         SendToolError(IdJson, Err);

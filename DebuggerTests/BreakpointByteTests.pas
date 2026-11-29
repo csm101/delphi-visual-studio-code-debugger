@@ -12,6 +12,13 @@
 //      once per iteration; a step over, a step into and an instruction step
 //      from it complete the instruction; a step into from the line of a rep
 //      reached by a step completes it too.
+//   3. The hold's OWNERS (section AS): a run past a rep that ends inside a call
+//      the debugger makes, an owner left behind, an owner suspended by the
+//      program, the watchdog.
+//   4. A rep whose next instruction carries a breakpoint that does not stop,
+//      an instruction step from the middle of a run.
+//   5. A condition whose call needs another thread.
+//   6. A step abandoned at the end of its run.
 //
 // Protocol-free: every test drives TDebugSession directly, and collects its
 // failures instead of asserting per binary (docs/TRAPS.md).
@@ -50,13 +57,53 @@ type
     /// <summary>A step into from the line of a <c>rep</c> instruction reached by
     /// a step completes the instruction and lands on the next line.</summary>
     [Test] procedure StepInto_FromTheLineOfARepInstruction_CompletesTheInstruction;
+    /// <summary>A pause catches a thread in the middle of a <c>rep</c> under a
+    /// breakpoint that does not stop; an evaluation on another thread lets it
+    /// finish there, inside the debugger's call: the run ends in the call, no
+    /// owner is left behind, and the program runs to its end.</summary>
+    [Test] procedure Evaluation_WhileAThreadRunsPastARepBreakpoint_EndsTheRunInTheCall;
+    /// <summary>The same with the pump made to skip the run's end as before:
+    /// the owner left behind is found at the next continue and its re-arm
+    /// completed, instead of every other thread being held while it runs
+    /// free.</summary>
+    [Test] procedure Continue_AfterARunEndSkippedInACall_CompletesTheOwnerLeftBehind;
+    /// <summary>A thread that owes a breakpoint its re-arm is kept suspended by
+    /// another party: nobody is held for it, the thread that resumes it runs,
+    /// and the program runs to its end without the watchdog.</summary>
+    [Test] procedure Continue_WithTheOwnerSuspendedByTheProgram_HoldsNobodyForIt;
+    /// <summary>The same with the suspend count hidden from the hold: the
+    /// watchdog releases the held threads, and the program runs to its
+    /// end.</summary>
+    [Test] procedure Continue_WithASuspendedOwnerTheHoldCannotSee_IsReleasedByTheWatchdog;
+    /// <summary>A step from the line of a <c>rep</c> whose next instruction
+    /// carries a breakpoint that does not stop lands on that instruction, not
+    /// one instruction later; from a breakpoint on the <c>rep</c> too.</summary>
+    [Test] procedure Steps_FromARepToABreakpointThatDoesNotStop_LandAfterTheInstruction;
+    /// <summary>A data breakpoint stops a thread in the middle of a <c>rep</c>
+    /// under a breakpoint that does not stop; an instruction step from there
+    /// lands on the instruction after the <c>rep</c>.</summary>
+    [Test] procedure InstructionStep_FromTheMiddleOfARepRunPast_Lands;
+    /// <summary>A condition that calls a function needing another thread: the
+    /// other threads run during the call, so the condition holds and every
+    /// pass stops.</summary>
+    [Test] procedure ConditionCall_NeedingAnotherThread_IsNotHeld;
+    /// <summary>The handler of the hit that ends a step's run past a
+    /// <c>rep</c> raises: the step is abandoned with its run, and the run's
+    /// one-shot does not stay behind.</summary>
+    [Test] procedure StepHandlerThatRaises_AtTheEndOfARunPast_LeavesNoOneShot;
   end;
 
 implementation
 
 uses
   Winapi.Windows, System.StrUtils,
-  DebugTarget, DebugSessionTypes, DebugSession, X86Decode;
+  DebugTarget, DebugSessionTypes, DebugSession, X86Decode, WinDebuggerBase;
+
+const
+  THREAD_SUSPEND_RESUME = $0002;
+
+function OpenThread(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwThreadId: DWORD): THandle;
+  stdcall; external kernel32 name 'OpenThread';
 
 const
   SAMPLE_NAME     = 'BreakpointByteSample';
@@ -520,6 +567,608 @@ begin
       Session.SetBreakpoints(SAMPLE_SOURCE, nil);
       Session.Pump;
       Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 3. the hold's owners: left behind, suspended, released by the watchdog }
+
+const
+  NEVER           = '>= 2000000000';
+  CALL_DELAY_MS   = 300;
+  PAUSE_ATTEMPTS  = 25;
+  SUSPEND_PASSES  = 3;
+  COND_PASSES     = 3;
+  // A rep of a megabyte stepped once per iteration would take this many
+  // single steps inside the call; a run past it takes a handful.
+  MANY_CALL_STEPS = 1000;
+
+type
+  THoldCounts = record
+    Watchdog:    Integer;
+    Stale:       Integer;
+    Suspended:   Integer;
+    RunsInCalls: Integer;
+    function Since(const Before: THoldCounts): THoldCounts;
+    function Text: string;
+  end;
+
+function THoldCounts.Since(const Before: THoldCounts): THoldCounts;
+begin
+  Result.Watchdog    := Watchdog - Before.Watchdog;
+  Result.Stale       := Stale - Before.Stale;
+  Result.Suspended   := Suspended - Before.Suspended;
+  Result.RunsInCalls := RunsInCalls - Before.RunsInCalls;
+end;
+
+function THoldCounts.Text: string;
+begin
+  Result := Format('watchdog releases %d, owners left behind and completed %d, owners found suspended %d, ' +
+    'runs ended in calls %d', [Watchdog, Stale, Suspended, RunsInCalls]);
+end;
+
+function HoldCounts(Session: TDebugSession): THoldCounts;
+begin
+  var Hold: IBreakpointHoldTarget;
+  Assert.IsTrue(Supports(Session.Debugger, IBreakpointHoldTarget, Hold),
+    'the engine does not implement IBreakpointHoldTarget');
+  Result.Watchdog    := Hold.HoldWatchdogReleases;
+  Result.Stale       := Hold.StaleRearmOwnersCompleted;
+  Result.Suspended   := Hold.RearmOwnersFoundSuspended;
+  Result.RunsInCalls := Hold.RunPastsFinishedInCalls;
+end;
+
+function OnLineNever(Line: Integer): TBpLineSpec;
+begin
+  Result := Default(TBpLineSpec);
+  Result.Line         := Line;
+  Result.HitCondition := NEVER;
+end;
+
+procedure RunFor(Session: TDebugSession; Ms: Cardinal);
+begin
+  var Deadline := GetTickCount64 + Ms;
+  while (GetTickCount64 < Deadline) and (not Session.HasExited) and (Session.State <> dsStopped) do
+    Session.Pump;
+end;
+
+function IntValueOf(Session: TDebugSession; const Expr: string): Int64;
+begin
+  var Value := Session.Evaluate(Expr);
+  if not Value.Success then
+    Exit(-1);
+  Result := StrToInt64Def(ValueIn(Value.Value), -1);
+end;
+
+// Pauses the program until the handshake worker stands on the rep line (in the
+// middle of the instruction, or about to run it) and the reported thread, the
+// main one, in the program's own code, where a call runs at once.
+function PauseWithTheWorkerOnTheRep(Session: TDebugSession; RepLine: Integer; out Tries: Integer): Boolean;
+begin
+  Result := False;
+  Tries := 0;
+  while Tries < PAUSE_ATTEMPTS do begin
+    Inc(Tries);
+    if Session.State = dsStopped then
+      Session.ContinueExecution;
+    RunFor(Session, 40);
+    if Session.HasExited then
+      Exit;
+    Session.Pause;
+    PumpUntilStoppedOrExited(Session, 10000);
+    if Session.HasExited or (Session.State <> dsStopped) then
+      Exit;
+    var Tid := IntValueOf(Session, 'GHandshakeTid');
+    if Tid <= 0 then
+      Continue;
+    var Worker := Session.GetCallStack(Cardinal(Tid));
+    if (Length(Worker) = 0) or (Worker[0].SourceLine <> RepLine) then
+      Continue;
+    var Main := Session.GetCallStack;
+    if (Length(Main) > 0) and SameText(ExtractFileName(Main[0].SourceFile), SAMPLE_SOURCE) then
+      Exit(True);
+  end;
+end;
+
+// A single step of a native thread, or of a 32-bit one (STATUS_WX86_SINGLE_STEP).
+function IsSingleStepExceptionCode(Code: DWORD): Boolean;
+begin
+  Result := (Code = DWORD(EXCEPTION_SINGLE_STEP)) or (Code = $4000001E);
+end;
+
+// An evaluation of ProbeDelay on the paused main thread; the single steps the
+// call's pump met are counted.
+function EvaluateProbeDelay(Session: TDebugSession; out CallSingleSteps: Integer): TSessionEvalResult;
+begin
+  var Steps := 0;
+  TWinDebugger.DebugEventHookForTests :=
+    procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean)
+    begin
+      if InSyntheticCall and (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+         IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then
+        Inc(Steps);
+    end;
+  try
+    Result := Session.Evaluate(Format('ProbeDelay(%d)', [CALL_DELAY_MS]));
+  finally
+    TWinDebugger.DebugEventHookForTests := nil;
+  end;
+  CallSingleSteps := Steps;
+end;
+
+procedure TBreakpointByteTests.Evaluation_WhileAThreadRunsPastARepBreakpoint_EndsTheRunInTheCall;
+// The worker owes the rep's re-arm and runs past it to a one-shot at the next
+// instruction, the other threads held. A pause releases the hold, and the call
+// the evaluation makes lets the worker run: it reached the one-shot inside the
+// call's pump, which skipped it as a planted breakpoint. The run never ended,
+// the re-arm stayed owed and the rep's byte away, and from the next continue on
+// every other thread was held while the worker ran free -- here the main thread,
+// which the worker waits for: the program hung. The free-running looper meets
+// the rep's breakpoint inside the call too, where its re-arm was planted again
+// mid-instruction: one single step per iteration of a megabyte.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var RepLine := MarkerLine('REP_LINE' + BITNESS_SUFFIX[Is64]);
+    var LoopLine := MarkerLine('LOOP_REP' + BITNESS_SUFFIX[Is64]);
+    var Session := Launch(Binary, '-repcall 1');
+    try
+      // The looper's rep is a routine of its own: a shared end would let one
+      // run pass it while the other steps off it inside the call, where nothing
+      // is held -- an owner then left behind and completed at the continue,
+      // which the next test builds on purpose.
+      SetBreakpoints(Session, [OnLineNever(RepLine), OnLineNever(LoopLine)]);
+      var Before := HoldCounts(Session);
+      var Tries: Integer;
+      var Built := PauseWithTheWorkerOnTheRep(Session, RepLine, Tries);
+      Check(Built, Format('%s: no pause found the worker on the rep in %d tries (%s)', [Binary.Caption, Tries,
+        HowItEnded]));
+      if not Built then
+        Continue;
+      var Steps: Integer;
+      var PassesBefore := IntValueOf(Session, 'GLooperPasses');
+      var Value := EvaluateProbeDelay(Session, Steps);
+      var Passes := IntValueOf(Session, 'GLooperPasses') - PassesBefore;
+      var InCall := HoldCounts(Session).Since(Before);
+      Check(Value.Success and (ValueIn(Value.Value) = IntToStr(CALL_DELAY_MS)), Format('%s: ProbeDelay(%d) = %s ' +
+        '(success %s)', [Binary.Caption, CALL_DELAY_MS, Value.Value, BoolToStr(Value.Success, True)]));
+      Check(InCall.RunsInCalls >= 1, Format('%s: no run past the rep ended inside the call: the case was not ' +
+        'built (%s)', [Binary.Caption, InCall.Text]));
+      // One single step per pass of the looper (its re-arm's first iteration);
+      // stepped once per iteration, a megabyte took the whole call and more.
+      Check((Passes >= 1) and (Steps <= 2 * Passes + MANY_CALL_STEPS div 100), Format('%s: %d single steps ' +
+        'inside the call for %d pass(es) of the looper through the rep', [Binary.Caption, Steps, Passes]));
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Counts := HoldCounts(Session).Since(Before);
+      Check((Counts.Stale = 0) and (Counts.Watchdog = 0), Format('%s: an owner was left behind by the call (%s)',
+        [Binary.Caption, Counts.Text]));
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointByteTests.Continue_AfterARunEndSkippedInACall_CompletesTheOwnerLeftBehind;
+// The defence behind the pump's fix: an owner that has left its instruction
+// unseen is found where it stands at the next continue, and its re-arm is
+// completed. Before, the hold took it for running and suspended every other
+// thread -- the main thread the worker waits for -- until something else
+// happened; nothing did.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var RepLine := MarkerLine('REP_LINE' + BITNESS_SUFFIX[Is64]);
+    var Session := Launch(Binary, '-repcall 0');
+    try
+      SetBreakpoints(Session, [OnLineNever(RepLine)]);
+      var Before := HoldCounts(Session);
+      var Tries: Integer;
+      var Built := PauseWithTheWorkerOnTheRep(Session, RepLine, Tries);
+      Check(Built, Format('%s: no pause found the worker on the rep in %d tries (%s)', [Binary.Caption, Tries,
+        HowItEnded]));
+      if not Built then
+        Continue;
+      var Steps: Integer;
+      var Value: TSessionEvalResult;
+      TWinDebugger.RearmHoldSeamsForTests.LeaveRunEndsInCalls := True;
+      try
+        Value := EvaluateProbeDelay(Session, Steps);
+      finally
+        TWinDebugger.RearmHoldSeamsForTests.LeaveRunEndsInCalls := False;
+      end;
+      Check(Value.Success, Format('%s: ProbeDelay failed: %s', [Binary.Caption, Value.Value]));
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      var Counts := HoldCounts(Session).Since(Before);
+      Check(Counts.Stale >= 1, Format('%s: the owner left behind by the call was not completed at a continue ' +
+        '(%s)', [Binary.Caption, Counts.Text]));
+      Check(Counts.Watchdog = 0, Format('%s: the watchdog had to release the hold (%s)', [Binary.Caption,
+        Counts.Text]));
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+// Stops at SUSPEND_LINE, suspends the worker there through a handle of the
+// test's own -- what the program's SuspendThread, a profiler's or a crash
+// reporter's snapshot does to it -- and runs to the end, counting the stops.
+procedure RunWithTheWorkerSuspendedAtTheFirstStop(Session: TDebugSession; SuspendLine: Integer;
+  out Stops: Integer; out Wrong: string);
+begin
+  Stops := 0;
+  Wrong := '';
+  while RunToNextStop(Session) do begin
+    var Stop := Here(Session);
+    if (Stop.Reason <> srBreakpoint) or (Stop.Line <> SuspendLine) then begin
+      Wrong := Wrong + ' [' + Stop.Text + ']';
+      Continue;
+    end;
+    Inc(Stops);
+    if Stops = 1 then begin
+      var Worker := OpenThread(THREAD_SUSPEND_RESUME, False, Stop.Tid);
+      if Worker <> 0 then begin
+        SuspendThread(Worker);
+        CloseHandle(Worker);
+      end else
+        Wrong := Wrong + ' [the worker could not be opened]';
+    end;
+    if Stops > SUSPEND_PASSES then
+      Break;
+  end;
+end;
+
+procedure TBreakpointByteTests.Continue_WithTheOwnerSuspendedByTheProgram_HoldsNobodyForIt;
+// The worker resumes from the breakpoint owing its re-arm and is suspended by
+// someone else: it cannot run its instruction. The hold took it for running
+// and suspended every other thread, the main thread that would resume it
+// among them: the program hung for ever. Its suspend count is read at the
+// continue now; nobody is held for it, its byte goes back, and when the main
+// thread resumes it, it traps on its own byte and steps off as usual.
+begin
+  var SuspendLine := MarkerLine('SUSPEND_LINE');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '-suspend');
+    try
+      SetBreakpoints(Session, [OnLine(SuspendLine)]);
+      var Before := HoldCounts(Session);
+      var Stops: Integer;
+      var Wrong: string;
+      RunWithTheWorkerSuspendedAtTheFirstStop(Session, SuspendLine, Stops, Wrong);
+      var Counts := HoldCounts(Session).Since(Before);
+      Check(Stops = SUSPEND_PASSES, Format('%s: %d stop(s) on line %d in %d passes (%s)', [Binary.Caption, Stops,
+        SuspendLine, SUSPEND_PASSES, HowItEnded]));
+      Check(Wrong = '', Format('%s: unexpected:%s', [Binary.Caption, Wrong]));
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0),
+        Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      Check((Counts.Suspended >= 1) and (Counts.Watchdog = 0), Format('%s: the suspended owner was not seen at ' +
+        'the continue (%s)', [Binary.Caption, Counts.Text]));
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointByteTests.Continue_WithASuspendedOwnerTheHoldCannotSee_IsReleasedByTheWatchdog;
+// Whatever a continue cannot see (a suspension that lands after it, a thread
+// blocked in the kernel): with no debug event while threads are held, the
+// watchdog gives the owner up until its next event and releases them.
+begin
+  var SuspendLine := MarkerLine('SUSPEND_LINE');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '-suspend');
+    try
+      SetBreakpoints(Session, [OnLine(SuspendLine)]);
+      var Before := HoldCounts(Session);
+      var Stops: Integer;
+      var Wrong: string;
+      TWinDebugger.RearmHoldSeamsForTests.IgnoreSuspendCount := True;
+      try
+        RunWithTheWorkerSuspendedAtTheFirstStop(Session, SuspendLine, Stops, Wrong);
+      finally
+        TWinDebugger.RearmHoldSeamsForTests.IgnoreSuspendCount := False;
+      end;
+      var Counts := HoldCounts(Session).Since(Before);
+      Check(Stops = SUSPEND_PASSES, Format('%s: %d stop(s) on line %d in %d passes (%s)', [Binary.Caption, Stops,
+        SuspendLine, SUSPEND_PASSES, HowItEnded]));
+      Check(Wrong = '', Format('%s: unexpected:%s', [Binary.Caption, Wrong]));
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0),
+        Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+      Check(Counts.Watchdog >= 1, Format('%s: the watchdog never released the hold (%s)', [Binary.Caption,
+        Counts.Text]));
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 4. a rep whose next instruction carries a breakpoint, and a stop in a rep }
+
+procedure TBreakpointByteTests.Steps_FromARepToABreakpointThatDoesNotStop_LandAfterTheInstruction;
+// The run past the rep ends on the breakpoint at the next instruction, whose
+// hit belongs to that breakpoint. The host was asked, the hit did not stop, and
+// the breakpoint's re-arm single step was judged as the step's landing: one
+// instruction late, on the line after. The run's end is the step's landing now,
+// judged before the breakpoint's instruction runs.
+
+  procedure RunOnOneBitness(Is64: Boolean);
+  begin
+    var Binary     := SampleBinary(Is64);
+    var BeforeLine := MarkerLine('REP_BEFORE' + BITNESS_SUFFIX[Is64]);
+    var RepLine    := MarkerLine('REP_LINE' + BITNESS_SUFFIX[Is64]);
+    var NextLine   := MarkerLine('REP_AFTER' + BITNESS_SUFFIX[Is64]);
+    var Session    := Launch(Binary, '-rep');
+    try
+      // From the line of the rep, reached by a step: the step's own run.
+      SetBreakpoints(Session, [OnLine(BeforeLine), OnLineNever(NextLine)]);
+      for var Step in [rsInto, rsOver] do begin
+        var Caption := Format('%s, %s from the line of the rep', [Binary.Caption, REP_STEP_NAME[Step]]);
+        var Refusal: string;
+        var OnRep := Default(TStop);
+        if RunToNextStop(Session) and DoRepStep(Session, rsInto, Refusal) then
+          OnRep := Here(Session);
+        Check(OnRep.Valid and (OnRep.Line = RepLine), Format('%s: %s, expected line %d', [Caption, OnRep.Text,
+          RepLine]));
+        if not OnRep.Valid then
+          Exit;
+        var Length_ := RepLengthAt(Session, OnRep.IP, Is64);
+        var Landed := Default(TStop);
+        if DoRepStep(Session, Step, Refusal) then
+          Landed := Here(Session);
+        {$IFOPT Q+}{$DEFINE BBT_RESTORE_Q}{$Q-}{$ENDIF}
+        var Expected := OnRep.IP + UInt64(Length_);
+        {$IFDEF BBT_RESTORE_Q}{$Q+}{$UNDEF BBT_RESTORE_Q}{$ENDIF}
+        Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = NextLine) and (Landed.IP = Expected),
+          Format('%s: %s, expected a step stop on line %d at $%x', [Caption, Landed.Text, NextLine, Expected]));
+        if not Landed.Valid then
+          Exit;
+      end;
+      // From a breakpoint on the rep: the run of the breakpoint's re-arm.
+      SetBreakpoints(Session, [OnLine(RepLine), OnLineNever(NextLine)]);
+      for var Step in [rsOver, rsInto] do begin
+        var Caption := Format('%s, %s from the breakpoint on the rep', [Binary.Caption, REP_STEP_NAME[Step]]);
+        var AtBp := Default(TStop);
+        if RunToNextStop(Session) then
+          AtBp := Here(Session);
+        Check(AtBp.Valid and (AtBp.Reason = srBreakpoint) and (AtBp.Line = RepLine), Format('%s: %s, expected the ' +
+          'breakpoint on line %d', [Caption, AtBp.Text, RepLine]));
+        if not AtBp.Valid then
+          Exit;
+        var Length_ := RepLengthAt(Session, AtBp.IP, Is64);
+        var Refusal: string;
+        var Landed := Default(TStop);
+        if DoRepStep(Session, Step, Refusal) then
+          Landed := Here(Session);
+        {$IFOPT Q+}{$DEFINE BBT_RESTORE_Q}{$Q-}{$ENDIF}
+        var Expected := AtBp.IP + UInt64(Length_);
+        {$IFDEF BBT_RESTORE_Q}{$Q+}{$UNDEF BBT_RESTORE_Q}{$ENDIF}
+        Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = NextLine) and (Landed.IP = Expected),
+          Format('%s: %s, expected a step stop on line %d at $%x', [Caption, Landed.Text, NextLine, Expected]));
+        if not Landed.Valid then
+          Exit;
+      end;
+      Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+      Session.Pump;
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+
+begin
+  for var Is64 in [False, True] do
+    RunOnOneBitness(Is64);
+  AssertNoProblems;
+end;
+
+procedure TBreakpointByteTests.InstructionStep_FromTheMiddleOfARepRunPast_Lands;
+// The breakpoint on the rep does not stop, so its re-arm runs past the rep to a
+// one-shot at the next instruction; a data breakpoint on the destination stops
+// the thread half way. An instruction step's target is that same address, where
+// the run's one-shot already was, so it planted nothing; the run's end was then
+// judged as a single step, which an instruction step by one-shot does not take,
+// and the program ran on. The run's end is the instruction step's landing now.
+const
+  // Half way through the copy: the destination's address plus the offset, as
+  // a literal (the debug info types the array as one Byte, so an index of it
+  // does not evaluate).
+  WATCHED = '@GRepDst';
+  WATCHED_OFFSET = 32768;
+
+  // The first hexadecimal number of a rendered value ("$1F2E3C", "0x1f2e3c").
+  function HexNumberIn(const Text: string; out Value: UInt64): Boolean;
+  begin
+    var Start := Pos('$', Text);
+    var Skip := 1;
+    if Start = 0 then begin
+      Start := Pos('0x', LowerCase(Text));
+      Skip := 2;
+    end;
+    if Start = 0 then
+      Exit(False);
+    var Digits := '';
+    var I := Start + Skip;
+    while (I <= Length(Text)) and CharInSet(Text[I], ['0'..'9', 'a'..'f', 'A'..'F']) do begin
+      Digits := Digits + Text[I];
+      Inc(I);
+    end;
+    Result := (Digits <> '') and TryStrToUInt64('$' + Digits, Value);
+  end;
+
+  procedure RunOnOneBitness(Is64: Boolean);
+  begin
+    var Binary   := SampleBinary(Is64);
+    var RepLine  := MarkerLine('REP_LINE' + BITNESS_SUFFIX[Is64]);
+    var NextLine := MarkerLine('REP_AFTER' + BITNESS_SUFFIX[Is64]);
+    var Session  := Launch(Binary, '-rep');
+    try
+      SetBreakpoints(Session, [OnLineNever(RepLine)]);
+      var WatchedExpr: string := WATCHED;
+      var Watched := Session.Evaluate(WatchedExpr);
+      var Base: UInt64 := 0;
+      var Readable := Watched.Success and HexNumberIn(Watched.Value, Base);
+      Check(Readable, Format('%s: %s could not be evaluated: %s', [Binary.Caption, WatchedExpr, Watched.Value]));
+      if not Readable then
+        Exit;
+      var WatchedAddress := Format('$%x', [Base + WATCHED_OFFSET]);
+      for var Step in [rsInstrInto, rsInstrOver] do begin
+        var Caption := Format('%s, %s from the middle of the rep', [Binary.Caption, REP_STEP_NAME[Step]]);
+        var Spec := Default(TDataBpSpec);
+        Spec.Expression := WatchedAddress;
+        Spec.SizeBytes  := 1;
+        Spec.WriteOnly  := True;
+        var Armed := Session.SetDataBreakpoints([Spec]);
+        Check((Length(Armed) = 1) and Armed[0].Verified, Format('%s: the data breakpoint on %s (%s) was refused',
+          [Caption, WatchedExpr, Spec.Expression]));
+        var Mid := Default(TStop);
+        if RunToNextStop(Session) then
+          Mid := Here(Session);
+        Session.SetDataBreakpoints(nil);
+        Check(Mid.Valid and (Mid.Reason = srDataBreakpoint) and (Mid.Line = RepLine), Format('%s: %s, expected a ' +
+          'data breakpoint stop on line %d', [Caption, Mid.Text, RepLine]));
+        if not Mid.Valid then
+          Exit;
+        var Length_ := RepLengthAt(Session, Mid.IP, Is64);
+        var Refusal: string;
+        var Landed := Default(TStop);
+        if DoRepStep(Session, Step, Refusal) then
+          Landed := Here(Session);
+        {$IFOPT Q+}{$DEFINE BBT_RESTORE_Q}{$Q-}{$ENDIF}
+        var Expected := Mid.IP + UInt64(Length_);
+        {$IFDEF BBT_RESTORE_Q}{$Q+}{$UNDEF BBT_RESTORE_Q}{$ENDIF}
+        Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = NextLine) and (Landed.IP = Expected),
+          Format('%s: %s, expected a step stop on line %d at $%x%s (%s)', [Caption, Landed.Text, NextLine, Expected,
+          IfThen(Refusal <> '', ' (refused: ' + Refusal + ')', ''), HowItEnded]));
+        if not Landed.Valid then
+          Exit;
+      end;
+      Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+      Session.Pump;
+      Check(RunToTheEnd(Session), Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+
+begin
+  for var Is64 in [False, True] do
+    RunOnOneBitness(Is64);
+  AssertNoProblems;
+end;
+
+{ 5. a condition's call }
+
+procedure TBreakpointByteTests.ConditionCall_NeedingAnotherThread_IsNotHeld;
+// The condition is evaluated at the hit, with the hit thread owing the
+// breakpoint's re-arm. The call's first continue was made before the call
+// counted as in flight, so the hold suspended every other thread for as long
+// as the call ran: WaitForPartner waited its two seconds for a partner that
+// could not answer, returned 0, and no pass stopped.
+begin
+  var CondLine := MarkerLine('COND_LINE');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Session := Launch(Binary, '-condcall');
+    try
+      SetBreakpoints(Session, [OnLine(CondLine, 'WaitForPartner() = 1')]);
+      var Stops := 0;
+      var Wrong := '';
+      while RunToNextStop(Session) do begin
+        var Stop := Here(Session);
+        if (Stop.Reason = srBreakpoint) and (Stop.Line = CondLine) then
+          Inc(Stops)
+        else
+          Wrong := Wrong + ' [' + Stop.Text + ']';
+        if Stops > COND_PASSES then
+          Break;
+      end;
+      Check(Stops = COND_PASSES, Format('%s: %d stop(s) in %d passes whose condition holds', [Binary.Caption, Stops,
+        COND_PASSES]));
+      Check(Wrong = '', Format('%s: unexpected:%s', [Binary.Caption, Wrong]));
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0),
+        Binary.Caption + ': the program did not end normally: ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+{ 6. a step abandoned at the end of its run }
+
+procedure TBreakpointByteTests.StepHandlerThatRaises_AtTheEndOfARunPast_LeavesNoOneShot;
+// A step into from the line of the rep runs past it on a one-shot at the next
+// instruction, and the handler of that one-shot's hit raises: the step is
+// abandoned. Its run was not: the one-shot stayed, went back after the thread
+// stepped off it, and the thread trapped on it again at the next call of the
+// routine, where the run's end was judged as the landing of a step that no
+// longer existed.
+const
+  HANDLER_FAILURE = 'test: the handler of the run''s end fails';
+begin
+  for var Is64 in [False, True] do begin
+    var Binary     := SampleBinary(Is64);
+    var BeforeLine := MarkerLine('REP_BEFORE' + BITNESS_SUFFIX[Is64]);
+    var RepLine    := MarkerLine('REP_LINE' + BITNESS_SUFFIX[Is64]);
+    var Session    := Launch(Binary, '-rep');
+    try
+      SetBreakpoints(Session, [OnLine(BeforeLine)]);
+      var Refusal: string;
+      var OnRep := Default(TStop);
+      if RunToNextStop(Session) and DoRepStep(Session, rsInto, Refusal) then
+        OnRep := Here(Session);
+      Check(OnRep.Valid and (OnRep.Line = RepLine), Format('%s: %s, expected the step into to land on line %d',
+        [Binary.Caption, OnRep.Text, RepLine]));
+      if not OnRep.Valid then
+        Continue;
+      {$IFOPT Q+}{$DEFINE BBT_RESTORE_Q}{$Q-}{$ENDIF}
+      var RunEnd := OnRep.IP + UInt64(RepLengthAt(Session, OnRep.IP, Is64));
+      {$IFDEF BBT_RESTORE_Q}{$Q+}{$UNDEF BBT_RESTORE_Q}{$ENDIF}
+      Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+      Session.Pump;
+      var Traps := 0;
+      var Failed := False;
+      TWinDebugger.DebugEventHookForTests :=
+        procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean)
+        begin
+          if InSyntheticCall or (Ev.dwDebugEventCode <> EXCEPTION_DEBUG_EVENT) then
+            Exit;
+          var Code := Ev.Exception.ExceptionRecord.ExceptionCode;
+          if (Code <> DWORD(EXCEPTION_BREAKPOINT)) and (Code <> $4000001F) then
+            Exit;
+          if UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress) <> RunEnd then
+            Exit;
+          Inc(Traps);
+          if Failed then
+            Exit;
+          Failed := True;
+          raise EIntOverflow.Create(HANDLER_FAILURE);
+        end;
+      try
+        Session.StepInto;
+        var Deadline := GetTickCount64 + STOP_TIMEOUT_MS;
+        while (not Session.HasExited) and (GetTickCount64 < Deadline) do begin
+          Session.PumpGuarded;
+          if Session.State = dsStopped then
+            Session.ContinueExecution;
+        end;
+      finally
+        TWinDebugger.DebugEventHookForTests := nil;
+      end;
+      Check(Failed, Format('%s: the run past the rep never ended at $%x: the case was not built', [Binary.Caption,
+        RunEnd]));
+      Check(Traps = 1, Format('%s: %d trap(s) at the end of the abandoned run ($%x): its one-shot stayed behind',
+        [Binary.Caption, Traps, RunEnd]));
+      Check(Session.HasExited and GWatch.Exited and (GWatch.Code = 0),
+        Binary.Caption + ': the program did not end normally: ' + HowItEnded);
     finally
       EndSession(Session);
     end;

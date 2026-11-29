@@ -58,6 +58,13 @@ type
     // answer either.
     [Test]
     procedure SpanCrossingInlineData_IsUndecidable;
+
+    // `test dl, dl` at a routine's entry is a constructor's preamble only when
+    // the allocation path follows (jz, add esp,-16); otherwise it is the first
+    // statement of a setter, `if Value then`, whose breakpoint moved to the
+    // second statement. Bytes from Hydra2SingleEXE (dcc32) and its x64 build.
+    [Test]
+    procedure FlagTestAtTheEntry_IsAPreambleOnlyBeforeTheAllocation;
   end;
 
 implementation
@@ -220,6 +227,30 @@ begin
   Assert.AreEqual(Ord(csaUndecidable),
     Ord(CallSiteEndsAt(ReaderFor(Code), BASE, BASE + 17)),
     'a span crossing the inline exception table must be undecidable');
+end;
+
+procedure TX86DecodeTests.FlagTestAtTheEntry_IsAPreambleOnlyBeforeTheAllocation;
+
+  procedure Expect(Preamble: Boolean; const Bytes: array of Byte; Is64: Boolean; const What: string);
+  begin
+    Assert.AreEqual(Preamble, StartsWithPreambleInstruction(Bytes, Length(Bytes), Is64), What);
+  end;
+
+begin
+  // test dl,dl; jz +8; add esp,-16; call @ClassCreate
+  Expect(True, [$84, $D2, $74, $08, $83, $C4, $F0, $E8, $30, $06, $00, $00], False, 'TObject.Create (x86)');
+  Expect(True, [$84, $D2, $74, $08, $83, $C4, $F0, $E8, $BC, $AF, $D7, $FF], False, 'TSysControl.Create (x86)');
+  // test dl,dl; jz +8; mov edx,eax; mov ecx,[eax]; call [ecx+$10]
+  Expect(False, [$84, $D2, $74, $08, $8B, $D0, $8B, $08, $FF, $51, $10, $C3], False,
+    'TGraphic.SetModified (x86): if Value then');
+  // test dl,dl; jz +8; mov dl,1; call ...
+  Expect(False, [$84, $D2, $74, $08, $B2, $01, $E8, $09, $00, $00, $00, $C3], False,
+    'TCustomCheckBox.SetChecked (x86): if Value then');
+  // test dl,dl; jz +6; or byte [rcx+$32],2; jmp +4
+  Expect(False, [$84, $D2, $74, $06, $80, $49, $32, $02, $EB, $04, $80, $61], True,
+    'TStrings.SetWriteBOM (x64): if Value then');
+  Expect(False, [$84, $D2, $74, $06, $66, $B8, $F4, $FF, $EB, $04, $66, $B8], True,
+    'TDragObject.GetDragCursor (x64): if Accepted then');
 end;
 
 initialization

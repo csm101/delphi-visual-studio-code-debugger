@@ -69,7 +69,9 @@ function CallSiteEndsAt(const ReadCode: TReadCodeProc;
 /// <summary>Whether the instruction at a routine's ENTRY belongs to a preamble:
 /// it saves a register, moves the stack pointer, sets the frame pointer up,
 /// spills a parameter to its home slot (x64) or tests a constructor's
-/// allocation flag. Both bitnesses: the one exception to this unit's 32-bit
+/// allocation flag ahead of its allocation (x86: <c>test dl, dl; jz;
+/// add esp,-16</c>; the same test before anything else is a setter's first
+/// statement). Both bitnesses: the one exception to this unit's 32-bit
 /// scope, for the entry rule of breakpoints and steps, which exists for
 /// both.</summary>
 /// <remarks>dcc32 and dcc64 give a routine's <c>begin</c> line a line record
@@ -589,10 +591,15 @@ begin
   // enter.
   if At(0) = $C8 then
     Exit(True);
-  // test dl, dl: a constructor without a frame tests its allocation flag
-  // before it calls the class allocator (the RTL's, compiled optimised).
+  // test dl, dl; jz +N; add esp,-16: a constructor without a frame tests its
+  // allocation flag and makes room for the class allocator's call (dcc32, the
+  // RTL compiled optimised: TObject.Create, TAggregatedObject.Create). The
+  // same test followed by anything else is the FIRST STATEMENT of a frameless
+  // method whose first statement is `if <Boolean second parameter> then` (a
+  // setter: TStrings.SetWriteBOM, TGraphic.SetModified), both bitnesses;
+  // measured on Hydra2SingleEXE, no x64 constructor starts with it.
   if (At(0) = $84) and (At(1) = $D2) then
-    Exit(True);
+    Exit((At(2) = $74) and (At(4) = $83) and (At(5) = $C4) and (At(6) = $F0));
   if not Is64 then
     Exit(PushesARegister(At(0)) or AdjustsTheStackPointer(0) or SetsTheFramePointer(0));
   if SpillsToAHomeSlot then

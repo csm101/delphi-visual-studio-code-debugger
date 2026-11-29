@@ -1866,6 +1866,11 @@ without probes pays nothing measurable in the breakpoint path (per pass, x64:
 and 202 µs after -- the spread of one build between two rounds is larger than
 the difference between the builds). `-count` is the number of passes the
 program makes through the line (`ProfilerSample -spin <n>` makes `n`).
+`-nohold` launches with the hold of the other threads off
+(`holdThreadsAtBreakpoints` false): with and without it, the price of the hold
+per other thread. `BreakpointByteSample.dpr:<line of COST_LINE>` with
+`BreakpointByteSample.exe -cost <passes> <K>` adds K idle threads (up to 512).
+Since `-nohold` the tool needs a `DebuggerCore` that has the option.
 
 #### LoaderTimingProbe
 

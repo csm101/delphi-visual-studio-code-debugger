@@ -2036,6 +2036,50 @@ The procedure record's debug start (TD32 `S_GPROC32`, `+16`) may say where the
 compiler thinks the preamble ends; it is not read, and a MAP or an RSM does not
 have it.
 
+## Suspend counts left behind by an adapter that dies attached — OPEN, not fixable here
+
+Recorded 2026-11-29 with the fixes to the hold (`DAP_DEBUGGER_ARCHITECTURE.md`,
+"The other threads are held while the byte is away"). In attach mode with
+`killOnDetach` false, an adapter (or MCP server) that is killed without a clean
+detach -- the process ended from Task Manager, a crash of the debugger itself --
+cannot resume what it suspended: every thread the hold was holding at that
+moment keeps the suspend count the debugger gave it, in a program that Windows
+lets live on (`DebugSetProcessKillOnExit(False)`). Step isolation had the same
+exposure for the length of a step; the hold has it for the length of every
+re-arm, which in a program passing a breakpoint that does not stop thousands of
+times a second is most of the time. The program then hangs with most of its
+threads suspended. Nothing in the debugger can run after it is killed; a
+watchdog process, or a rescue tool that resumes every thread of a pid, would be
+the remedy, and neither exists. A breakpoint byte left planted has the same cause
+(`TProfileSpec.AcceptBreakpointBytesLeftBehind` names that one).
+
+## The re-arm hold: what is not covered — OPEN
+
+Recorded 2026-11-29 with the fixes to the hold.
+
+- **Two runs past one `rep` meeting at its end** (`RunPastEndIsAway`): the second
+  owner waits while the first one steps off the end's one-shot with its byte
+  away. The window is one instruction of the first thread against the rest of
+  the second thread's `rep`; no fixture builds it on demand, so it is covered
+  by reasoning and by the continue-time check behind it (an owner that left its
+  instruction unseen is completed, `RearmOwnerHasLeft`), which a test does
+  build through a seam (`Continue_AfterARunEndSkippedInACall_...`). Inside a
+  synthetic call nothing is held, so there the window stays open for the whole
+  call; the continue after it completes such an owner. Seen once, under the
+  parallel suite, in a first version of
+  `Evaluation_WhileAThreadRunsPastARepBreakpoint_...` whose two workers ran one
+  `rep`: an owner completed at the continue (they run two routines now).
+- **The calling thread of a synthetic call that was itself in the middle of a
+  run past a `rep`** (a data breakpoint stopped it half way, a watch then calls a
+  function): a breakpoint on another `rep` met inside the call is stepped once
+  per iteration, as before, rather than run past: the thread's own run belongs
+  to the context the call puts back.
+- **A step of another thread during a synthetic call**: its single steps and its
+  one-shots are consumed by the call's pump (one-shots skipped, single steps
+  continued), so a step of a thread other than the calling one that is in
+  flight while a condition calls a function loses its landing. Older than the
+  hold; a step's run past a `rep` ending inside the call ends there with it.
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:

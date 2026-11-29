@@ -494,6 +494,11 @@
                   "Never freeze other threads for a step -- the RAD Studio IDE's behaviour. Steps still land on the stepped thread."
                 ],
                 "description": "Whether a step keeps the other threads frozen. \"auto\" (default) isolates the stepped thread and releases the others only when it is found waiting for one of them; \"none\" lets everything run during a step."
+              },
+              "holdThreadsAtBreakpoints": {
+                "type": "boolean",
+                "default": true,
+                "description": "While one thread executes the instruction under a breakpoint (the breakpoint's byte is away for that one instruction: a logpoint, a false condition, a resume from it), every other thread is suspended, so none of them passes the breakpoint unseen. Default true. false lets the other threads run: cheaper with hundreds of threads (each thread costs about 1 microsecond per pass of a breakpoint that does not stop), at the price of hits missed while the byte is away."
               }
             },
             "anyOf": [
@@ -656,6 +661,11 @@
                   "Never freeze other threads for a step -- the RAD Studio IDE's behaviour. Steps still land on the stepped thread."
                 ],
                 "description": "Whether a step keeps the other threads frozen. \"auto\" (default) isolates the stepped thread and releases the others only when it is found waiting for one of them; \"none\" lets everything run during a step."
+              },
+              "holdThreadsAtBreakpoints": {
+                "type": "boolean",
+                "default": true,
+                "description": "While one thread executes the instruction under a breakpoint (the breakpoint's byte is away for that one instruction: a logpoint, a false condition, a resume from it), every other thread is suspended, so none of them passes the breakpoint unseen. Default true. false lets the other threads run: cheaper with hundreds of threads (each thread costs about 1 microsecond per pass of a breakpoint that does not stop), at the price of hits missed while the byte is away."
               }
             }
           }
@@ -881,6 +891,11 @@
                   "Never freeze other threads for a step -- the RAD Studio IDE's behaviour. Steps still land on the stepped thread."
                 ],
                 "description": "Whether a step keeps the other threads frozen. \"auto\" (default) isolates the stepped thread and releases the others only when it is found waiting for one of them; \"none\" lets everything run during a step."
+              },
+              "holdThreadsAtBreakpoints": {
+                "type": "boolean",
+                "default": true,
+                "description": "While one thread executes the instruction under a breakpoint (the breakpoint's byte is away for that one instruction: a logpoint, a false condition, a resume from it), every other thread is suspended, so none of them passes the breakpoint unseen. Default true. false lets the other threads run: cheaper with hundreds of threads (each thread costs about 1 microsecond per pass of a breakpoint that does not stop), at the price of hits missed while the byte is away."
               }
             },
             "anyOf": [
@@ -1043,6 +1058,11 @@
                   "Never freeze other threads for a step -- the RAD Studio IDE's behaviour. Steps still land on the stepped thread."
                 ],
                 "description": "Whether a step keeps the other threads frozen. \"auto\" (default) isolates the stepped thread and releases the others only when it is found waiting for one of them; \"none\" lets everything run during a step."
+              },
+              "holdThreadsAtBreakpoints": {
+                "type": "boolean",
+                "default": true,
+                "description": "While one thread executes the instruction under a breakpoint (the breakpoint's byte is away for that one instruction: a logpoint, a false condition, a resume from it), every other thread is suspended, so none of them passes the breakpoint unseen. Default true. false lets the other threads run: cheaper with hundreds of threads (each thread costs about 1 microsecond per pass of a breakpoint that does not stop), at the price of hits missed while the byte is away."
               }
             }
           }

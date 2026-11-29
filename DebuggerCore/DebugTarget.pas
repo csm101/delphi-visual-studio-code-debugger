@@ -545,6 +545,40 @@ type
     function EventsContinuedAfterAFailedHandler: Integer;
   end;
 
+  /// <summary>The hold of the other threads while one thread runs the
+  /// instruction under a breakpoint whose byte is away
+  /// (docs/DAP_DEBUGGER_ARCHITECTURE.md, "The other threads are held while the
+  /// byte is away"): its switch, and what it had to put right. An interface of
+  /// its own because <c>IDebugTarget</c> has a second implementer in the
+  /// tests; obtained with <c>Supports</c>.</summary>
+  IBreakpointHoldTarget = interface
+    ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7318}']
+    /// <summary>Turns the hold on (the default) or off for the session.</summary>
+    /// <param name="Enabled">False lets every other thread run while one
+    /// thread steps over a breakpoint's instruction: cheaper with hundreds of
+    /// threads, but a thread can then pass that breakpoint unseen.</param>
+    procedure SetBreakpointThreadHold(Enabled: Boolean);
+    /// <summary>Whether the hold is on.</summary>
+    function BreakpointThreadHold: Boolean;
+    /// <summary>Times the hold's watchdog released the other threads because
+    /// no debug event came while they were held.</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function HoldWatchdogReleases: Integer;
+    /// <summary>Re-arms completed at a continue because their thread had left
+    /// the instruction without the single step or the run's end being
+    /// seen.</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function StaleRearmOwnersCompleted: Integer;
+    /// <summary>Times a thread that owes a re-arm was found suspended by
+    /// another party at a continue, and nobody was held for it.</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function RearmOwnersFoundSuspended: Integer;
+    /// <summary>Runs past a <c>rep</c> instruction that ended inside a call
+    /// the debugger made (a condition, a watch).</summary>
+    /// <returns>Count since the engine was created.</returns>
+    function RunPastsFinishedInCalls: Integer;
+  end;
+
   IDebugTarget = interface
     ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7311}']
     // Process state.

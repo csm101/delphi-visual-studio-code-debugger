@@ -3563,7 +3563,21 @@ saved registers, spilled parameters, initialised locals, the implicit try of
 managed locals — and that code starts with a push, a stack adjustment
 (`sub esp` / `add esp,-N` / `lea esp`), `mov ebp,esp`, `enter`, an x64 leaf's
 spill of a parameter to its home slot (`mov [rsp+8..20h], reg`, an SSE store),
-or an optimised constructor's `test dl, dl`. A routine without that code
+or an optimised x86 constructor's `test dl, dl` followed by its allocation path
+(`jz`, `add esp,-16`, the call to the class allocator). The same `test dl, dl`
+followed by anything else is the FIRST STATEMENT of a frameless method whose
+first statement is `if <Boolean second parameter> then` (a setter:
+`TStrings.SetWriteBOM`, `TGraphic.SetModified`; both bitnesses, no x64
+constructor starts with it): taken for a preamble until 2026-11-29, a breakpoint
+on that `if` stopped on the next statement. Measured with `RoutineEntryProbe`
+on Hydra2SingleEXE before and after the refinement: 14 x64 and 25 x86 routines
+move from "statement line, preamble instruction" to "statement line, no
+preamble instruction", and 12 Indy setters per bitness (`if AValue then
+begin`, which the oracle counts as `begin` lines) become statements too; the
+x86 constructors (42 by the oracle) stay preambles, and the one x86 statement
+line still starting with `test dl, dl` is a generic constructor
+(`TConverter<T>.Create`) whose recorded line the oracle reads from another
+copy of the unit. A routine without that code
 (x86: no locals and no stack parameters; x64: a leaf without parameters) has
 no record for its `begin`, and the record at its entry is its FIRST
 STATEMENT. The line table cannot tell the two apart (both are followed by the
@@ -4404,7 +4418,9 @@ Three modes plus a none state:
   after it on a one-shot instead (`StartRunPast`), and the landing there is
   judged as the single step that completed it (`FinishRunPastAt` →
   `JudgeSingleStepLanding`). A record already at that address (a user
-  breakpoint) ends the run with its own hit.
+  breakpoint) ends the run with its own hit; one that does not stop is still
+  the step's landing, judged there and not put to the host ("Persistent
+  breakpoint re-arming", "What the run's end can meet").
 
   Membership is decided by RVA range, **not** by RSP magnitude, so stepping from
   a function's `begin` (entry RSP, before the prologue allocates the frame) works
@@ -6387,9 +6403,16 @@ Win32.
    - Clear TF in `EFlags` — inheriting it from a breakpoint handler
      causes a single-step exception per instruction inside the helper
      and hangs the pump loop.
-4. `ContinueDebugEvent`, then pump `WaitForDebugEvent(100ms)` until a
-   breakpoint fires at the trap on our thread. Unrelated events are
-   passed through with `DBG_CONTINUE`.
+4. Mark the call in flight (`FInRemoteCall`, so the continue below releases
+   the re-arm hold instead of applying it), continue the event the stop holds
+   (`ReleasePendingEvent`: at a pause or an attach stop that is the break-in
+   thread's, not the reported thread's), then pump `WaitForDebugEvent(100ms)`
+   until a breakpoint fires at the trap on our thread. Unrelated events are
+   passed through with `DBG_CONTINUE`. Until 2026-11-29 the continue was made
+   under the reported thread's id: at a pause it failed without a word, the
+   process stayed frozen and every call was abandoned by the 8 s watchdog
+   (`TRAPS.md`); and it was made before the call counted as in flight, so a
+   condition's call at a breakpoint hit ran with every other thread held.
 5. Restore the saved context.
 
 This path is used today for `@UStrAsg`/`@LStrAsg`. Any future feature
@@ -6519,7 +6542,7 @@ ran, and a third thread passed the breakpoint unseen (measured 8 passes of 8
 before the fix; `ConditionalBreakpoint_PassedByThreadsInATightLoop_...`, 4-5
 stops of 8 with the hold switched off). Now, at every continue
 (`ContinueEvent`), while a thread that owes a re-arm RUNS, every thread that
-does not owe one is suspended once (`FRearmHeldTids`), and all are released
+does not owe one is suspended once (`FRearmHeld`), and all are released
 when no owner runs any more. Rules:
 
 - **Owners are never held.** Two threads at one breakpoint (a hit queued
@@ -6532,6 +6555,55 @@ when no owner runs any more. Rules:
   the freeze and when a frozen thread's queued hit arms a re-arm); when the
   thread runs it traps on the byte, which the existing "owner traps on the
   address it owes" path takes away again without counting a hit.
+- **The same for an owner another party keeps suspended** (`SettleRearmOwners`,
+  at every continue). The program's own `SuspendThread`, a crash reporter's or
+  a profiler's thread snapshot, a suspend that landed while the owner was in the
+  kernel delivering its trap: the owner never executes its instruction, and the
+  thread that would resume it is one the hold suspends -- the program hung for
+  ever (`Continue_WithTheOwnerSuspendedByTheProgram_HoldsNobodyForIt`). A
+  `SuspendThread` / `ResumeThread` pair reads its suspend count without changing
+  it (one held by the hold is resumed first: owners are judged on their own);
+  above zero, nobody is held for it and its byte is parked (unless a probe's
+  `$CC` is there: the address traps already, and the probe keeps its byte --
+  planted over it, the breakpoint took the byte from the probe, and
+  `ParkedOnAProbeAnotherThreadGaveBack_...`, which suspends the owner itself to
+  stage its race, saw the probe's byte stay). Measured: the
+  count does not include the freeze of a pending debug event (the threads
+  test, whose owners are all read while the process is frozen, keeps holding).
+  Two calls per owner and continue, owners being one or two.
+- **An owner that has left its instruction unseen is completed**
+  (`RearmOwnerHasLeft`, at every continue, the process frozen). Its single step
+  or its run's end was consumed elsewhere -- the end of a run past a `rep`
+  skipped inside a synthetic call, an end passed while its byte was away -- and
+  the hold took it for running: every other thread was suspended at every
+  continue while it ran free, and a thread waiting for one of them waited for
+  ever (`Continue_AfterARunEndSkippedInACall_CompletesTheOwnerLeftBehind`).
+  An owner still on its way stands on the address it owes, one byte past it
+  (trapped on it, planted again under it, the trap queued: `TRAPS.md`), or, for
+  a run past a `rep`, on the `rep`, on the run's end, or one byte past the end
+  with the end's record still there. Anywhere else its re-arm completes now
+  (`StaleRearmOwnersCompleted`); a single step of it still queued then finds no
+  entry and is judged as any other, which is what the entry would have done.
+  An owner armed while handling the event being continued stands on its
+  address by construction and is not read: the commonest continue, a hit that
+  does not stop, costs no context read.
+- **An owner running past a `rep` towards an address whose byte is away waits**
+  (`RunPastEndIsAway`). Two threads can run past one `rep` to the same end: the
+  first to arrive steps off the one-shot there with its byte away (the second
+  run still needs the record), and a foreign thread that meets the one-shot does
+  the same. In that one instruction the second owner -- which runs, owners being
+  never held -- could finish its `rep` and pass the end unseen. It is held until
+  the byte is back. The chain cannot close: the end of a run is always above its
+  `rep`.
+- **A watchdog for what a continue cannot see** (`CheckRearmHoldWatchdog`, in the
+  main loop's idle branch). No debug event for 250 ms while threads are held:
+  the owners that run are given up on until their next debug event
+  (`FRearmExemptOwners`), their byte is parked, the hold is released, and the
+  log says so (`HoldWatchdogReleases`). A correct engine never needs it in the
+  cases the tests build; `Continue_WithASuspendedOwnerTheHoldCannotSee_...`
+  hides the suspend count through a seam to prove it works. A `rep` over
+  hundreds of megabytes outlasts it too: the parked byte stops the owner at its
+  next interrupt, it steps off and runs on, and the hold comes back.
 - **No hold across a system call** (`syscall`, `sysenter`, `int n`, decided
   once at the arm, `TPendingRearm.AtSystemCall`): the one instruction can wait
   in the kernel for a held thread.
@@ -6539,27 +6611,66 @@ when no owner runs any more. Rules:
   asked for.** `ReportStopped` releases the hold (an evaluation at the stop, or
   a condition's function call, `FInRemoteCall`, runs the program as it did
   before); the resume puts it back. A pause releases it so the break-in
-  thread runs, and so does a clean detach before it restores the bytes.
+  thread runs, and so does a clean detach before it restores the bytes. The
+  call counts as in flight before its first continue: made at a breakpoint hit
+  whose condition calls a function, that continue found the calling thread
+  owing the hit's re-arm and held every other thread for the whole call, so a
+  function that needed another thread waited for the call's watchdog
+  (`ConditionCall_NeedingAnotherThread_IsNotHeld`).
+- **Off on request**: `holdThreadsAtBreakpoints: false` in a launch or attach
+  configuration, the MCP launch and attach tools' argument of the same name
+  (`MCP_SERVER.md`), `IBreakpointHoldTarget.SetBreakpointThreadHold`. Nothing
+  is held then, and nothing of the above runs.
 - Threads created while the hold is on are held by the next continue; an
-  exiting thread leaves the list before its handle closes.
+  exiting thread leaves the set before its handle closes. The set (thread id
+  and the handle it was suspended through) is filled from empty and emptied at
+  every pass of a breakpoint that does not stop: nothing is looked up then (the
+  old code searched the list once per thread, 45 000 comparisons per pass at 300
+  threads), and a hold re-applied over held threads indexes them once. A
+  `TDictionary` measured slower than both: 25 to 47 us more per pass at 300
+  threads than the old list, its table freed by every `Clear` (`TRAPS.md`) and
+  its hashing dearer than a short scan.
 
 Chosen over executing the instruction out of line (a displaced copy through
 `InsnRelocator`): every instruction can be held for, a copy only what the
 relocator can relocate (a second mechanism for the rest would remain), and the
 copy would have to stand in for the instruction's effect on the return address
 of a `call`. The cost is two calls (`SuspendThread`, `ResumeThread`) per other
-thread and pass. Measured with `DevTools\BreakpointHitCost` on
-`BreakpointByteSample -cost 5000 K` (median per pass of a breakpoint that does
-not stop, 5 to 7 runs; this machine):
+thread and pass, plus, per owner and continue, the pair that reads its suspend
+count. Measured with `DevTools\BreakpointHitCost` on
+`BreakpointByteSample -cost 5000 K` (K idle threads besides the main one;
+median per pass of a breakpoint that does not stop over 5 runs; two rounds,
+interleaved with the same tool built against the engine of `9b2b79c` and with
+`-nohold`; 2026-11-29, this machine):
 
-| | K = 0 | K = 8 | K = 32 | K = 64 |
-|---|---|---|---|---|
-| x64 before | 144 / 154 us | 149 us | 151 / 154 us | 152 us |
-| x64 after  | 161 / 145 us | 163 us | 179 / 173 us | 217 us |
-| x86 before | 170 us | | 200 us | |
-| x86 after  | 167 us | | 199 us | |
+| | K = 0 | K = 64 | K = 300 |
+|---|---|---|---|
+| x64 9b2b79c | 155 / 164 us | 212 / 238 us | 471 / 535 us |
+| x64 now, hold on | 151 / 155 us | 228 / 211 us | 496 / 444 us |
+| x64 now, hold off | 170 / 160 us | 161 / 167 us | 199 / 199 us |
+| x86 9b2b79c | 201 / 180 us | 237 / 224 us | 474 / 494 us |
+| x86 now, hold on | 177 / 181 us | 254 / 270 us | 468 / 498 us |
+| x86 now, hold off | 181 / 173 us | 209 / 193 us | 235 / 231 us |
 
-About 0.6 to 1 us per held thread on x64; within the noise on x86.
+Between rounds one build moves by up to 60 us at K = 300 (`9b2b79c`: 471 and
+535 us on x64), more than the difference between the builds, which overlap at
+K = 0 and K = 300 on both bitnesses. One exception is unexplained: x86 at
+K = 64 measured 17 to 46 us higher than `9b2b79c` in both rounds (and in an
+earlier pair of rounds with a dictionary for the set). The hold itself costs
+about 0.9 us per held thread on x64 and 0.8 on x86 (hold on minus hold off at
+K = 300).
+
+`NtSuspendProcess` / `NtResumeProcess` instead of a call per thread, measured
+with a one-off probe on a process with 300 idle threads outside a debug event:
+67.5 us per round against 211 us for the per-thread pair, 0.18 against 0.66 us
+per thread. Not taken: `NtResumeProcess` decrements every thread of the
+process, so keeping the guarantees needs the per-thread bookkeeping anyway
+(owners resumed after the process suspend and suspended again before the
+process resume; a thread created while the hold is on suspended on its own, or
+a thread created suspended would be resumed by the release); the call is
+undocumented and what it does to threads created during the suspension is
+not specified; and its saving, about 0.5 us per thread and pass, is what
+`holdThreadsAtBreakpoints: false` buys in full where it matters.
 
 **A breakpoint on a `rep` instruction** (`StartRunPast`). The re-arm single
 step of such an instruction retires ONE iteration and leaves the thread on it
@@ -6576,6 +6687,46 @@ next instruction. A record already at that address -- an instruction step's own
 one-shot, a user breakpoint -- ends the run with its hit instead. An exception
 in the middle of the instruction, or the thread's exit, abandons the run and
 completes the re-arm (`CompletePendingRearm`).
+
+What the run's end can meet (`FinishRunPastAt`):
+
+- **Another run's one-shot** (two threads run past one `rep`; the first to plant
+  owns the record): the run ends as on its own -- the landing is judged. It used
+  to end as a foreign hit, stepped off with "decides nothing", and a step that
+  had started on the `rep` lost its landing.
+- **A record of somebody else whose hit is the landing of the step in flight on
+  the thread** (a logpoint or a false condition on the instruction after the
+  `rep`, met by a step into or over): the hit is that landing, judged at the
+  record's address before its instruction runs and not put to the host, as any
+  step that lands on a breakpoint. Asked, the breakpoint continued the hit, its
+  re-arm single step was judged instead, and the step landed one instruction
+  late, on the line after (`Steps_FromARepToABreakpointThatDoesNotStop_...`).
+- **The step's own target**, when the run's one-shot was there first and the
+  step planted none (an instruction step from a thread stopped in the middle of
+  a re-arm run -- a data breakpoint during the `rep`, a pause): the step stops
+  there (`StepTargetLandsAt`). Judged as a single step instead, an instruction
+  step by one-shot took no single step, continued, and the program ran on
+  (`InstructionStep_FromTheMiddleOfARepRunPast_Lands`).
+
+A step abandoned because the handling of one of its events failed
+(`AbandonTheStepOf`) abandons its run too: left behind, the run's one-shot went
+back after the thread stepped off it and trapped the thread again at its next
+pass (`StepHandlerThatRaises_AtTheEndOfARunPast_LeavesNoOneShot`).
+
+**Inside a synthetic call** (`RunMethodCall`), where the hold is off and the
+threads run: the end of a run is finished there (`FinishRunPastInCall`: the
+re-arm completes, the one-shot goes or is handed on, nothing is judged). Skipped
+as a planted breakpoint, the run never ended: its re-arm stayed owed and its
+`rep`'s byte away, and from the next continue the hold suspended every other
+thread while the owner ran free -- a pause, then an evaluation, then the program
+hung (`Evaluation_WhileAThreadRunsPastARepBreakpoint_EndsTheRunInTheCall`). A
+thread other than the calling one that meets a planted breakpoint during the
+call steps off it through a pending re-arm (`StepOffOnly`, no hit counted), as
+in the main loop, instead of a pump-local skip: its single step can arrive after
+the call, and the hold covers it then. A `rep` under such a re-arm, or under the
+calling thread's own skip, is run past as in the main loop; planted again at
+once, its byte had stopped the thread on every iteration, one event each, for as
+long as the call ran.
 
 **The pending re-arm is per THREAD** (`FPendingRearms: thread id -> address`).
 A thread executes one instruction between two of its traps, so it owes at most

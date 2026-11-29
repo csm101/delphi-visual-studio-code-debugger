@@ -4317,6 +4317,106 @@ run-to-resume rule, the resume landing on a breakpoint, and both; (3) the rep
 run in the re-arm and in `KeepSingleStepping`; (4) the hold
 (`RearmHoldIsNeeded` always False). Each test fails as stated above, on both
 bitnesses; the unaffected tests of the two units stay green.
+
+## AS. The re-arm hold's owners, the end of a run past a `rep`, a call at a pause
+
+Defects of the hold and of the `rep` runs (`DAP_DEBUGGER_ARCHITECTURE.md`,
+"Persistent breakpoint re-arming": "The other threads are held while the byte
+is away", "What the run's end can meet", "Inside a synthetic call"; "Synthetic
+remote call", step 4). `DebuggerTests\BreakpointByteTests.pas`, fixture
+`BreakpointByteSample.dpr` with three new modes: `-repcall L` (a worker runs the
+`rep movsb` of `REP_LINE` over 16 MB, 200 rounds, each started by the main
+thread, which spins in user code; L = 1 adds a looper that runs the `rep` of
+`LOOP_REP`, a routine of its own, over 1 MB without pause; `ProbeDelay(Ms)` for
+the evaluation), `-suspend` (a worker passes
+`SUSPEND_LINE` three times while the main thread calls `ResumeThread` on it every
+5 ms), `-condcall` (the main thread passes `COND_LINE` three times;
+`WaitForPartner` needs the partner thread within 2 s). The engine's counts come
+from `IBreakpointHoldTarget` (watchdog releases, owners left behind and
+completed, owners found suspended, runs ended inside calls). Both bitnesses,
+every test collecting its failures.
+
+- [x] **A run past a `rep` that ends inside a call** (1)
+      (`Evaluation_WhileAThreadRunsPastARepBreakpoint_EndsTheRunInTheCall`): a
+      breakpoint that never stops (hit condition) on `REP_LINE` and on
+      `LOOP_REP`; a pause, repeated
+      until the worker stands on the rep and the main thread in the program's
+      code; `ProbeDelay(300)` evaluated on the main thread. The call returns 300,
+      at least one run ends inside it, the looper's passes through the rep cost
+      one single step each, the program ends with 0, and no owner is left behind
+      and no watchdog release happens over the whole run.
+- [x] **An owner left behind is completed at the next continue** (2)
+      (`Continue_AfterARunEndSkippedInACall_CompletesTheOwnerLeftBehind`): the
+      same without the looper, with the pump made to skip the run's end as it
+      did before (seam `LeaveRunEndsInCalls`); at least one owner is found gone
+      and completed, no watchdog release, the program ends with 0.
+- [x] **An owner suspended by another party** (3)
+      (`Continue_WithTheOwnerSuspendedByTheProgram_HoldsNobodyForIt`): stop on
+      `SUSPEND_LINE`, the test suspends the worker through a handle of its own
+      (what the program's `SuspendThread` or a crash reporter's snapshot does),
+      continue: three stops, the program ends with 0, the owner is found
+      suspended, no watchdog release.
+- [x] **The watchdog** (4)
+      (`Continue_WithASuspendedOwnerTheHoldCannotSee_IsReleasedByTheWatchdog`):
+      the same with the suspend count hidden (seam `IgnoreSuspendCount`): three
+      stops, exit 0, at least one watchdog release.
+- [x] **A step from a `rep` to a breakpoint that does not stop** (5)
+      (`Steps_FromARepToABreakpointThatDoesNotStop_LandAfterTheInstruction`): a
+      breakpoint that never stops on `REP_AFTER`; a step into and a step over
+      from the rep line reached by a step, then a step over and a step into
+      from a breakpoint on the rep: each lands on `REP_AFTER` at the address
+      after the instruction.
+- [x] **An instruction step from the middle of a run** (6)
+      (`InstructionStep_FromTheMiddleOfARepRunPast_Lands`): a breakpoint that
+      never stops on the rep, a data breakpoint on byte 32768 of `GRepDst` (a
+      literal address from `@GRepDst`: the debug info types the array as one
+      `Byte`, so an index of it does not evaluate): the stop is
+      in the middle of the rep (data breakpoint, `REP_LINE`); an instruction step
+      into, then (next call) over, lands on `REP_AFTER` after the instruction.
+- [x] **A condition that calls a function needing another thread** (7)
+      (`ConditionCall_NeedingAnotherThread_IsNotHeld`): condition
+      `WaitForPartner() = 1` on `COND_LINE`: three stops in three passes, exit 0.
+- [x] **`test dl, dl` at a routine's entry** (8)
+      (`X86DecodeTests.FlagTestAtTheEntry_IsAPreambleOnlyBeforeTheAllocation`):
+      bytes of Hydra2SingleEXE: x86 constructors (`TObject.Create`,
+      `TSysControl.Create`) are a preamble; x86 and x64 setters
+      (`TGraphic.SetModified`, `TCustomCheckBox.SetChecked`,
+      `TStrings.SetWriteBOM`, `TDragObject.GetDragCursor`) are not.
+
+- [x] **A step abandoned at the end of its run** (9)
+      (`StepHandlerThatRaises_AtTheEndOfARunPast_LeavesNoOneShot`): a step into
+      from the rep line runs past it; the handler of the one-shot's hit at the
+      next instruction raises (`DebugEventHookForTests`); the program runs to its
+      end (exit 0) and that address traps exactly once.
+
+Negative controls, run by switching each piece off and rebuilding the runner
+(both bitnesses fail every time; the tests are deterministic once the case is
+built, and (1) and (2) repeat the pause until it is):
+(1) the pump's own `rep` handling off: 20 936 (x86) and 25 586 (x64) single
+steps inside the call for 21 and 12 passes of the looper (measured while the
+looper still ran the worker's `rep`); the pump's handling of
+a run's end off (seam): no run ends in the call, an owner is left behind;
+(2) the continue-time check of owners that left off: the watchdog has to
+release the hold, nobody is completed; (3) the suspend count ignored, and the
+watchdog off (with it on, (4) shows it rescuing the case after 250 ms, which
+(3) counts as a failure): one stop of three, the program still running -- the
+hang; (4) the watchdog off: the same hang;
+(5) the run's end not taken as the step's landing: every step lands at the
+next instruction but one, on the line after `REP_AFTER`; (6) the step target
+not checked at the run's end: no stop, the program runs to its end; (7) the call
+counted as in flight after its first continue: no stop in three passes;
+(8) the old `test dl, dl` rule: `TGraphic.SetModified` taken for a preamble;
+(9) the run kept when the step is abandoned: two traps.
+Not built: two runs past one `rep` meeting at its end (`KNOWN_UNKNOWNS.md`).
+Found while building (1): every evaluation at a pause failed after the 8 s
+watchdog (the stop's event continued under the reported thread's id;
+`TRAPS.md`); fixed, and (1) and (2) are its tests. Found by the threads test of
+section AR, one run in eight: an owner one byte past its address taken for
+gone counted its queued trap as a new hit (`TRAPS.md`); twelve runs of eight
+passes stop exactly eight times since. Found by section AF's
+`ParkedOnAProbeAnotherThreadGaveBack_...`, which suspends the owner itself to
+stage its race: the byte parked for a suspended owner was planted over a
+probe's and took it from the probe; a probe's `$CC` is now left to the probe.
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

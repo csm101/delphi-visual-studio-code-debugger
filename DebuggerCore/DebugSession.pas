@@ -467,6 +467,9 @@ type
     // Rules is empty, so a default config reproduces today's behaviour exactly.
     procedure ApplyExceptionConfig(FiltersSet: Boolean; Filters: TExceptionFilters;
                 const DelphiFilter: string; const Rules: TArray<TExceptionRule>);
+    // holdThreadsAtBreakpoints false turns the engine's hold off; the default
+    // leaves it on.
+    procedure ApplyBreakpointThreadHold(HoldOff: Boolean);
   public
     constructor Create;
     destructor Destroy; override;
@@ -1263,6 +1266,7 @@ begin
     Opts.DelphiClassFilter, Opts.ExceptionRules);
   if Opts.StepIsolationSet then
     FDebugger.SetStepIsolation(Opts.StepIsolationReleaseMs);
+  ApplyBreakpointThreadHold(Opts.BreakpointThreadHoldOff);
   FKillOnDetach := True;
   TellProfilerAboutTheProcess(Opts.Args, Opts.SourceRoot, Opts.ExtraSourcePaths);
   StartProfileOfTheLaunch(Opts.Profile);
@@ -1326,6 +1330,7 @@ begin
     Opts.DelphiClassFilter, Opts.ExceptionRules);
   if Opts.StepIsolationSet then
     FDebugger.SetStepIsolation(Opts.StepIsolationReleaseMs);
+  ApplyBreakpointThreadHold(Opts.BreakpointThreadHoldOff);
   FKillOnDetach := KillOnDetach;
   TellProfilerAboutTheProcess('', Opts.SourceRoot, Opts.ExtraSourcePaths);
   StartProfileOfTheLaunch(Opts.Profile);
@@ -3508,6 +3513,15 @@ begin
   end;
   if Length(Rules) > 0 then
     FDebugger.SetExceptionRules(Rules);
+end;
+
+procedure TDebugSession.ApplyBreakpointThreadHold(HoldOff: Boolean);
+begin
+  if (FDebugger = nil) or not HoldOff then
+    Exit;
+  var Hold: IBreakpointHoldTarget;
+  if Supports(FDebugger, IBreakpointHoldTarget, Hold) then
+    Hold.SetBreakpointThreadHold(False);
 end;
 
 class function TDebugSession.ParseExceptionFilters(

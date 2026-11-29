@@ -137,6 +137,23 @@ type
     OwnOneShot: Boolean;
   end;
 
+  // A thread the hold suspended, and the handle it was suspended through (an
+  // exiting thread leaves the hold before its handle is closed).
+  TRearmHeldThread = record
+    Tid:    DWORD;
+    Handle: THandle;
+  end;
+
+  /// <summary>Test seams of the hold (TWinDebugger.RearmHoldSeamsForTests).</summary>
+  TRearmHoldSeams = record
+    /// <summary>The hold does not see that another party keeps an owner
+    /// suspended.</summary>
+    IgnoreSuspendCount:  Boolean;
+    /// <summary>The pump of a call skips the end of a run past a <c>rep</c> as
+    /// any planted breakpoint.</summary>
+    LeaveRunEndsInCalls: Boolean;
+  end;
+
   /// <summary>What the line record at a routine's entry is
   /// (TWinDebugger.EntryRecordKind).</summary>
   TEntryRecordKind = (
@@ -211,7 +228,7 @@ type
   TDebugEventHookForTests = reference to procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean);
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
-    ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats)
+    ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -359,8 +376,35 @@ type
     FPendingRearms: TDictionary<DWORD, TPendingRearm>;
     // Threads suspended while a thread that owes a re-arm runs the instruction
     // under a breakpoint whose byte is away: without the hold, any other thread
-    // passed the breakpoint in that window (ApplyRearmHold).
-    FRearmHeldTids: TList<DWORD>;
+    // passed the breakpoint in that window (ApplyRearmHold), with the handle
+    // each was suspended through. A list, not a dictionary: a pass of a
+    // breakpoint that does not stop fills it from empty and empties it, which a
+    // list does without a lookup (the old one searched itself once per thread,
+    // quadratic), and a re-apply over held threads indexes it once.
+    FRearmHeld: TList<TRearmHeldThread>;
+    // Owners another party keeps suspended (the program's own SuspendThread, a
+    // crash reporter's thread snapshot): they cannot run their instruction, so
+    // nobody is held for them and their byte goes back meanwhile. Decided again
+    // at every continue (SettleRearmOwners).
+    FRearmSuspendedOwners: TDictionary<DWORD, Boolean>;
+    // Owners the hold's watchdog gave up on (no debug event for
+    // REARM_HOLD_WATCHDOG_MS while the others were held): nobody is held for
+    // them until their next debug event.
+    FRearmExemptOwners: TDictionary<DWORD, Boolean>;
+    // The last continue: the hold's watchdog measures the silence from here.
+    FLastContinueTick: UInt64;
+    // The thread whose re-arm was armed while handling the event in hand: every
+    // arm puts the thread on the address it owes first, so the continue need
+    // not read where it stands (SettleRearmOwners). 0 = none.
+    FRearmArmedInEventTid: DWORD;
+    // The hold is on unless a launch or attach turned it off
+    // (holdThreadsAtBreakpoints false).
+    FRearmHoldEnabled: Boolean;
+    // IBreakpointHoldStats.
+    FRearmHoldWatchdogReleases: Integer;
+    FStaleRearmOwnersCompleted: Integer;
+    FRearmOwnersFoundSuspended: Integer;
+    FRunPastsFinishedInCalls:   Integer;
     // Threads running past a `rep` string instruction to the instruction after
     // it: the rest of a breakpoint's re-arm, or a step that met one
     // (StartRunPast). Keyed by thread.
@@ -770,11 +814,31 @@ type
     // A thread that owes a re-arm runs, and none of them is about to execute a
     // system call (which may wait for a held thread).
     function  RearmHoldIsNeeded: Boolean;
+    // Every owner judged where it stands, at a continue (the process is
+    // frozen): one that has left its instruction completes its re-arm, one that
+    // another party keeps suspended has its byte planted again.
+    procedure SettleRearmOwners;
+    // The owner is no longer on its way through its instruction: its program
+    // counter is neither the address it owes nor, for a run past a `rep`, the
+    // `rep` or the trap at the run's end.
+    function  RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64): Boolean;
+    // A run past a `rep` whose end address has its byte away for another
+    // thread's one instruction: the owner would pass it unseen, so it waits.
+    function  RunPastEndIsAway(Tid: DWORD): Boolean;
+    // The byte an owner that cannot run owes goes back meanwhile, unless
+    // another owner that runs needs it away or a record holds it already.
+    procedure ParkRearmOwner(Tid: DWORD; const Pending: TPendingRearm; const Why: string);
+    // No debug event for REARM_HOLD_WATCHDOG_MS while threads are held: the
+    // owners are given up on until their next event, and the hold released.
+    procedure CheckRearmHoldWatchdog;
     // Every thread that does not owe a re-arm is suspended once, every owner
     // that runs is not; nothing while the process is stopped or a pause is
     // being asked for.
     procedure ApplyRearmHold;
     procedure ReleaseRearmHold(const Why: string);
+    // A thread leaves the hold (resumed first when Resume): it became an
+    // owner, or it is exiting and its handle is about to close.
+    procedure DropFromRearmHold(Tid: DWORD; Resume: Boolean);
     // After a re-arm completed or was armed: the hold follows.
     procedure RearmOwnersChanged;
     // Owners a step's isolation froze cannot run their instruction: their byte
@@ -788,8 +852,24 @@ type
     procedure StartRunPast(Tid: DWORD; FromVA, ToVA: UInt64; OwesRearm: Boolean);
     // A breakpoint event at the end of a thread's run past a `rep`: the run is
     // over (the re-arm it owed completed). True when the event was dealt with
-    // completely; False leaves it to the record that sits at the address.
-    function  FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64): Boolean;
+    // completely; False leaves it to the record that sits at the address, and
+    // StepLandsOnRecord then says that the run's end is the landing of the
+    // step in flight on the thread (judged at BpVA, not put to the host).
+    function  FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64; out StepLandsOnRecord: Boolean): Boolean;
+    // The same inside the pump of a synthetic call: nothing is judged, the run
+    // ends and its byte goes back. False when the thread's run does not end at
+    // HitVA, or a record still planted there is the pump's to skip.
+    function  FinishRunPastInCall(const Ev: TDebugEvent; HitVA: UInt64;
+      PendingSkips: TDictionary<DWORD, UInt64>; CallerHadRun: Boolean): Boolean;
+    // Every record at VA is the one-shot of a run past a `rep`.
+    function  OnlyRunPastRecordsAt(VA: UInt64): Boolean;
+    // A single step of Tid would decide the step in flight
+    // (JudgeSingleStepLanding would do more than continue it).
+    function  SingleStepDecidesStepOf(Tid: DWORD): Boolean;
+    // The step in flight targets BpVA itself (an instruction step's resume
+    // address, a step over's or out's return address, an exception handler
+    // block) and Tid is its thread: the step stops there. True when reported.
+    function  StepTargetLandsAt(BpVA: UInt64; Tid: DWORD): Boolean;
     // Drops a thread's run (its one-shot goes); the re-arm it owed is the
     // caller's to complete.
     procedure AbandonRunPast(Tid: DWORD);
@@ -1217,6 +1297,29 @@ type
     /// <summary>IEventLoopStats: debug events the loop continued itself
     /// because their handler raised before continuing them.</summary>
     function  EventsContinuedAfterAFailedHandler: Integer;
+    /// <summary>IBreakpointHoldTarget: turns the hold of the other threads on
+    /// or off.</summary>
+    procedure SetBreakpointThreadHold(Enabled: Boolean);
+    /// <summary>IBreakpointHoldTarget: whether the hold is on.</summary>
+    function  BreakpointThreadHold: Boolean;
+    /// <summary>IBreakpointHoldTarget: releases by the hold's watchdog.</summary>
+    function  HoldWatchdogReleases: Integer;
+    /// <summary>IBreakpointHoldTarget: re-arms completed because their thread
+    /// had left the instruction unseen.</summary>
+    function  StaleRearmOwnersCompleted: Integer;
+    /// <summary>IBreakpointHoldTarget: owners found suspended by another
+    /// party.</summary>
+    function  RearmOwnersFoundSuspended: Integer;
+    /// <summary>IBreakpointHoldTarget: runs past a <c>rep</c> that ended inside
+    /// a call the debugger made.</summary>
+    function  RunPastsFinishedInCalls: Integer;
+    /// <summary>Test seams, all False in production. Process-wide; a test sets
+    /// one and clears it in a <c>finally</c>. <c>IgnoreSuspendCount</c>: the
+    /// hold does not see that another party keeps an owner suspended (only its
+    /// watchdog can help). <c>LeaveRunEndsInCalls</c>: the pump of a call skips
+    /// the end of a run past a <c>rep</c> as any planted breakpoint, as it
+    /// did before it finished such runs.</summary>
+    class var RearmHoldSeamsForTests: TRearmHoldSeams;
     /// <summary>Test seam, nil in production: called by <c>ProcessOneEvent</c>
     /// and by the pump of a synthetic call with every debug event they read,
     /// inside the guarded dispatch and before the event's handling.
@@ -1922,7 +2025,10 @@ begin
   FBreakpoints   := TList<TBreakpointRec>.Create;
   FRefusedPlantVAs := TList<UInt64>.Create;
   FPendingRearms   := TDictionary<DWORD, TPendingRearm>.Create;
-  FRearmHeldTids   := TList<DWORD>.Create;
+  FRearmHeld       := TList<TRearmHeldThread>.Create;
+  FRearmSuspendedOwners := TDictionary<DWORD, Boolean>.Create;
+  FRearmExemptOwners    := TDictionary<DWORD, Boolean>.Create;
+  FRearmHoldEnabled     := True;
   FRunPasts        := TDictionary<DWORD, TRunPast>.Create;
   FRelocationWatch := TDictionary<UInt64, UInt64>.Create;
   FCommandQueue  := TQueue<TCommand>.Create;
@@ -1967,7 +2073,9 @@ begin
   FBreakpoints.Free;
   FRelocationWatch.Free;
   FPendingRearms.Free;
-  FRearmHeldTids.Free;
+  FRearmHeld.Free;
+  FRearmSuspendedOwners.Free;
+  FRearmExemptOwners.Free;
   FRunPasts.Free;
   FRefusedPlantVAs.Free;
   FCommandQueue.Free;
@@ -2850,6 +2958,7 @@ begin
   var Got := ProgramBytesAt(VA, Bytes);
   Pending.AtSystemCall := (Got > 0) and IsSystemCallInstruction(Bytes, Got);
   FPendingRearms.AddOrSetValue(Tid, Pending);
+  FRearmArmedInEventTid := Tid;
   SetTrapFlag(Tid, True);
   // A thread a step's isolation keeps frozen (a hit queued behind the step's
   // start) cannot run its instruction until the step ends: the byte goes back
@@ -2904,27 +3013,182 @@ end;
       run their instructions side by side (each under its trap flag);
     - wait on an owner that cannot run: a step's isolation freezes threads,
       and an owner frozen so has its byte planted again
-      (ParkFrozenRearmOwners) and takes it away when it traps on it;
+      (ParkFrozenRearmOwners) and takes it away when it traps on it; the same
+      for an owner another party keeps suspended (SettleRearmOwners), and the
+      watchdog for whatever a continue cannot see (CheckRearmHoldWatchdog);
+    - wait on an owner that has left its instruction unseen: it is found at
+      the next continue and its re-arm completed (RearmOwnerHasLeft);
     - hold across a system call (syscall / sysenter / int n): the one
       instruction can wait in the kernel for a held thread. No hold then;
     - outlive a stop (a synthetic call at the stop runs the program), a pause
       (the break-in thread must run), a detach or the process.
   --------------------------------------------------------------------------- }
 
+const
+  // Silence after which the hold's watchdog releases the held threads. One
+  // instruction takes nanoseconds and a `rep` over megabytes milliseconds; a
+  // quarter of a second is far past both and short enough not to be felt.
+  REARM_HOLD_WATCHDOG_MS = 250;
+
+// An owner RUNS when it can execute its instruction now: not frozen by a
+// step's isolation, not kept suspended by another party, not given up on by
+// the watchdog, and not running past a `rep` towards an address whose byte is
+// away for another thread (RunPastEndIsAway).
 function TWinDebugger.RearmOwnerRuns(Tid: DWORD): Boolean;
 begin
-  Result := FPendingRearms.ContainsKey(Tid) and not FStepFrozenTids.Contains(Tid);
+  if not FPendingRearms.ContainsKey(Tid) then
+    Exit(False);
+  if FStepFrozenTids.Contains(Tid) then
+    Exit(False);
+  if FRearmSuspendedOwners.ContainsKey(Tid) or FRearmExemptOwners.ContainsKey(Tid) then
+    Exit(False);
+  Result := not RunPastEndIsAway(Tid);
 end;
 
 function TWinDebugger.RearmHoldIsNeeded: Boolean;
 begin
   Result := False;
   for var Owing in FPendingRearms do begin
-    if FStepFrozenTids.Contains(Owing.Key) then
+    if not RearmOwnerRuns(Owing.Key) then
       Continue;
     if Owing.Value.AtSystemCall then
       Exit(False);
     Result := True;
+  end;
+end;
+
+// Two threads can run past the same `rep` to the same address. The first to
+// arrive steps off the one-shot there with its byte away (the second one's run
+// still needs the record), and a foreign thread that meets the one-shot does
+// the same. In that one instruction the second owner, which runs because owners
+// are never held, could finish its `rep` and pass the address unseen: its run
+// never ended, its re-arm stayed owed, and every other thread was held at every
+// continue from then on. It waits instead, until the byte is back.
+function TWinDebugger.RunPastEndIsAway(Tid: DWORD): Boolean;
+begin
+  var Run: TRunPast;
+  if (FRunPasts.Count = 0) or not FRunPasts.TryGetValue(Tid, Run) then
+    Exit(False);
+  if PlantedRecordAt(Run.ToVA) >= 0 then
+    Exit(False);
+  for var Other in FPendingRearms do
+    if (Other.Key <> Tid) and (Other.Value.VA = Run.ToVA) then
+      Exit(True);
+  Result := False;
+end;
+
+// Read while the process is frozen (at a continue). A plain owner stands on
+// the address it owes until it has executed the instruction (or one byte past
+// it, trapped on that address planted again, see below); anywhere else it
+// has executed it (its single step may still be queued: completing the re-arm
+// now plants the byte a little early, and the single step then finds no entry
+// and is judged as any other), or it never will (its single step was consumed
+// elsewhere). An owner running past a `rep` stands on the `rep`, on the run's
+// end (about to trap there), or one byte past the end with the one-shot in
+// place (trapped there, the event queued). A one-byte instruction at the end
+// executed while its byte was away leaves the thread there too; that is why
+// such an owner waits while the byte is away (RunPastEndIsAway).
+function TWinDebugger.RearmOwnerHasLeft(Tid: DWORD; const Pending: TPendingRearm; out Pc: UInt64): Boolean;
+begin
+  Pc := 0;
+  var Regs: TRegisterSnapshot;
+  if (not ReadThreadRegisters(Tid, Regs)) or (Regs.Pc = 0) then
+    Exit(False);
+  Pc := Regs.Pc;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  // One byte past the address it owes: it trapped on that address, planted
+  // again under it by someone else (another owner's completion, a probe, the
+  // byte parked for it), and that trap is queued -- the path that takes the
+  // byte away again needs the entry. Taken for gone, the entry was completed
+  // and the queued trap counted as a new hit: a conditional breakpoint stopped
+  // twice for one pass. (Or a one-byte instruction ran and its single step is
+  // queued: kept, it completes as usual.)
+  var OnItsTrap := Regs.Pc = Pending.VA + 1;
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+  if (Regs.Pc = Pending.VA) or OnItsTrap then
+    Exit(False);
+  var Run: TRunPast;
+  if (FRunPasts.Count > 0) and FRunPasts.TryGetValue(Tid, Run) and (Run.FromVA = Pending.VA) then begin
+    if Regs.Pc = Run.ToVA then
+      Exit(False);
+    // Trapped on the end's one-shot, the event queued. Its byte can be away
+    // by now (another run that ends there arrived first and steps off it);
+    // the record is still there for this run. Passing the end while the byte
+    // was away is what RunPastEndIsAway prevents.
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+    var TrappedAtTheEnd := Regs.Pc = Run.ToVA + 1;
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+    Exit(not (TrappedAtTheEnd and (FindBreakpointByVA(Run.ToVA) >= 0)));
+  end;
+  Result := True;
+end;
+
+procedure TWinDebugger.ParkRearmOwner(Tid: DWORD; const Pending: TPendingRearm; const Why: string);
+begin
+  // Another owner of the same address runs: the byte stays away for it.
+  for var Other in FPendingRearms do
+    if (Other.Key <> Tid) and (Other.Value.VA = Pending.VA) and RearmOwnerRuns(Other.Key) then
+      Exit;
+  if PlantedRecordAt(Pending.VA) >= 0 then
+    Exit;
+  // A probe's $CC is there: the address traps already (the probe records the
+  // hit and gives its byte back), and planting the breakpoint over it would
+  // take the byte from the probe.
+  var ProbeByte: Byte;
+  if FPatchMap.Active and FPatchMap.HoldsInt3At(Pending.VA, ProbeByte) then
+    Exit;
+  RearmInt3At(Pending.VA);
+  DapLog(Format('Re-arm of $%x owed by tid %d, %s: planted again until the thread runs',
+    [Pending.VA, Tid, Why]));
+end;
+
+procedure TWinDebugger.SettleRearmOwners;
+begin
+  for var Owing in FPendingRearms.ToArray do begin
+    var Tid := Owing.Key;
+    if FStepFrozenTids.Contains(Tid) or FRearmExemptOwners.ContainsKey(Tid) then
+      Continue;
+    var TH := ThreadHandle(Tid);
+    if TH = 0 then
+      Continue;
+    // Left its instruction unseen: the run's end skipped inside a call the
+    // debugger made, an end passed while its byte was away. Held for, it
+    // kept every other thread suspended while it ran free.
+    // (Armed while handling this event: it stands on its address, put there
+    // by the arm. Not read -- the commonest continue, a hit that does not stop.)
+    var Pc: UInt64;
+    if (Tid <> FRearmArmedInEventTid) and RearmOwnerHasLeft(Tid, Owing.Value, Pc) then begin
+      Inc(FStaleRearmOwnersCompleted);
+      CompletePendingRearm(Tid, True, Format('its thread had left the instruction: found at $%x at a continue', [Pc]));
+      Continue;
+    end;
+    // Waits for the byte at its run's end; the hold keeps it as it is.
+    if RunPastEndIsAway(Tid) then
+      Continue;
+    // An owner held while it was not one is judged on its own now.
+    DropFromRearmHold(Tid, True);
+    // Kept suspended by another party (the program's SuspendThread, a crash
+    // reporter's thread snapshot, a suspend that landed while the thread was
+    // in the kernel delivering its trap): it cannot run its instruction, and
+    // the thread that would resume it may be one the hold suspends. A
+    // SuspendThread / ResumeThread pair reads the count without changing it.
+    var Count := SuspendThread(TH);
+    if Count = DWORD(-1) then
+      Continue;
+    ResumeThread(TH);
+    if RearmHoldSeamsForTests.IgnoreSuspendCount then
+      Count := 0;
+    if Count = 0 then begin
+      FRearmSuspendedOwners.Remove(Tid);
+      Continue;
+    end;
+    if not FRearmSuspendedOwners.ContainsKey(Tid) then begin
+      Inc(FRearmOwnersFoundSuspended);
+      FRearmSuspendedOwners.Add(Tid, True);
+      DapLog(Format('Tid %d owes the re-arm of $%x and is suspended by another party (count %d): ' +
+        'nobody is held for it', [Tid, Owing.Value.VA, Count]));
+    end;
+    ParkRearmOwner(Tid, Owing.Value, 'suspended by another party');
   end;
 end;
 
@@ -2935,38 +3199,97 @@ end;
 // threads running as it did before (FInRemoteCall).
 procedure TWinDebugger.ApplyRearmHold;
 begin
-  if FIsStopped or FPauseRequested or (FInRemoteCall <> 0) or not RearmHoldIsNeeded then begin
+  if FIsStopped or FPauseRequested or (FInRemoteCall <> 0) or not FRearmHoldEnabled then begin
+    ReleaseRearmHold('no hold now');
+    Exit;
+  end;
+  SettleRearmOwners;
+  if not RearmHoldIsNeeded then begin
     ReleaseRearmHold('no thread owes a re-arm that runs');
     Exit;
   end;
-  for var KV in FThreads do begin
-    if KV.Value = 0 then
-      Continue;
-    var Held := FRearmHeldTids.Contains(KV.Key);
-    if RearmOwnerRuns(KV.Key) then begin
-      // It owes a re-arm itself now (a hit queued while others were held):
-      // it runs its instruction like every other owner.
-      if Held then begin
-        ResumeThread(KV.Value);
-        FRearmHeldTids.Remove(KV.Key);
+  // From an empty hold -- every pass of a breakpoint that does not stop --
+  // nothing is looked up. Re-applied over held threads (an event of another
+  // owner, a thread created meanwhile), they are indexed once.
+  var HeldIndex: TDictionary<DWORD, Boolean> := nil;
+  if FRearmHeld.Count > 0 then begin
+    HeldIndex := TDictionary<DWORD, Boolean>.Create(FRearmHeld.Count);
+    for var Held in FRearmHeld do
+      HeldIndex.AddOrSetValue(Held.Tid, True);
+  end;
+  try
+    for var KV in FThreads do begin
+      if KV.Value = 0 then
+        Continue;
+      var Held := (HeldIndex <> nil) and HeldIndex.ContainsKey(KV.Key);
+      if RearmOwnerRuns(KV.Key) then begin
+        // It owes a re-arm itself now (a hit queued while others were held):
+        // it runs its instruction like every other owner.
+        if Held then
+          DropFromRearmHold(KV.Key, True);
+        Continue;
       end;
-      Continue;
+      if Held or (SuspendThread(KV.Value) = DWORD(-1)) then
+        Continue;
+      var Entry: TRearmHeldThread;
+      Entry.Tid    := KV.Key;
+      Entry.Handle := KV.Value;
+      FRearmHeld.Add(Entry);
     end;
-    if (not Held) and (SuspendThread(KV.Value) <> DWORD(-1)) then
-      FRearmHeldTids.Add(KV.Key);
+  finally
+    HeldIndex.Free;
   end;
 end;
 
 procedure TWinDebugger.ReleaseRearmHold(const Why: string);
 begin
-  if FRearmHeldTids.Count = 0 then
+  if FRearmHeld.Count = 0 then
     Exit;
-  for var Tid in FRearmHeldTids do begin
-    var TH := ThreadHandle(Tid);
-    if TH <> 0 then
-      ResumeThread(TH);
+  for var Held in FRearmHeld do
+    ResumeThread(Held.Handle);
+  // Emptied, not cleared: Clear frees the storage, and the next pass would
+  // grow it again from nothing (with a TDictionary that cost 25 to 35 us more
+  // per pass at 64 threads).
+  FRearmHeld.Count := 0;
+end;
+
+procedure TWinDebugger.DropFromRearmHold(Tid: DWORD; Resume: Boolean);
+begin
+  for var I := FRearmHeld.Count - 1 downto 0 do begin
+    if FRearmHeld[I].Tid <> Tid then
+      Continue;
+    if Resume then
+      ResumeThread(FRearmHeld[I].Handle);
+    FRearmHeld.Delete(I);
+    Exit;
   end;
-  FRearmHeldTids.Clear;
+end;
+
+// The hold waits for an owner's single step or run's end, and nothing else
+// runs meanwhile. An owner that cannot run for a reason the continue could not
+// see (suspended after it, blocked in the kernel) would keep every other
+// thread suspended for ever. No debug event for REARM_HOLD_WATCHDOG_MS while
+// threads are held: the owners are given up on until their next event, their
+// byte goes back (an owner that runs later traps on it, and the trap takes it
+// away again without counting a hit), and the hold is released.
+procedure TWinDebugger.CheckRearmHoldWatchdog;
+begin
+  if FRearmHeld.Count = 0 then
+    Exit;
+  if GetTickCount64 - FLastContinueTick < REARM_HOLD_WATCHDOG_MS then
+    Exit;
+  var Owners := '';
+  for var Owing in FPendingRearms.ToArray do begin
+    if not RearmOwnerRuns(Owing.Key) then
+      Continue;
+    FRearmExemptOwners.AddOrSetValue(Owing.Key, True);
+    ParkRearmOwner(Owing.Key, Owing.Value, 'given up on by the hold''s watchdog');
+    Owners := Owners + Format(' %d ($%x)', [Owing.Key, Owing.Value.VA]);
+  end;
+  Inc(FRearmHoldWatchdogReleases);
+  DapLog(Format('Hold watchdog: no debug event for %d ms while %d thread(s) were held for the re-arm of' +
+    '%s; released', [REARM_HOLD_WATCHDOG_MS, FRearmHeld.Count, Owners]));
+  ReleaseRearmHold('watchdog');
 end;
 
 procedure TWinDebugger.RearmOwnersChanged;
@@ -2979,20 +3302,9 @@ end;
 
 procedure TWinDebugger.ParkFrozenRearmOwners;
 begin
-  for var Owing in FPendingRearms.ToArray do begin
-    if not FStepFrozenTids.Contains(Owing.Key) then
-      Continue;
-    // Another owner of the same address runs: the byte stays away for it.
-    var Shared := False;
-    for var Other in FPendingRearms do
-      if (Other.Key <> Owing.Key) and (Other.Value.VA = Owing.Value.VA) and RearmOwnerRuns(Other.Key) then
-        Shared := True;
-    if Shared or (PlantedRecordAt(Owing.Value.VA) >= 0) then
-      Continue;
-    RearmInt3At(Owing.Value.VA);
-    DapLog(Format('Re-arm of $%x owed by tid %d, frozen by a step: planted again until the thread runs',
-      [Owing.Value.VA, Owing.Key]));
-  end;
+  for var Owing in FPendingRearms.ToArray do
+    if FStepFrozenTids.Contains(Owing.Key) then
+      ParkRearmOwner(Owing.Key, Owing.Value, 'frozen by a step');
 end;
 
 function TWinDebugger.ProgramBytesAt(VA: UInt64; out Bytes: TBytes): Integer;
@@ -3092,41 +3404,91 @@ begin
       AbandonRunPast(Run.Key);
 end;
 
-function TWinDebugger.FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64): Boolean;
+function TWinDebugger.OnlyRunPastRecordsAt(VA: UInt64): Boolean;
+begin
+  for var I := 0 to FBreakpoints.Count - 1 do
+    if (FBreakpoints[I].VA = VA) and (not FBreakpoints[I].Refused) and not FBreakpoints[I].RunPast then
+      Exit(False);
+  Result := True;
+end;
+
+function TWinDebugger.SingleStepDecidesStepOf(Tid: DWORD): Boolean;
+begin
+  if StepTargetHitByOtherThread(Tid) then
+    Exit(False);
+  case FStepMode of
+    smInto:  Result := True;
+    smInstr: Result := FInstrStepTrapFlag and (Tid = FInstrStepTid);
+    smOver:  Result := (FStepOverVA = 0) and (FStepResumeVA = 0);
+  else
+    Result := False;
+  end;
+end;
+
+function TWinDebugger.StepTargetLandsAt(BpVA: UInt64; Tid: DWORD): Boolean;
+begin
+  if InstrStepLandedAt(BpVA, Tid) then begin
+    EndInstructionStep;
+    ReportStopped(srStep, BpVA);
+    Exit(True);
+  end;
+  if ExcStepLandedAt(BpVA, Tid) then begin
+    EndExceptionStep;
+    ReportStopped(srStep, BpVA);
+    Exit(True);
+  end;
+  if (FStepMode in [smOver, smOut]) and (FStepOverVA <> 0) and (BpVA = FStepOverVA) and
+     not StepTargetHitByOtherThread(Tid) then begin
+    FStepOverVA := 0;
+    ReportStopped(srStep, BpVA);
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TWinDebugger.FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64; out StepLandsOnRecord: Boolean): Boolean;
 begin
   Result := False;
+  StepLandsOnRecord := False;
   var Tid := Ev.dwThreadId;
   var Run: TRunPast;
   if (not FRunPasts.TryGetValue(Tid, Run)) or (Run.ToVA <> BpVA) then
     Exit;
   FRunPasts.Remove(Tid);
+  // The re-arm of the `rep` completes: the run's own (a breakpoint on the
+  // `rep`), or a step-off of a one-shot whose instruction was itself a `rep`.
   var StepOffOnly := False;
-  if Run.OwesRearm then begin
-    var Pending: TPendingRearm;
-    if FPendingRearms.TryGetValue(Tid, Pending) then begin
+  var Pending: TPendingRearm;
+  if FPendingRearms.TryGetValue(Tid, Pending) and (Pending.VA = Run.FromVA) then begin
+    if Run.OwesRearm then
       StepOffOnly := Pending.StepOffOnly;
-      FPendingRearms.Remove(Tid);
-      RearmInt3At(Pending.VA);
-    end;
+    FPendingRearms.Remove(Tid);
+    RearmInt3At(Pending.VA);
   end;
   DapLog(Format('Run past the rep instruction at $%x ended at $%x on tid %d', [Run.FromVA, BpVA, Tid]));
-  // The hit belongs to the record that sat at the address already.
-  if not Run.OwnOneShot then
-    Exit;
-  if HandOverRunPastOneShot(BpVA) then begin
-    // Another thread's run ends here too and relies on the record: it stays,
-    // and this thread steps over its byte as over any breakpoint's (the byte
-    // goes back after its next instruction).
-    SuspendInt3At(BpVA);
-    ArmPendingRearm(Tid, BpVA, False);
-  end else begin
+  // Another thread's run ends here too and relies on the run one-shot there:
+  // it stays. Otherwise the run one-shots at the address go.
+  var OthersRelyOnIt := HandOverRunPastOneShot(BpVA);
+  if not OthersRelyOnIt then
     for var I := FBreakpoints.Count - 1 downto 0 do
       if FBreakpoints[I].RunPast and (FBreakpoints[I].VA = BpVA) then
         DeleteBreakpointRecord(I);
-    // A record added at the address since (a breakpoint set at a stop
-    // meanwhile) takes the hit as usual.
-    if FindBreakpointByVA(BpVA) >= 0 then
-      Exit;
+  // Somebody else's record sits at the address (a user breakpoint, a step's
+  // one-shot, one added at a stop meanwhile): it takes the hit. When the run's
+  // end is also the landing of the step in flight on this thread, the hit is
+  // that landing (finding a breakpoint that does not stop there, the host was
+  // asked, the hit continued, and the re-arm's single step was judged one
+  // instruction late).
+  if not OnlyRunPastRecordsAt(BpVA) then begin
+    StepLandsOnRecord := (not StepOffOnly) and SingleStepDecidesStepOf(Tid);
+    Exit;
+  end;
+  if OthersRelyOnIt then begin
+    // This thread steps over the byte as over any breakpoint's (the byte goes
+    // back after its next instruction); the other runs wait meanwhile
+    // (RunPastEndIsAway).
+    SuspendInt3At(BpVA);
+    ArmPendingRearm(Tid, BpVA, False);
   end;
   SetRIP(Tid, BpVA);
   FStoppedTid := Tid;
@@ -3135,10 +3497,58 @@ begin
     ContinueEvent(Ev.dwProcessId, Tid, DBG_CONTINUE);
     Exit;
   end;
+  // A step whose own target is this address planted nothing there, the run's
+  // one-shot being there first: the step lands here. Judged as a single step
+  // instead, an instruction step (a one-shot plan) continued, and the program
+  // ran on.
+  if StepTargetLandsAt(BpVA, Tid) then
+    Exit;
   // The landing of the single step that would have completed the instruction.
   var Landing := Ev;
   Landing.Exception.ExceptionRecord.ExceptionAddress := Pointer(BpVA);
   JudgeSingleStepLanding(Landing, BpVA);
+end;
+
+function TWinDebugger.FinishRunPastInCall(const Ev: TDebugEvent; HitVA: UInt64;
+  PendingSkips: TDictionary<DWORD, UInt64>; CallerHadRun: Boolean): Boolean;
+begin
+  Result := False;
+  var Tid := Ev.dwThreadId;
+  var Run: TRunPast;
+  if (FRunPasts.Count = 0) or (not FRunPasts.TryGetValue(Tid, Run)) or (Run.ToVA <> HitVA) then
+    Exit;
+  // The calling thread's run from before the call belongs to its context,
+  // which comes back when the call ends.
+  if (Tid = FStoppedTid) and CallerHadRun then
+    Exit;
+  if RearmHoldSeamsForTests.LeaveRunEndsInCalls then
+    Exit;
+  FRunPasts.Remove(Tid);
+  var Pending: TPendingRearm;
+  if FPendingRearms.TryGetValue(Tid, Pending) and (Pending.VA = Run.FromVA) then begin
+    FPendingRearms.Remove(Tid);
+    RearmInt3At(Pending.VA);
+  end;
+  var SkipVA: UInt64;
+  if PendingSkips.TryGetValue(Tid, SkipVA) and (SkipVA = Run.FromVA) then begin
+    PendingSkips.Remove(Tid);
+    RearmInt3At(SkipVA);
+  end;
+  Inc(FRunPastsFinishedInCalls);
+  DapLog(Format('RunMethodCall: run past the rep instruction at $%x ended at $%x on tid %d',
+    [Run.FromVA, HitVA, Tid]));
+  // The run one-shots at the address go, unless another run ends there too.
+  if not HandOverRunPastOneShot(HitVA) then
+    for var I := FBreakpoints.Count - 1 downto 0 do
+      if FBreakpoints[I].RunPast and (FBreakpoints[I].VA = HitVA) then
+        DeleteBreakpointRecord(I);
+  // A record still planted there (a breakpoint, another run's one-shot) is the
+  // pump's to skip, as any other.
+  if PlantedRecordAt(HitVA) >= 0 then
+    Exit;
+  SetRIP(Tid, HitVA);
+  ContinueEvent(Ev.dwProcessId, Tid, DBG_CONTINUE);
+  Result := True;
 end;
 
 procedure TWinDebugger.KeepSingleStepping(Tid: DWORD; PcVA: UInt64);
@@ -3797,6 +4207,41 @@ end;
 function TWinDebugger.EventsContinuedAfterAFailedHandler: Integer;
 begin
   Result := FEventsContinuedAfterAFailedHandler;
+end;
+
+procedure TWinDebugger.SetBreakpointThreadHold(Enabled: Boolean);
+begin
+  FRearmHoldEnabled := Enabled;
+  if Enabled then
+    DapLog('Breakpoint thread hold: on (other threads wait while one steps over a breakpoint''s instruction)')
+  else
+    DapLog('Breakpoint thread hold: OFF (other threads run while one steps over a breakpoint''s instruction, ' +
+      'and can pass that breakpoint unseen)');
+end;
+
+function TWinDebugger.BreakpointThreadHold: Boolean;
+begin
+  Result := FRearmHoldEnabled;
+end;
+
+function TWinDebugger.HoldWatchdogReleases: Integer;
+begin
+  Result := FRearmHoldWatchdogReleases;
+end;
+
+function TWinDebugger.StaleRearmOwnersCompleted: Integer;
+begin
+  Result := FStaleRearmOwnersCompleted;
+end;
+
+function TWinDebugger.RearmOwnersFoundSuspended: Integer;
+begin
+  Result := FRearmOwnersFoundSuspended;
+end;
+
+function TWinDebugger.RunPastsFinishedInCalls: Integer;
+begin
+  Result := FRunPastsFinishedInCalls;
 end;
 
 // Not every line record is code. On a 32-bit image the record of a unit's final
@@ -6751,6 +7196,7 @@ end;
 
 procedure TWinDebugger.NoteEventInHand(const Ev: TDebugEvent);
 begin
+  FRearmArmedInEventTid := 0;
   FEventInHand := Default(TEventInHand);
   FEventInHand.Pending   := True;
   FEventInHand.ProcessId := Ev.dwProcessId;
@@ -6772,8 +7218,10 @@ function TWinDebugger.ContinueEvent(ProcessId, ThreadId, Status: DWORD): Boolean
 begin
   // Every continue: no event is released into a process where a thread that
   // owes a re-arm runs and the others are not held (ApplyRearmHold).
-  if (FPendingRearms.Count > 0) or (FRearmHeldTids.Count > 0) then
+  if (FPendingRearms.Count > 0) or (FRearmHeld.Count > 0) then
     RearmOwnersChanged;
+  // The hold's watchdog measures the silence from here.
+  FLastContinueTick := GetTickCount64;
   Result := Winapi.Windows.ContinueDebugEvent(ProcessId, ThreadId, Status);
   // Only a continue Windows accepted releases the event: one made under
   // another thread's id fails and leaves it outstanding.
@@ -6904,6 +7352,10 @@ function TWinDebugger.ContinueTheEventInHandSafely(const Failure: string): Boole
     ThawStepFrozenThreads;
     EndInstructionStep;
     EndExceptionStep;
+    // A run past a `rep` the step was making ends with it: left behind, its
+    // one-shot stayed planted, and the thread's next pass through the address
+    // was judged as the landing of a step that no longer existed.
+    AbandonStepRunPasts;
     FStepResumeVA   := 0;
     FStepResumeSP   := 0;
     FStepRaiseArmed := False;
@@ -7220,7 +7672,8 @@ begin
     if FStepFrozenTids[I] = Ev.dwThreadId then
       FStepFrozenTids.Delete(I);
   // And from the hold, for the same reason.
-  FRearmHeldTids.Remove(Ev.dwThreadId);
+  DropFromRearmHold(Ev.dwThreadId, False);
+  FRearmSuspendedOwners.Remove(Ev.dwThreadId);
   // If the thread being stepped exits mid-step, its single-step can never land;
   // thaw everyone so the process is not left with all other threads frozen and
   // nothing runnable (deadlock), and drop the now-orphaned step mode.
@@ -7249,7 +7702,9 @@ begin
   FStepFrozenTids.Clear;
   FStepFreezeActive := False;
   FStepTid          := 0;
-  FRearmHeldTids.Clear;
+  FRearmHeld.Clear;
+  FRearmSuspendedOwners.Clear;
+  FRearmExemptOwners.Clear;
   FPendingRearms.Clear;
   FRunPasts.Clear;
   DiscardSyntheticCallLeftovers;
@@ -8118,7 +8573,8 @@ begin
       // The end of the thread's run past a `rep` instruction: the re-arm it
       // owed completes, and the landing is judged -- or, when a record already
       // sat at the address, that record takes the hit below.
-      if (FRunPasts.Count > 0) and FinishRunPastAt(Ev, BpVA) then
+      var RunStepLanded := False;
+      if (FRunPasts.Count > 0) and FinishRunPastAt(Ev, BpVA, RunStepLanded) then
         Exit;
 
       BpIdx := FindBreakpointByVA(BpVA);
@@ -8172,14 +8628,16 @@ begin
       if BP.IsOneShot then begin
         FBreakpoints.Delete(BpIdx);
         // The one-shot of another thread's run past a `rep` (its own thread's
-        // hit ended the run above): stepped off, and planted again for it.
+        // hit ended the run above): stepped off, and planted again for it. The
+        // single step decides nothing -- unless this thread is single-stepping
+        // a step of its own, whose next instruction it is.
         if BP.RunPast then begin
           var Again := Default(TBreakpointRec);
           Again.VA        := BpVA;
           Again.IsOneShot := True;
           Again.RunPast   := True;
           FBreakpoints.Add(Again);
-          ArmPendingRearm(Ev.dwThreadId, BpVA, True);
+          ArmPendingRearm(Ev.dwThreadId, BpVA, not SingleStepDecidesStepOf(Ev.dwThreadId));
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
@@ -8300,6 +8758,19 @@ begin
         // breakpoint sits on that very address.
         if FRelocationWatch.ContainsKey(BpVA) then
           ModuleReachedItsEntryPoint(BpVA);
+        // The end of this thread's run past a `rep` for the step in flight
+        // (FinishRunPastAt): the breakpoint sits on the instruction after the
+        // `rep`, and the step lands here as its single step would have, before
+        // the breakpoint's instruction runs. Not put to the host, like any
+        // step that lands on a breakpoint. Asked, a logpoint or a false
+        // condition continued the hit, and the re-arm's single step was judged
+        // one instruction late.
+        if RunStepLanded then begin
+          var Landing := Ev;
+          Landing.Exception.ExceptionRecord.ExceptionAddress := Pointer(BpVA);
+          JudgeSingleStepLanding(Landing, BpVA);
+          Exit;
+        end;
         // A persistent breakpoint already occupied an instruction step's resume
         // address, so PlantStepBp left it alone and the hit arrives here instead
         // of on the one-shot path. Same landing, same guards.
@@ -8918,9 +9389,14 @@ begin
     // A running console debuggee blocks in WriteFile once its pipe is full.
     DrainDebuggeeStdio;
     CheckStepIsolation;
+    CheckRearmHoldWatchdog;
     Exit;
   end;
   NoteEventInHand(Ev);
+  // An owner the hold's watchdog gave up on is held for again from its next
+  // event on.
+  if FRearmExemptOwners.Count > 0 then
+    FRearmExemptOwners.Remove(Ev.dwThreadId);
   // What the debuggee wrote before this event is reported ahead of it.
   DrainDebuggeeStdio;
   if Assigned(DebugEventHookForTests) then
@@ -10561,11 +11037,29 @@ begin
   if not PrepareSyntheticCall(TH, FuncVA, ArgValues, ArgKinds, SavedCtx) then
     Exit;
 
-  ContinueEvent(FProcessId, FStoppedTid, DBG_CONTINUE);
-  // Planted breakpoints being skipped inside the injected call:
-  // tid -> BP VA whose INT3 is temporarily removed while its real
-  // instruction single-steps.
+  // In a call before the stop's event is continued: that continue must find
+  // the call in flight, or the hold (ApplyRearmHold) suspends every other
+  // thread for as long as the call runs -- the calling thread owes a re-arm
+  // when a condition calls a function at a breakpoint hit, and a function
+  // waiting on another thread then waited until the watchdog below gave up.
+  AtomicExchange(FAbortRemoteCall, 0);
+  AtomicExchange(FInRemoteCall, 1);
+  // The event the stop holds is the event thread's (ResumeTid): at a pause or
+  // an attach stop that is the break-in thread, not the reported one. A
+  // continue under the reported thread's id failed, the event stayed
+  // outstanding, the whole process stayed frozen, and the call was abandoned by
+  // its watchdog -- every call at a pause. From the call's trap on, the event
+  // held is the calling thread's own (ContinueAsIs).
+  ReleasePendingEvent(DBG_CONTINUE);
+  // Planted breakpoints the CALLING thread is skipping inside the injected
+  // call: tid -> BP VA whose INT3 is temporarily removed while its real
+  // instruction single-steps. Another thread steps off a breakpoint through a
+  // pending re-arm, as in the main loop (it may still be stepping when the
+  // call ends).
   var PendingSkips := TDictionary<DWORD, UInt64>.Create;
+  // The calling thread was running past a `rep` before the call (a stop in
+  // the middle of it): that run is its context's, and the call leaves it alone.
+  var CallerHadRun := FRunPasts.ContainsKey(FStoppedTid);
   // Cancellation + watchdog: the injected call may never return to our trap (a
   // getter that blocks on a wait, spins, or enters a message loop). Pump with a
   // short timeout instead of INFINITE; on a user abort request (a control
@@ -10579,8 +11073,6 @@ begin
   // here, together, so the policy is one place to read rather than
   // milliseconds scattered through the layers that request a call.
   const REMOTE_CALL_AUTO_TIMEOUT_MS = 400;
-  AtomicExchange(FAbortRemoteCall, 0);
-  AtomicExchange(FInRemoteCall, 1);
   var CallDeadline := GetTickCount64 + UInt64(REMOTE_CALL_TIMEOUT_MS);
   if FAutoCallDepth > 0 then begin
     // Whichever runs out first: this call's own reduced budget, or what is left
@@ -10630,6 +11122,8 @@ begin
       end;
       // The event in hand is this one now (the stop's own was continued above).
       NoteEventInHand(Ev);
+      if FRearmExemptOwners.Count > 0 then
+        FRearmExemptOwners.Remove(Ev.dwThreadId);
       // Nothing leaves the handling of one event (RecoverFromAFailedCallEvent).
       try
         if Assigned(DebugEventHookForTests) then
@@ -10672,6 +11166,15 @@ begin
         if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
            IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
           var HitVA := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+          // The end of a thread's run past a `rep` (the rest of a breakpoint's
+          // re-arm, released by the call). Skipped as a planted breakpoint, the
+          // run never ended: its re-arm stayed owed, the `rep`'s byte stayed
+          // away, and the hold then suspended every other thread at every
+          // continue while that thread ran free.
+          var RunEndsHere := (FRunPasts.Count > 0) and FRunPasts.ContainsKey(Ev.dwThreadId) and
+            (FRunPasts[Ev.dwThreadId].ToVA = HitVA);
+          if RunEndsHere and FinishRunPastInCall(Ev, HitVA, PendingSkips, CallerHadRun) then
+            Continue;
           // "Ours" is not only an address whose $CC is in place now. Two threads
           // can execute the same $CC almost together: the first one's stop is
           // reported and the address suspended, and the second one's event is
@@ -10686,10 +11189,30 @@ begin
           if (PlantedRecordAt(HitVA) >= 0) or StaleHit then begin
             SuspendInt3At(HitVA);
             SetRIP(Ev.dwThreadId, HitVA);
-            SetTrapFlag(Ev.dwThreadId, True);
-            PendingSkips.AddOrSetValue(Ev.dwThreadId, HitVA);
             DapLog(Format('RunMethodCall: skipping planted BP at $%x (tid=%d)',
               [HitVA, Ev.dwThreadId]));
+            // The old way for the calling thread, whose context goes back
+            // when the call ends, and for a run's end the seam leaves alone.
+            if (Ev.dwThreadId = FStoppedTid) or
+               (RunEndsHere and RearmHoldSeamsForTests.LeaveRunEndsInCalls) then begin
+              SetTrapFlag(Ev.dwThreadId, True);
+              PendingSkips.AddOrSetValue(Ev.dwThreadId, HitVA);
+              ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+              Continue;
+            end;
+            // Another thread steps off it through a pending re-arm, which
+            // decides nothing and counts no hit, as in the main loop: its
+            // single step may arrive here or after the call, and a `rep`
+            // there is run past as one instruction. A re-arm it owed another
+            // address is complete: a thread executes one instruction between
+            // two traps, so it has left that instruction behind.
+            var Owed: TPendingRearm;
+            if FPendingRearms.TryGetValue(Ev.dwThreadId, Owed) and (Owed.VA <> HitVA) then
+              CompletePendingRearm(Ev.dwThreadId, True, 'it trapped elsewhere inside a synthetic call');
+            if FPendingRearms.ContainsKey(Ev.dwThreadId) then
+              SetTrapFlag(Ev.dwThreadId, True)
+            else
+              ArmPendingRearm(Ev.dwThreadId, HitVA, True);
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Continue;
           end;
@@ -10738,29 +11261,51 @@ begin
         // INT3 so the breakpoint keeps working for normal execution.
         if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
            IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode) then begin
+          var StepVA := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
           var SkipVA: UInt64;
           if PendingSkips.TryGetValue(Ev.dwThreadId, SkipVA) then begin
-            PendingSkips.Remove(Ev.dwThreadId);
             SetTrapFlag(Ev.dwThreadId, False);
+            // A `rep` under the breakpoint: the single step retired one
+            // iteration. The thread runs on to the instruction after it, the
+            // byte still away (FinishRunPastInCall puts it back there).
+            var RepLength := 0;
+            if (StepVA = SkipVA) and not ((Ev.dwThreadId = FStoppedTid) and CallerHadRun) then
+              RepLength := RepStringLengthAt(SkipVA);
+            if RepLength > 0 then begin
+              {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+              StartRunPast(Ev.dwThreadId, SkipVA, SkipVA + UInt64(RepLength), False);
+              {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+              ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+              Continue;
+            end;
+            PendingSkips.Remove(Ev.dwThreadId);
             RearmInt3At(SkipVA);
-            // The same step also settles a re-arm this thread owed that address
-            // from before the call.
-            var Owed: TPendingRearm;
-            if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.TryGetValue(Ev.dwThreadId, Owed) and
-               (Owed.VA = SkipVA) then
-              FPendingRearms.Remove(Ev.dwThreadId);
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Continue;
           end;
           // The single step of ANOTHER thread's pending re-arm (a logpoint it hit
-          // just before the stop this call is made at). The main loop is not
-          // running to see it, and swallowing it here left that address without
-          // its $CC for good. The calling thread's own entry is not touched: its
-          // trap flag is part of the context saved above and comes back with it.
+          // just before the stop this call is made at, a breakpoint it met
+          // during the call). The main loop is not running to see it, and
+          // swallowing it here left that address without its $CC for good. The
+          // calling thread's own entry is not touched: its trap flag is part of
+          // the context saved above and comes back with it.
           if (Ev.dwThreadId <> FStoppedTid) and FPendingRearms.ContainsKey(Ev.dwThreadId) then begin
             var Other := FPendingRearms[Ev.dwThreadId];
-            FPendingRearms.Remove(Ev.dwThreadId);
             SetTrapFlag(Ev.dwThreadId, False);
+            // A `rep` under the breakpoint, as in the main loop: planted again
+            // here, the byte stopped the thread on every iteration, one event
+            // each, for as long as the call ran.
+            var RepLength := 0;
+            if StepVA = Other.VA then
+              RepLength := RepStringLengthAt(StepVA);
+            if RepLength > 0 then begin
+              {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+              StartRunPast(Ev.dwThreadId, StepVA, StepVA + UInt64(RepLength), True);
+              {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+              ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+              Continue;
+            end;
+            FPendingRearms.Remove(Ev.dwThreadId);
             RearmInt3At(Other.VA);
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Continue;
@@ -10858,6 +11403,12 @@ begin
         if Ev.dwDebugEventCode = CREATE_THREAD_DEBUG_EVENT then
           FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread)
         else if Ev.dwDebugEventCode = EXIT_THREAD_DEBUG_EVENT then begin
+          // Out of the hold's set before its handle is closed, and the re-arm
+          // it owed (a breakpoint it stepped off during the call) completes.
+          DropFromRearmHold(Ev.dwThreadId, False);
+          FRearmExemptOwners.Remove(Ev.dwThreadId);
+          if Ev.dwThreadId <> FStoppedTid then
+            CompletePendingRearm(Ev.dwThreadId, False, 'the thread exited during a synthetic call');
           var DeadTH: THandle;
           if FThreads.TryGetValue(Ev.dwThreadId, DeadTH) then begin
             CloseHandle(DeadTH);
@@ -10902,6 +11453,10 @@ begin
     for var KV in PendingSkips do
       RearmInt3At(KV.Value);
     PendingSkips.Free;
+    // A run past a `rep` the calling thread started inside the call ends with
+    // it: its context goes back to the stop.
+    if (not CallerHadRun) and FRunPasts.ContainsKey(FStoppedTid) then
+      AbandonRunPast(FStoppedTid);
     // A module this call loaded has finished loading only if the call
     // returned: a call cut short can have left the loader half-way.
     for var I := 0 to FModuleEventsSeenInCall.Count - 1 do begin
@@ -11223,6 +11778,8 @@ begin
     // detached program; a run past a `rep` ends (its one-shot goes back with
     // every other byte below).
     ReleaseRearmHold('detach');
+    FRearmSuspendedOwners.Clear;
+    FRearmExemptOwners.Clear;
     FRunPasts.Clear;
     if FWatchArmedSlots <> 0 then
       for var Slot := 0 to 3 do

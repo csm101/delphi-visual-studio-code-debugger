@@ -166,6 +166,19 @@ tool descriptions do not repeat it.
   unowned object; `0` never releases, `"none"` never freezes; each release is
   reported by `get_debugger_output`). The same two arguments exist on
   `launch_project`, `attach_to_process` and `attach_to_project`.
+  `holdThreadsAtBreakpoints` (boolean, default `true`, on every launch and
+  attach tool, `*_from_config` and `profile_run` included; a tool argument
+  only, never read from a `launch.json`): while one thread executes the
+  instruction under a breakpoint -- the breakpoint's byte is away for that one
+  instruction: a logpoint, a false condition, a hit count not reached, a resume
+  from the breakpoint -- every other thread is suspended, so none of them passes
+  the breakpoint unseen. `false` lets the other threads run: about 1 us cheaper
+  per other thread and pass of a breakpoint that does not stop (the difference
+  that matters with hundreds of threads and a breakpoint hit thousands of times),
+  at the price of hits missed while the byte is away. The same attribute exists
+  in the extension's launch and attach configurations
+  (`DAP_DEBUGGER_ARCHITECTURE.md`, "The other threads are held while the byte
+  is away").
 - `launch_from_config` — launch from an existing VS Code `launch.json` or
   `.code-workspace` (the same file the DAP debugger uses; a workspace keeps its
   configurations under `launch`), so you need not restate program / map / rsm /

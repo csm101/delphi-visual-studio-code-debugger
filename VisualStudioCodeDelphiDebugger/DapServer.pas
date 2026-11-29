@@ -2224,6 +2224,7 @@ begin
   Opts.ExceptionFiltersSet := FExceptionFiltersSet;
   Opts.DelphiClassFilter   := FDelphiClassFilter;
   Opts.StepIsolationSet    := StepIsolationFromArgs(Args, Opts.StepIsolationReleaseMs);
+  Opts.BreakpointThreadHoldOff := not Args.GetValue<Boolean>('holdThreadsAtBreakpoints', True);
 
   try
     FSession.Attach(Pid, KillOnDetach, Opts);
@@ -2321,6 +2322,7 @@ begin
   Opts.ExceptionFiltersSet := FExceptionFiltersSet;
   Opts.DelphiClassFilter   := FDelphiClassFilter;
   Opts.StepIsolationSet    := StepIsolationFromArgs(Args, Opts.StepIsolationReleaseMs);
+  Opts.BreakpointThreadHoldOff := not Args.GetValue<Boolean>('holdThreadsAtBreakpoints', True);
 
   DapLog('Launching via session');
   try

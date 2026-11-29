@@ -128,6 +128,13 @@ const
     'plausible and the memory is readable; otherwise the default applies and the marker ' +
     'says "length not trusted".';
 
+  // The hold of the other threads, on every launch and attach tool.
+  HOLD_THREADS_DESC =
+    'Default true: while one thread executes the instruction under a breakpoint (its byte away ' +
+    'for that instruction), every other thread is suspended so none passes the breakpoint unseen. ' +
+    'false lets them run: about 1 us cheaper per thread and pass of a breakpoint that does not ' +
+    'stop, at the price of missed hits.';
+
   // For the tools that return many values at once.
   LIST_STRING_LIMIT_NOTE =
     ' Strings in this result are cut at 4096 characters (marker "' + #$2026 + '(N chars total)"); ' +
@@ -200,6 +207,7 @@ begin
      Prop('workspaceFolder', 'string', 'Base for resolving ${workspaceFolder} in the paths above.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC),
      ArrayProp('exceptionFilters', 'Which exceptions break: any of "delphi" (first-chance Delphi raises), "av" (access violations), "all" (every first-chance), "unhandled" (second-chance). Omit for the default [delphi, av, unhandled]. Pass ["unhandled"] to stop breaking on first-chance exceptions in a noisy app while still stopping on a crash; [] disables EVERY exception stop, unhandled included, so a crash ends the process without stopping.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Comma/semicolon-separated class names to narrow the "delphi" filter (e.g. "EAccessViolation, EConvertError"). Empty = all Delphi raises.'),
      Prop('stopAtEntry', 'boolean', 'Stop at the program entry point instead of running to the first breakpoint.')])));
@@ -213,7 +221,8 @@ begin
      Prop('configName', 'string', 'Which configuration ("name") to use. Defaults to the first of type "delphi" / "delphi-win64".'),
      Prop('workspaceFolder', 'string', 'Base for ${workspaceFolder}. Defaults to the folder holding .vscode for a launch.json, or to the first folder of a .code-workspace.'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
-     Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.')])));
+     Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC)])));
 
   Result.Add(MakeTool('attach_to_process',
     'Attach the debugger to an already-running process, selected by processId or by ' +
@@ -232,6 +241,7 @@ begin
      Prop('workspaceFolder', 'string', 'Base for resolving ${workspaceFolder} in the paths above.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
      Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')], True)));
@@ -252,6 +262,7 @@ begin
      Prop('stopAtEntry', 'boolean', 'Accepted for compatibility; the launch always stops at entry.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.')])));
 
@@ -270,6 +281,7 @@ begin
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC),
      Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')], True)));
 
   Result.Add(MakeTool('attach_from_config',
@@ -282,6 +294,7 @@ begin
      Prop('workspaceFolder', 'string', 'Base for ${workspaceFolder}. Defaults to the folder holding .vscode for a launch.json, or to the first folder of a .code-workspace.'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
+     Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC),
      Prop('killOnDetach', 'boolean', 'Terminate the target on session end; default false.')], True)));
 
   Result.Add(MakeTool('set_step_isolation_release',
