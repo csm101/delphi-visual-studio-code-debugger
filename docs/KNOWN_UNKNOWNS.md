@@ -2009,6 +2009,16 @@ of these is fixed.
   whether such a row should be skipped instead is open. An unchecked build
   (the DevTools) wraps silently.
 
+## Step into from a breakpoint does not judge where the re-arm step lands — OPEN
+
+Found 2026-11-29 (profiler plan, increment 10); a defect of the released
+engine, recorded in `TRAPS.md`, not fixed because fixing it changes
+behaviour without probes. When a step into starts on an address that holds a
+breakpoint, the re-arm single step executes the first instruction, and where
+it lands is not judged as a step landing: from a line of one instruction the
+step skips the next line; on x86, from a line that starts with a call, it
+lands one call level too deep.
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:

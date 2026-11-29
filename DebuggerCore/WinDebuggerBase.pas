@@ -20,6 +20,8 @@ uses
   ZydisDisassembler,   // the only backend today; reached ONLY through the seam
   X86Decode,   // TCallSiteAnswer: the call-site verdict seam (x86 supplies it)
   CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
+  CountingProbeForms,  // ICountingPatchTarget: the counting forms of a line probe
+  CountingPatches,     // TCountingPatchTable: their sites and trampolines
   SampleWalk;          // IStackSampleTarget: what a stack sampler needs from the engine
 
 type
@@ -177,7 +179,7 @@ type
   TDebugEventHookForTests = reference to procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean);
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
-    IStackSampleTarget, IAttachStopTarget, IEventLoopStats)
+    ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -470,6 +472,19 @@ type
     // (CodePatchMap.pas): the one-shot probes of a collection. Empty, and one
     // integer comparison per breakpoint event, until something arms a probe.
     FPatchMap:           TCodePatchMap;
+    // The counting probes (CountingPatches.pas): sites, trampolines, counters.
+    // Inactive, and one comparison per event that consults it, until a
+    // counting probe is installed.
+    FCounting:           TCountingPatchTable;
+    // Whether the call form may be used in this process: 0 not asked yet, 1
+    // yes, 2 no (hardware shadow stacks are on).
+    FCallFormAllowed:    Integer;
+    // A breakpoint's re-arm single step that ran a counting patch: the thread
+    // and the site. The landing of that step -- the program's first place
+    // after the site's instruction -- is treated as the re-arm branch treats a
+    // landing without probes (see StepOnThroughTrampoline). 0 = none.
+    FRearmThroughTid:    DWORD;
+    FRearmThroughSite:   UInt64;
     // Modules loaded and unloaded while a synthetic call ran, in order: handled
     // in full (session included) at the next turn of the main loop.
     FModuleEventsSeenInCall: TList<TModuleEventSeenInCall>;
@@ -516,6 +531,24 @@ type
     // In a buffer read raw from the target, puts the program's bytes where a
     // breakpoint is planted or a patch is armed.
     procedure OverlayProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt);
+    // The ways the counting probes reach the target, and what the live process
+    // says about the moment of a write (CountingPatches.pas).
+    function  CountingMemoryAccess: TCountingMemory;
+    function  CountingLiveState: TCountingLiveState;
+    function  AllocNear(Pivot, Lo, Hi: UInt64; Size: NativeUInt; out Base: UInt64): Boolean;
+    function  CallFormAllowed: Boolean;
+    // Takes one counting site away, with the threads held when the process
+    // runs; Why goes to the log.
+    function  WithdrawCountingSite(SiteVA: UInt64; const Why: string): Boolean;
+    // A first-chance fault in a trampoline: the site goes back and the thread
+    // is put where the program expects it; True when the event was continued.
+    function  RedirectTrampolineFault(const Ev: TDebugEvent): Boolean;
+    // A single step that landed in a trampoline while a step owns the thread:
+    // stepped on, nothing else; True when the event was continued.
+    function  StepOnThroughTrampoline(const Ev: TDebugEvent; FromRearm: Boolean = False): Boolean;
+    // The landing owed to a re-arm that ran a counting patch: True when the
+    // event was continued as the re-arm branch continues a step into.
+    function  LandingOfARearmThroughATrampoline(const Ev: TDebugEvent): Boolean;
     // A breakpoint event: True when it was a probe's and has been dealt with
     // completely (recorded or recognised as late, thread rewound and resumed).
     function  ConsumeCodePatchTrap(const Ev: TDebugEvent): Boolean;
@@ -539,6 +572,9 @@ type
     // about: a breakpoint record (planted or not, refused ones excepted) or an
     // entry of the patch map (armed or a tombstone).
     function  HeldAByteOfOurs(VA: UInt64): Boolean;
+    // The same for the addresses that held a $CC of ours only (a breakpoint
+    // record, a one-shot probe): the bytes a trap can have come from.
+    function  HeldAnInt3OfOurs(VA: UInt64): Boolean;
     // PlantInt3: a record holds the $CC at VA from now on.
     procedure RememberBreakpointByte(VA: UInt64);
     // The mapping at [Base, Base + Size) is going: its tombstones with it.
@@ -755,6 +791,14 @@ type
     // architecture-specific and stay outside.
     function  ReadThreadRegisters(TID: DWORD; out Regs: TRegisterSnapshot): Boolean; virtual;
     function  SetThreadPc(TID: DWORD; VA: UInt64): Boolean; virtual;
+    // The program counter and the stack pointer together (a fault sent back
+    // out of a trampoline).
+    function  SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean; virtual;
+    // A thread that stands in the trampoline of a counting probe: its program
+    // counter and stack pointer as the program's, for a stack walk's seed
+    // (CountingPatches.TCountingPatchTable.MapAddress). False and unchanged
+    // anywhere else.
+    function  MapOutOfTrampoline(var Pc, Sp: UInt64): Boolean;
     function  SetThreadTrapFlag(TID: DWORD; Enable: Boolean): Boolean; virtual;
     // The debug registers are a FOURTH role behind the same funnel, for the same
     // reason as the other three: a caller that wants "arm slot 2 for a 4-byte
@@ -1296,6 +1340,24 @@ type
     function  ParkedProbes(ModuleBase: UInt64): TArray<Cardinal>;
     /// <summary>ICodePatchTarget: the map's counters.</summary>
     function  CodePatchStats: TCodePatchStats;
+    // ICountingPatchTarget (CountingProbeForms.pas; see the interface for the
+    // contracts).
+    /// <summary>ICountingPatchTarget: installs a counting probe for each plan
+    /// of a request.</summary>
+    function  ArmCountingProbes(const Request: TCountingArmRequest; out Outcome: TCountingArmOutcome;
+                out Refusal: string): Boolean;
+    /// <summary>ICountingPatchTarget: takes the counting probes of a module
+    /// away (0: every module).</summary>
+    function  DisarmCountingProbes(ModuleBase: UInt64): TCountingDisarmOutcome;
+    /// <summary>ICountingPatchTarget: the counts kept under a result key.</summary>
+    function  CountingProbeCounts(const ResultKey: string): TArray<TCountingProbeCount>;
+    /// <summary>ICountingPatchTarget: the counting sites of a module.</summary>
+    function  CountingProbeSites(ModuleBase: UInt64): TArray<TCountingSiteInfo>;
+    /// <summary>ICountingPatchTarget: a trampoline address, or one inside the
+    /// bytes a patch wrote, as the program's address.</summary>
+    function  MapPatchedAddress(VA: UInt64; out OriginalVA: UInt64; out StackAdjust: Integer): Boolean;
+    /// <summary>ICountingPatchTarget: counters.</summary>
+    function  CountingPatchStats: TCountingPatchStats;
     // IStackSampleTarget (SampleWalk.pas). All of it runs on the thread that
     // pumps the debug events; the handles it returns can be used elsewhere.
     /// <summary>IStackSampleTarget: the process handle, 0 without a live
@@ -1365,6 +1427,7 @@ uses
   System.StrUtils,        // ContainsText, for the language-handler name check
   System.Generics.Defaults,
   System.SyncObjs,        // TCriticalSection, for the wait-chain probe
+  System.Math,            // Min, Max, for the search of memory near a module
   DebugSessionTypes;      // DEFAULT_STEP_ISOLATION_RELEASE_MS
 
 // ---- Wait Chain Traversal (advapi32, Vista+) --------------------------------
@@ -1772,6 +1835,7 @@ begin
   FStringArenas  := TList<UInt64>.Create;
   FFinalizerCache := TDictionary<string, UInt64>.Create;
   FPatchMap := TCodePatchMap.Create(PatchMemoryAccess);
+  FCounting := TCountingPatchTable.Create(CountingMemoryAccess);
   FForeignInt3Noticed := TList<UInt64>.Create;
   FInt3Tombstones := TDictionary<UInt64, Boolean>.Create;
   FModuleEventsSeenInCall := TList<TModuleEventSeenInCall>.Create;
@@ -1816,6 +1880,7 @@ begin
   FForeignInt3Noticed.Free;
   FInt3Tombstones.Free;
   FModuleEventsSeenInCall.Free;
+  FCounting.Free;
   FPatchMap.Free;
   DeleteCriticalSection(FQueueLock);
   inherited;
@@ -2510,6 +2575,11 @@ begin
       Continue;
     PByte(NativeUInt(Buf) + NativeUInt(BP.VA - VA))^ := BP.OrigByte;
   end;
+  // The counting spans last: a breakpoint on a counting site saved the
+  // patch's first byte, so only now is every span the patch as written, and
+  // its bytes become the program's.
+  if FCounting.Active then
+    FCounting.Overlay(VA, Buf, Size);
 end;
 
 function TWinDebugger.ReadCodeExact(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
@@ -3181,6 +3251,13 @@ procedure TWinDebugger.PlantInt3(var BP: TBreakpointRec);
 begin
   if BP.IsPlanted then
     Exit;
+  // A breakpoint inside the span of a counting site (not on its first byte)
+  // would never be executed: the thread jumps away at the site. The site goes
+  // back first. On the site itself the breakpoint saves the patch's first
+  // byte (ReadByte below), and its re-arm single step runs the patch.
+  var SpanSite: UInt64;
+  if FCounting.Active and FCounting.SiteWithInterior(BP.VA, SpanSite) then
+    WithdrawCountingSite(SpanSite, Format('a breakpoint at $%x inside its span', [BP.VA]));
   // Two breakpoints can legitimately resolve to ONE address: two source lines
   // mapping to the same code, the same unit answering from two providers, a
   // source and an address breakpoint. Planting twice would read the $CC the
@@ -3627,6 +3704,24 @@ begin
   Result := SetThreadContext(TH, Ctx);
 end;
 
+function TWinDebugger.SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean;
+var
+  Ctx: TContext;
+  TH:  THandle;
+begin
+  Result := False;
+  TH := ThreadHandle(TID);
+  if TH = 0 then
+    Exit;
+  Ctx := Default(TContext);
+  Ctx.ContextFlags := CONTEXT_CONTROL;
+  if not GetThreadContext(TH, Ctx) then
+    Exit;
+  Ctx.Rip := Pc;
+  Ctx.Rsp := Sp;
+  Result := SetThreadContext(TH, Ctx);
+end;
+
 function TWinDebugger.ReadDebugRegisters(TID: DWORD;
   out Regs: TDebugRegisters): Boolean;
 var
@@ -3712,6 +3807,12 @@ begin
   SeedPc := Buf.Rip;
   SeedSp := Buf.Rsp;
   SeedFp := Buf.Rbp;
+  // A thread in a trampoline is walked from the program's address it stands
+  // for: dbghelp reads the seed from the context as well.
+  if MapOutOfTrampoline(SeedPc, SeedSp) then begin
+    Buf.Rip := SeedPc;
+    Buf.Rsp := SeedSp;
+  end;
 end;
 
 function TWinDebugger.SetThreadTrapFlag(TID: DWORD; Enable: Boolean): Boolean;
@@ -4365,6 +4466,15 @@ begin
     Tid := FStoppedTid;
   if (Tid = 0) or not FThreads.ContainsKey(Tid) then begin
     RefusalReason := Format('thread %d is not a live thread of the debuggee', [Tid]);
+    Exit;
+  end;
+  // An instruction step through a counting site would show the trampoline:
+  // the instructions that run there are copies, at addresses the program
+  // does not have. A source-line step passes them as one.
+  if FCounting.InstalledCount > 0 then begin
+    RefusalReason := Format('counting probes are installed (%d sites): the code at their sites runs in ' +
+      'trampolines, so an instruction step cannot show the program''s own instructions there. Step by ' +
+      'source line, or end the collection that installed them', [FCounting.InstalledCount]);
     Exit;
   end;
 
@@ -6473,6 +6583,7 @@ begin
   // point -- every stop path (breakpoint / step / exception / pause / entry)
   // funnels through here.
   ThawStepFrozenThreads;
+  FRearmThroughTid := 0;
   SF := '';
   SL := 0;
   if FDebugInfo.RvaToSourceLine(VAToRva(VA), Loc) then begin
@@ -6647,14 +6758,21 @@ begin
   DiscardSyntheticCallLeftovers;
   // Every patched mapping is gone; what the probes recorded stays readable.
   FPatchMap.ProcessGone;
+  // The counters are read one last time (the memory may already be gone: then
+  // the values last read stay) and the trampolines forgotten with the process.
+  FCounting.ProcessGone;
+  FCallFormAllowed := 0;
   FInt3Tombstones.Clear;
   FModuleEventsSeenInCall.Clear;
   ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   // The program's last output goes out before the exit is reported.
   DrainDebuggeeStdio;
   FinishDebuggeeStdio;
+  // An NTSTATUS exit code (a crash: $C0000005) is above MaxInt: the cast keeps
+  // the bits instead of raising ERangeError in a range-checked build, which
+  // used to lose the exit of every program that died of an exception.
   if Assigned(FOnExited) then
-    FOnExited(Ev.ExitProcess.dwExitCode);
+    FOnExited(Integer(Ev.ExitProcess.dwExitCode));
 end;
 
 // The text an OUTPUT_DEBUG_STRING_EVENT carries; '' when there is none or it
@@ -6801,6 +6919,7 @@ begin
     Seen.Base := UInt64(Ev.UnloadDll.lpBaseOfDll);
     // The patches of that mapping are bytes that are gone: dropped at once.
     FPatchMap.ModuleUnloaded(Seen.Base);
+    FCounting.ModuleUnloaded(Seen.Base);
     ModuleMapChanged(Seen.Base);
     // A module this queue still holds the LOAD of was never told to anyone:
     // the two events cancel.
@@ -6838,6 +6957,9 @@ begin
   // same address, and a table that still held the first mapping's entries
   // would believe its bytes were in place.
   FPatchMap.ModuleUnloaded(Base);
+  // The counting sites of the mapping too: their counts are kept, their
+  // trampolines stay allocated (a thread may still pass through one).
+  FCounting.ModuleUnloaded(Base);
   // The same for what a walker kept of the code, and for the same reason.
   ModuleMapChanged(Base);
   Name := '';
@@ -7182,6 +7304,12 @@ begin
   ContinueStatus := DBG_CONTINUE;
   Code    := Ev.Exception.ExceptionRecord.ExceptionCode;
   ExcAddr := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+  // A fault in a trampoline of a counting probe goes back to the program's own
+  // address before anything reads it: no stop, no exception report, no rule
+  // ever sees the trampoline. One comparison while no counting probe exists.
+  if FCounting.Active and (not IsBreakpointExceptionCode(Code)) and (not IsSingleStepExceptionCode(Code)) and
+     RedirectTrampolineFault(Ev) then
+    Exit;
   // A thread that owes a re-arm runs ONE instruction and traps. Any other
   // exception from it first means that instruction raised it, and the single
   // step is not coming.
@@ -7535,7 +7663,12 @@ begin
       // like a watchpoint hit.
       var Trap := TakeDebugTrapCause(Ev.dwThreadId);
       if Trap.FiredSlots <> 0 then begin
-        RecordWatchpointHit(Ev.dwThreadId, Trap.FiredSlots, ExcAddr);
+        // The instruction that wrote can be a displaced one, run in a
+        // trampoline: the report names the program's address.
+        var ReportAddr := ExcAddr;
+        var IgnoreSp: UInt64 := 0;
+        MapOutOfTrampoline(ReportAddr, IgnoreSp);
+        RecordWatchpointHit(Ev.dwThreadId, Trap.FiredSlots, ReportAddr);
         if not Trap.TrapFlagStep then begin
           // A watched cell was written while the target was running free: no
           // step of ours completed here.
@@ -7547,7 +7680,7 @@ begin
             // RunWatchpointHitDuringStepIsNotAStepCompletion); this is that
             // rule's complement.
             FStoppedTid := Ev.dwThreadId;
-            ReportStopped(srDataBreakpoint, ExcAddr);
+            ReportStopped(srDataBreakpoint, ReportAddr);
             Exit;
           end;
           // A step (or its own resume/re-arm machinery) is in flight and
@@ -7592,6 +7725,11 @@ begin
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
+        // A breakpoint on a counting site saved the patch's first byte, so
+        // this single step ran the patch and stands in its trampoline: a step
+        // in flight goes on through it before it decides anything.
+        if StepOnThroughTrampoline(Ev, True) then
+          Exit;
         // The rearm consumed our trap-step. For smOver, that step may have been
         // the `call` that entered a callee -- evaluate NOW, at the callee entry,
         // where [RSP] is still the return address (one more step would be past
@@ -7621,6 +7759,14 @@ begin
         ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
+
+      // A step that landed in the trampoline of a counting probe goes on
+      // through it: the step decides nothing on addresses the program does
+      // not have.
+      if (FRearmThroughTid = Ev.dwThreadId) and LandingOfARearmThroughATrampoline(Ev) then
+        Exit;
+      if StepOnThroughTrampoline(Ev) then
+        Exit;
 
       // Instruction granularity. This trap IS the completed instruction --
       // there is no line-table condition to satisfy and nothing to run on to,
@@ -9204,6 +9350,14 @@ begin
   // still visible here, as it always was; ReadCodeMemoryAt hides both.)
   if Result and (FPatchMap.ArmedCount > 0) then
     FPatchMap.Overlay(VA, Buf, Size);
+  // The same for the counting spans; a breakpoint planted on a counting site
+  // stays visible here as everywhere else in this reader.
+  if Result and FCounting.Active then
+    FCounting.Overlay(VA, Buf, Size,
+      function(At: UInt64): Boolean
+      begin
+        Result := PlantedRecordAt(At) >= 0;
+      end);
 end;
 
 // Walks the regions VirtualQueryEx reports across [VA, VA + Size). Bounded: a
@@ -9290,6 +9444,10 @@ var
   OldProt, Dummy: DWORD;
 begin
   if FProcess = 0 then Exit(False);
+  // A write over a counting site goes to the program's bytes: the site is
+  // taken away first (a write into a displaced instruction would never run).
+  for var Site in FCounting.SitesTouching(VA, Size) do
+    WithdrawCountingSite(Site, 'a memory write over its span');
   // Where a breakpoint is planted its $CC is written, not the caller's byte.
   var Patched: TBytes := nil;
   var ToWrite := BufferKeepingPlantedInt3(VA, Buf, Size, Patched);
@@ -9368,6 +9526,8 @@ var
 begin
   Result := 0;
   if (FProcess = 0) or (Size = 0) then Exit;
+  for var Site in FCounting.SitesTouching(VA, Size) do
+    WithdrawCountingSite(Site, 'a memory write over its span');
   var Patched: TBytes := nil;
   var ToWrite := BufferKeepingPlantedInt3(VA, Buf, Size, Patched);
   VirtualProtectEx(FProcess, Pointer(VA), Size, PAGE_READWRITE, OldProt);
@@ -10040,6 +10200,18 @@ begin
         // Benign first-chance noise (e.g. STATUS_GUARD_PAGE_VIOLATION on stack
         // growth) is passed through with DBG_CONTINUE so legitimate calls that
         // touch a guard page still complete.
+        // A fault of another thread in the trampoline of a counting probe is
+        // sent back to the program's address as in the main loop: continued
+        // where it stands it would fault there again for as long as the call
+        // runs. (The calling thread's fault ends the call below; its context
+        // goes back to the stop, trampoline or not.)
+        if FCounting.Active and (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
+           (Ev.dwThreadId <> FStoppedTid) and
+           (not IsBreakpointExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode)) and
+           (not IsSingleStepExceptionCode(Ev.Exception.ExceptionRecord.ExceptionCode)) and
+           RedirectTrampolineFault(Ev) then
+          Continue;
+
         if (Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) and
            (Ev.dwThreadId = FStoppedTid) then begin
           var FaultCode := Ev.Exception.ExceptionRecord.ExceptionCode;
@@ -10486,6 +10658,13 @@ begin
         DapLog(Format('Detach: %d code patch(es) restored in %d write(s), %d no longer ours',
           [Restored.Restored, Restored.WriteCalls, Restored.Lost]));
       end;
+      // And every counting site. Its trampoline stays allocated: a thread
+      // standing in one runs on to the program's own code.
+      if FCounting.InstalledCount > 0 then begin
+        var Back := FCounting.Withdraw(0, CountingLiveState);
+        DapLog(Format('Detach: %d counting site(s) restored, %d no longer ours, %d thread(s) moved',
+          [Back.Restored, Back.Lost, Back.ThreadsMoved]));
+      end;
     finally
       ReleaseHeldThreads(Held);
     end;
@@ -10570,7 +10749,9 @@ function TWinDebugger.ThreadsBehindARestoredByte: TArray<DWORD>;
     var Behind := Pc - 1;
     // A record or a probe that still exists, or a breakpoint whose record has
     // gone (removed at the stop the detach starts from, a spent one-shot).
-    if not (HeldAByteOfOurs(Behind) or FInt3Tombstones.ContainsKey(Behind)) then
+    // Only a $CC raises a trap: a byte a counting patch wrote does not, and a
+    // thread standing right after a span (at its continuation) owes nothing.
+    if not (HeldAnInt3OfOurs(Behind) or FInt3Tombstones.ContainsKey(Behind)) then
       Exit(False);
     var Current: Byte := CODE_PATCH_INT3;
     Result := ReadByte(Behind, Current) and (Current <> CODE_PATCH_INT3);
@@ -10613,6 +10794,15 @@ begin
 end;
 
 function TWinDebugger.HeldAByteOfOurs(VA: UInt64): Boolean;
+begin
+  // Every byte a counting site ever owned in this mapping, as well as every
+  // address that held a $CC of ours.
+  if FCounting.OwnedAByte(VA) then
+    Exit(True);
+  Result := HeldAnInt3OfOurs(VA);
+end;
+
+function TWinDebugger.HeldAnInt3OfOurs(VA: UInt64): Boolean;
 begin
   if FPatchMap.Active and (FPatchMap.TrapAt(VA) <> cptNone) then
     Exit(True);
@@ -10827,7 +11017,7 @@ end;
 
 function TWinDebugger.ModuleIsArmed(ModuleBase: UInt64): Boolean;
 begin
-  Result := FPatchMap.HoldsModule(ModuleBase);
+  Result := FPatchMap.HoldsModule(ModuleBase) or FCounting.HoldsModule(ModuleBase);
 end;
 
 procedure TWinDebugger.ClearProbeHits;
@@ -10891,6 +11081,424 @@ end;
 function TWinDebugger.CodePatchStats: TCodePatchStats;
 begin
   Result := FPatchMap.Stats;
+end;
+
+{ ---------------------------------------------------------------------------
+  Counting probes (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Counting probes";
+  CountingProbeForms.pas, CountingPatches.pas).
+
+  A counting site leads to a trampoline near its module. What the engine adds
+  to the table: memory near a module, the live state at the moment of a write
+  (planted breakpoints, every thread's program counter, the tombstones), and
+  the places in the event pump where a trampoline address would otherwise
+  reach the user or the program -- a fault (sent back to the program's own
+  address, the site taken away), a single step (stepped on until it leaves), a
+  stack walk (seeded from the program's address), a data breakpoint report.
+  --------------------------------------------------------------------------- }
+
+type
+  TGetProcessMitigationPolicy = function(hProcess: THandle; MitigationPolicy: Integer; lpBuffer: Pointer;
+    dwLength: NativeUInt): BOOL; stdcall;
+
+function TWinDebugger.CallFormAllowed: Boolean;
+const
+  PROCESS_USER_SHADOW_STACK_POLICY = 15;
+begin
+  // The call form returns to an address no call pushed: with hardware shadow
+  // stacks that is a fault. Asked once per process; before Windows 8 the
+  // export does not exist, and neither do shadow stacks.
+  if FCallFormAllowed = 0 then begin
+    FCallFormAllowed := 1;
+    var Query: TGetProcessMitigationPolicy := GetProcAddress(GetModuleHandle(kernel32), 'GetProcessMitigationPolicy');
+    var Flags: DWORD := 0;
+    if TargetLayout.Is64Bit and Assigned(Query) and
+       Query(FProcess, PROCESS_USER_SHADOW_STACK_POLICY, @Flags, SizeOf(Flags)) and (Flags and 1 <> 0) then
+      FCallFormAllowed := 2;
+  end;
+  Result := FCallFormAllowed = 1;
+end;
+
+// Near a module on x64: the free region nearest to Pivot, below it first, then
+// above, inside [Lo, Hi]. A 32-bit target has no reach to respect (a rel32
+// wraps at 4 GB); the system chooses, below 4 GB.
+function TWinDebugger.AllocNear(Pivot, Lo, Hi: UInt64; Size: NativeUInt; out Base: UInt64): Boolean;
+const
+  GRAN = UInt64($10000);
+  MAX_REGIONS = 8192;
+
+  function TryAt(Candidate: UInt64; Need: UInt64): Boolean;
+  begin
+    Result := VirtualAllocEx(FProcess, Pointer(Candidate), Need, MEM_RESERVE or MEM_COMMIT, PAGE_READWRITE) <> nil;
+  end;
+
+  function Query(VA: UInt64; out RB, RE: UInt64; out Free: Boolean): Boolean;
+  begin
+    var Mbi := Default(MEMORY_BASIC_INFORMATION);
+    Result := VirtualQueryEx(FProcess, Pointer(VA), Mbi, SizeOf(Mbi)) = SizeOf(Mbi);
+    RB := UInt64(Mbi.BaseAddress);
+    RE := RB + Mbi.RegionSize;
+    Free := Mbi.State = MEM_FREE;
+  end;
+
+begin
+  Base := 0;
+  if FProcess = 0 then
+    Exit(False);
+  var Need := (UInt64(Size) + GRAN - 1) and not (GRAN - 1);
+  if not TargetLayout.Is64Bit then begin
+    var P := VirtualAllocEx(FProcess, nil, Need, MEM_RESERVE or MEM_COMMIT, PAGE_READWRITE);
+    if P = nil then
+      Exit(False);
+    Base := UInt64(P);
+    if Base + Need <= $FFFFFFFF then
+      Exit(True);
+    VirtualFreeEx(FProcess, P, 0, MEM_RELEASE);
+    Base := 0;
+    Exit(False);
+  end;
+  // Below the pivot, region by region.
+  var Cursor := Pivot;
+  for var Step := 1 to MAX_REGIONS do begin
+    if (Cursor <= Lo) or (Cursor < Need) then
+      Break;
+    var RB, RE: UInt64;
+    var Free: Boolean;
+    if not Query(Cursor - 1, RB, RE, Free) then
+      Break;
+    if Free then begin
+      var Top := Min(RE, Cursor);
+      if Top >= Need then begin
+        var Candidate := (Top - Need) and not (GRAN - 1);
+        if (Candidate >= RB) and (Candidate >= Lo) and TryAt(Candidate, Need) then begin
+          Base := Candidate;
+          Exit(True);
+        end;
+      end;
+    end;
+    if RB >= Cursor then
+      Break;
+    Cursor := RB;
+  end;
+  // Above it.
+  Cursor := (Pivot + GRAN - 1) and not (GRAN - 1);
+  for var Step := 1 to MAX_REGIONS do begin
+    if Cursor + Need > Hi then
+      Break;
+    var RB, RE: UInt64;
+    var Free: Boolean;
+    if not Query(Cursor, RB, RE, Free) then
+      Break;
+    if Free then begin
+      var Candidate := (Max(RB, Cursor) + GRAN - 1) and not (GRAN - 1);
+      if (Candidate + Need <= Min(RE, Hi)) and TryAt(Candidate, Need) then begin
+        Base := Candidate;
+        Exit(True);
+      end;
+    end;
+    if RE <= Cursor then
+      Break;
+    Cursor := RE;
+  end;
+  Result := False;
+end;
+
+function TWinDebugger.CountingMemoryAccess: TCountingMemory;
+begin
+  Result.Code := PatchMemoryAccess;
+  Result.Alloc :=
+    function(Pivot, Lo, Hi: UInt64; Size: NativeUInt; out Base: UInt64): Boolean
+    begin
+      Result := AllocNear(Pivot, Lo, Hi, Size, Base);
+    end;
+  Result.Protect :=
+    function(VA: UInt64; Size: NativeUInt; Executable: Boolean): Boolean
+    var
+      Old: DWORD;
+    begin
+      var Prot: DWORD := PAGE_READWRITE;
+      if Executable then
+        Prot := PAGE_EXECUTE_READ;
+      Result := (FProcess <> 0) and VirtualProtectEx(FProcess, Pointer(VA), Size, Prot, Old);
+    end;
+end;
+
+function TWinDebugger.CountingLiveState: TCountingLiveState;
+begin
+  Result := Default(TCountingLiveState);
+  Result.ProgramRead :=
+    function(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+    begin
+      Result := ReadCodeMemoryAt(VA, Buf, Size) = Size;
+    end;
+  Result.Breakpoints := PlantedBreakpointBytes;
+  for var KV in FThreads do begin
+    if KV.Value = 0 then
+      Continue;
+    var Regs: TRegisterSnapshot;
+    if not ReadThreadRegisters(KV.Key, Regs) then
+      Continue;
+    Result.ThreadIds := Result.ThreadIds + [KV.Key];
+    Result.ThreadPcs := Result.ThreadPcs + [Regs.Pc];
+  end;
+  Result.HeldAByte :=
+    function(VA: UInt64): Boolean
+    begin
+      Result := HeldAnInt3OfOurs(VA) or FInt3Tombstones.ContainsKey(VA);
+    end;
+  Result.SetBreakpointByte :=
+    procedure(VA: UInt64; NewByte: Byte)
+    begin
+      for var I := 0 to FBreakpoints.Count - 1 do begin
+        if (FBreakpoints[I].VA <> VA) or not FBreakpoints[I].IsPlanted then
+          Continue;
+        var BP := FBreakpoints[I];
+        BP.OrigByte := NewByte;
+        FBreakpoints[I] := BP;
+      end;
+    end;
+  Result.SetThreadPc :=
+    procedure(ThreadId: Cardinal; Pc: UInt64)
+    begin
+      SetRIP(ThreadId, Pc);
+    end;
+  Result.AllowCallForm := CallFormAllowed;
+end;
+
+function TWinDebugger.WithdrawCountingSite(SiteVA: UInt64; const Why: string): Boolean;
+begin
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    Result := FCounting.WithdrawSite(SiteVA, CountingLiveState);
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('Counting site at $%x taken away (%s): %s', [SiteVA, Why, BoolToStr(Result, True)]));
+end;
+
+function TWinDebugger.MapOutOfTrampoline(var Pc, Sp: UInt64): Boolean;
+begin
+  if not FCounting.Active then
+    Exit(False);
+  var Original: UInt64;
+  var Adjust: Integer;
+  Result := FCounting.MapAddress(Pc, Original, Adjust);
+  if not Result then
+    Exit;
+  Pc := Original;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  Sp := Sp + UInt64(Adjust);
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+end;
+
+// A fault raised by an instruction in a trampoline -- a displaced instruction
+// that faults where it stood (a nil dereference on the line's first
+// statement), or the payload -- is sent back: the site's own bytes are put
+// back, and the thread is put at the program's address of the faulting
+// instruction (the site, for the payload) with the stack pointer the program
+// had there, then continued with DBG_CONTINUE. The instruction runs again
+// there and faults where the program's exception tables, its error messages
+// and its own stack traces expect it. Passed on as it stands, a fault in a
+// trampoline reaches no handler on x64, or skips a `finally` (increment 1).
+// The site stays taken away and is announced.
+function TWinDebugger.RedirectTrampolineFault(const Ev: TDebugEvent): Boolean;
+begin
+  Result := False;
+  if Ev.Exception.dwFirstChance = 0 then
+    Exit;
+  var Addr := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+  var SiteVA: UInt64;
+  if not FCounting.InTrampoline(Addr, SiteVA) then
+    Exit;
+  var Original: UInt64;
+  var Adjust: Integer;
+  if not FCounting.MapAddress(Addr, Original, Adjust) then
+    Exit;
+  // The program's bytes must be where the thread goes. A site taken away
+  // before (another thread's fault in the same trampoline) is fine; one whose
+  // bytes the program has changed since is not ours to send anyone to.
+  WithdrawCountingSite(SiteVA, Format('a fault $%x at $%x in its trampoline',
+    [Ev.Exception.ExceptionRecord.ExceptionCode, Addr]));
+  var Info: TCountingSiteInfo;
+  var Found := False;
+  var Base, Size: UInt64;
+  if ModuleRangeFor(SiteVA, Base, Size) then
+    for var Site in FCounting.Sites(Base) do
+      if Base + Site.SiteRva = SiteVA then begin
+        Info := Site;
+        Found := True;
+        Break;
+      end;
+  if (not Found) or (Info.State <> cssWithdrawn) then begin
+    DapLog(Format('Fault $%x at $%x in the trampoline of the counting site at $%x: the site is not ' +
+      'the program''s again, the fault is passed on', [Ev.Exception.ExceptionRecord.ExceptionCode, Addr, SiteVA]));
+    Exit;
+  end;
+  var Regs: TRegisterSnapshot;
+  if not ReadThreadRegisters(Ev.dwThreadId, Regs) then
+    Exit;
+  {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+  var NewSp := Regs.StackPtr + UInt64(Adjust);
+  {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+  if not SetThreadPcAndSp(Ev.dwThreadId, Original, NewSp) then
+    Exit;
+  FCounting.CountFaultRedirected;
+  var Text := Format('A fault ($%x) in the trampoline of the counting probe at $%x was sent back to $%x, ' +
+    'where the program''s own instruction raises it again; that probe has been taken away.',
+    [Ev.Exception.ExceptionRecord.ExceptionCode, SiteVA, Original]);
+  DapLog(Text);
+  if Assigned(FOnNotice) then
+    FOnNotice(Text);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  Result := True;
+end;
+
+// A trap-flag step that lands in a trampoline: the instructions there are the
+// patch's, not the program's, and no step decides anything on them. The thread
+// is stepped on until it leaves (at the continuation, at a branch target of
+// the copy, or at the callee of a retargeted call, with the original return
+// address on its stack), and the step's own logic sees only the program's
+// addresses.
+//
+// FromRearm: the step is a breakpoint's re-arm single step (the breakpoint is
+// on the site and saved the patch's first byte, so the step ran the patch).
+// Without probes that step runs the site's instruction and the re-arm branch
+// does not judge where it lands: a step into simply goes on. With the patch
+// the program's instruction runs a few steps later, in the trampoline, and the
+// first place the program itself could stand at after it -- a copied
+// instruction's first byte past the site, or the program's code -- is that
+// landing; it is treated the same way (LandingOfARearmThroughATrampoline).
+// Judged instead, a step into from a breakpoint on a one-instruction line
+// stopped on the next line where the plain engine stops on the line after.
+function TWinDebugger.StepOnThroughTrampoline(const Ev: TDebugEvent; FromRearm: Boolean): Boolean;
+begin
+  Result := False;
+  if (not FCounting.Active) or (FStepMode = smNone) then
+    Exit;
+  var Owner := FStepTid;
+  if FStepMode = smInstr then
+    Owner := FInstrStepTid;
+  if (Owner <> 0) and (Ev.dwThreadId <> Owner) then
+    Exit;
+  var SiteVA: UInt64;
+  if not FCounting.InTrampoline(UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress), SiteVA) then
+    Exit;
+  if FromRearm then begin
+    FRearmThroughTid  := Ev.dwThreadId;
+    FRearmThroughSite := SiteVA;
+  end;
+  FCounting.CountStepThrough;
+  SetTrapFlag(Ev.dwThreadId, True);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  Result := True;
+end;
+
+function TWinDebugger.LandingOfARearmThroughATrampoline(const Ev: TDebugEvent): Boolean;
+begin
+  Result := False;
+  var Pc := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
+  var SiteVA: UInt64;
+  if FCounting.InTrampoline(Pc, SiteVA) then begin
+    // Still in the trampoline. Not yet past the site's instruction (the head,
+    // the copy's first byte), or at no place of the program (the
+    // continuation, inside an expanded branch): stepped on.
+    var Original: UInt64;
+    var Adjust: Integer;
+    var AtStart: Boolean;
+    FCounting.MapAddress(Pc, Original, Adjust, AtStart);
+    if (not AtStart) or (Original = FRearmThroughSite) then
+      Exit;
+    // A copied instruction past the site's: the landing, inside the
+    // trampoline. Nothing is judged in there anyway.
+    FRearmThroughTid := 0;
+    Exit;
+  end;
+  // The landing, in the program's code: as the re-arm branch continues it.
+  FRearmThroughTid := 0;
+  if FStepMode <> smInto then
+    Exit;
+  SetTrapFlag(Ev.dwThreadId, True);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  Result := True;
+end;
+
+function TWinDebugger.ArmCountingProbes(const Request: TCountingArmRequest; out Outcome: TCountingArmOutcome;
+  out Refusal: string): Boolean;
+begin
+  Outcome := Default(TCountingArmOutcome);
+  Refusal := '';
+  if (FProcess = 0) or FHasExited then begin
+    Refusal := 'there is no live process';
+    Exit(False);
+  end;
+  if FAttached and (not FKillOnDetach) and not Request.AcceptBytesLeftBehindIfTheDebuggerDies then begin
+    Refusal := 'this process was attached to with killOnDetach false, so Windows lets it live if the ' +
+      'debugger dies, and a debugger that dies cannot take its patches back. A clean detach restores ' +
+      'every byte. Ask again accepting that risk explicitly, or attach with killOnDetach true';
+    Exit(False);
+  end;
+  var Base, Size: UInt64;
+  if (not ModuleRangeFor(Request.ModuleBase, Base, Size)) or (Base <> Request.ModuleBase) then begin
+    Refusal := Format('no module is mapped at $%x', [Request.ModuleBase]);
+    Exit(False);
+  end;
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    if not FCounting.Install(Request.ResultKey, Base, Size, TargetLayout.Is64Bit, Request.Plans,
+             CountingLiveState, Outcome) then begin
+      Refusal := Format('the module at $%x carries counting probes under another result key', [Base]);
+      Exit(False);
+    end;
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('ArmCountingProbes %s at $%x: %d asked, %d installed (%d retargeted calls, %d jumps, ' +
+    '%d call forms; %d under a breakpoint), %d refused, %d trampoline bytes, %d site write(s), %.1f ms',
+    [Request.ResultKey, Base, Outcome.Requested, Outcome.InstalledTotal, Outcome.Installed[cfRetargetedCall],
+     Outcome.Installed[cfJump], Outcome.Installed[cfCallForm], Outcome.UnderBreakpoint, Outcome.RefusedTotal,
+     Outcome.TrampolineBytes, Outcome.SiteWriteCalls, Outcome.Milliseconds]));
+  Result := True;
+end;
+
+function TWinDebugger.DisarmCountingProbes(ModuleBase: UInt64): TCountingDisarmOutcome;
+begin
+  Result := Default(TCountingDisarmOutcome);
+  if (FProcess = 0) or FHasExited or (FCounting.InstalledCount = 0) then
+    Exit;
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    Result := FCounting.Withdraw(ModuleBase, CountingLiveState);
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('DisarmCountingProbes $%x: %d restored (%d under a breakpoint), %d no longer ours, ' +
+    '%d thread(s) moved out of a span', [ModuleBase, Result.Restored, Result.UnderBreakpoint, Result.Lost,
+     Result.ThreadsMoved]));
+end;
+
+function TWinDebugger.CountingProbeCounts(const ResultKey: string): TArray<TCountingProbeCount>;
+begin
+  Result := FCounting.Counts(ResultKey);
+end;
+
+function TWinDebugger.CountingProbeSites(ModuleBase: UInt64): TArray<TCountingSiteInfo>;
+begin
+  Result := FCounting.Sites(ModuleBase);
+end;
+
+function TWinDebugger.MapPatchedAddress(VA: UInt64; out OriginalVA: UInt64; out StackAdjust: Integer): Boolean;
+begin
+  Result := FCounting.MapAddress(VA, OriginalVA, StackAdjust);
+end;
+
+function TWinDebugger.CountingPatchStats: TCountingPatchStats;
+begin
+  Result := FCounting.Stats;
 end;
 
 { IStackSampleTarget }

@@ -87,6 +87,7 @@ type
 
     function  ReadThreadRegisters(TID: DWORD; out Regs: TRegisterSnapshot): Boolean; override;
     function  SetThreadPc(TID: DWORD; VA: UInt64): Boolean; override;
+    function  SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean; override;
     function  SetThreadTrapFlag(TID: DWORD; Enable: Boolean): Boolean; override;
     function  ReadDebugRegisters(TID: DWORD; out Regs: TDebugRegisters): Boolean; override;
     function  WriteDebugRegisters(TID: DWORD; const Regs: TDebugRegisters): Boolean; override;
@@ -288,6 +289,24 @@ begin
   Result := Wow64SetThreadContext(TH, Ctx);
 end;
 
+function TWin32Debugger.SetThreadPcAndSp(TID: DWORD; Pc, Sp: UInt64): Boolean;
+var
+  Ctx: TWow64Context;
+  TH:  THandle;
+begin
+  Result := False;
+  TH := ThreadHandle(TID);
+  if TH = 0 then
+    Exit;
+  Ctx := Default(TWow64Context);
+  Ctx.ContextFlags := WOW64_CONTEXT_CONTROL;
+  if not Wow64GetThreadContext(TH, Ctx) then
+    Exit;
+  Ctx.Eip := DWORD(Pc);
+  Ctx.Esp := DWORD(Sp);
+  Result := Wow64SetThreadContext(TH, Ctx);
+end;
+
 // Overrides the base's native GetThreadContext/SetThreadContext pair with the
 // documented-correct Wow64Get/SetThreadContext one, replacing an UNVERIFIED
 // path with a verified one rather than a provenly-wrong one -- see
@@ -457,6 +476,12 @@ begin
   SeedPc := Ctx^.Eip;
   SeedSp := Ctx^.Esp;
   SeedFp := Ctx^.Ebp;
+  // A thread in the trampoline of a counting probe is walked from the
+  // program's address it stands for.
+  if MapOutOfTrampoline(SeedPc, SeedSp) then begin
+    Ctx^.Eip := DWORD(SeedPc);
+    Ctx^.Esp := DWORD(SeedSp);
+  end;
 end;
 
 { ------------------------------------------------------- the stop-time walk -- }

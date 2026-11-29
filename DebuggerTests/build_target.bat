@@ -126,6 +126,16 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug ProfilerSample.dpr 2>
 set PROFSAMPLE64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug ProfilerSample.dpr 2>&1
 set PROFSAMPLE32_ERR=%errorlevel%
+rem Counting-probe fixture: a program that keeps its OWN counters and a digest of
+rem what it computed, through loops, a case, nested routines, recursion,
+rem exceptions raised below a call that ends a line or a routine, faults in
+rem displaced instructions, a procedure variable, threads, TestPackage.bpl
+rem loaded twice and an in-process stack trace. With a counting probe on every
+rem line it must compute the same. Both bitnesses; TestPackage.bpl is beside it.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CountingSample.dpr 2>&1
+set COUNTSAMPLE64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CountingSample.dpr 2>&1
+set COUNTSAMPLE32_ERR=%errorlevel%
 rem Coverage start-up fixture: an executable built WITH RUNTIME PACKAGES that
 rem statically requires CoverageStartPkg.bpl and statically imports
 rem CoverageStartLib.dll, a DLL that is not a package. Each has code that runs
@@ -258,6 +268,8 @@ if not "%LOWMOD64_ERR%"=="0" exit /b %LOWMOD64_ERR%
 if not "%LOWMOD32_ERR%"=="0" exit /b %LOWMOD32_ERR%
 if not "%PROFSAMPLE64_ERR%"=="0" exit /b %PROFSAMPLE64_ERR%
 if not "%PROFSAMPLE32_ERR%"=="0" exit /b %PROFSAMPLE32_ERR%
+if not "%COUNTSAMPLE64_ERR%"=="0" exit /b %COUNTSAMPLE64_ERR%
+if not "%COUNTSAMPLE32_ERR%"=="0" exit /b %COUNTSAMPLE32_ERR%
 if not "%COVPKG64_ERR%"=="0" exit /b %COVPKG64_ERR%
 if not "%COVPKG32_ERR%"=="0" exit /b %COVPKG32_ERR%
 if not "%COVLIB64_ERR%"=="0" exit /b %COVLIB64_ERR%

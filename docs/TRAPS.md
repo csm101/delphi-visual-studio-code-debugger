@@ -141,6 +141,12 @@ absurdly.
   compiler treats the mix as unsigned). An out-of-range value ASSIGNED without
   a cast raises `ERangeError`, as does an index past a declared `[0..0]`
   bound (the Win32 variable-length arrays). `shl` never raises.
+- **An exit code is a DWORD, and a crash's is above MaxInt.** `$C0000005`
+  passed where an `Integer` is expected raised `ERangeError` in
+  `HandleExitProcess` of the range-checked runner, so the exit of every
+  program that died of an exception was never reported (found by a negative
+  control of increment 10; fixed with an explicit cast). Any NTSTATUS-sized
+  value handed to an `Integer` needs the cast.
 - **Change a checking switch with the save-and-restore pair, never with
   `{$Q-}` ... `{$Q+}` (the same for `$R`).** The bare pair switches checking ON
   for the rest of the unit in a build that compiles with it off, so the unit
@@ -164,6 +170,12 @@ absurdly.
   without its backslashes, the expression becomes `s/r?n/rn/`, and the first
   `n` of every line turns into `rn` (`urnit McpProfilerToolSchemas;`,
   `implemerntation`). The file had to be written again.
+- **Rewriting a source with .NET drops its BOM unless told otherwise.**
+  `[IO.File]::ReadAllText` strips the BOM and `WriteAllText` with
+  `UTF8Encoding($false)` writes none: `LineProbes.pas`, `SampleWalk.pas` and
+  `LineProbeCost.dpr` lost theirs that way in one session, silently (they are
+  ASCII today, so nothing failed). Check `git show HEAD:<file> | head -c 3`
+  before a scripted rewrite and keep what was there; the Edit tool keeps it.
 - **In a CRLF file `.` matches the `\r` of a blank line.** Re-indenting a range
   with `perl -pi -e 's/^(?=.)/  / if $. >= A && $. <= B'` indented the blank
   lines too (two spaces before the `\r`). Match `(?=[^\r\n])`, or strip
@@ -1018,6 +1030,23 @@ absurdly.
   of an `Evaluate` with `'3'` fails on a correct answer; cut at the two
   spaces first (`ValueIn` in `BreakpointPlacementTests.pas`), or compare with
   `StartsWith('3 ')` as `CodePatchTests.pas` does.
+- **A breakpoint on the line a thread stands on does not stop that pass.** The
+  thread resumes from the address (the re-arm is armed, no hit is reported).
+  A test that picks "the site whose line ran the fewest times" picked the
+  main block's first line, which the thread stands on at the entry stop, and
+  waited for a stop that never came. Pick a line that runs at least twice.
+- **An evaluation runs the program's code, side effects included.**
+  Evaluating `Fib(6)` in `CountingSample` called `Tick` and changed the digest
+  the test compared. Evaluate a routine that changes nothing (`Twice`).
+- **The re-arm branch does not judge where a breakpoint's re-arm single step
+  lands: a step into just goes on.** So a step into from a breakpoint on a
+  one-instruction line skips the next line, and on x86 a step into from a
+  breakpoint on a line that starts with a call lands one call level too deep
+  (the callee's first instruction, a call in a routine without locals, is not
+  judged). Anything that puts instructions between the breakpoint and the
+  program's next instruction (a counting probe's trampoline) must reproduce
+  that or its steps differ from the plain engine's
+  (`LandingOfARearmThroughATrampoline`). The defect itself is not fixed.
 - **A statement behind a `raise` in the same routine is not compiled.** The
   compiler knows a `raise` does not return and says so only with a hint about
   an unused assignment (H2077). A fixture that has to notice a `raise` that

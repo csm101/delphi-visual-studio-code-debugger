@@ -32,6 +32,17 @@
 //     addresses are not instruction boundaries -- the program never runs
 //     again), takes them all away, and kills the program.
 //
+//   -counting (with -file or -live)
+//     The COUNTING probes of increment 10 instead (CountingProbeForms.pas,
+//     CountingPatches.pas). With -file: the form the routine analysis chooses
+//     for every confirmed record (retargeted call, jump, call form, none and
+//     why), nothing written. With -live: the program runs to its end
+//     alternately unprobed and with a counting probe on every confirmed line
+//     of the executable installed at the entry stop; both exit codes, the
+//     forms installed and refused, the faults sent back, the run times and the
+//     counts are reported. The exit code of this tool is 1 when the two runs
+//     of the program ended differently.
+//
 // Every target-starting mode sets the error mode first, so a target that
 // crashes produces no window (CLAUDE.md, "A test never opens a dialog").
 // Set DAP_LOG=0 before measuring: the engine's log costs more than a hit.
@@ -55,6 +66,7 @@ uses
   PeImageFile,
   LiveCodeAnalysis,
   CodePatchMap,
+  CountingProbeForms,
   LineProbes;
 
 const
@@ -73,12 +85,13 @@ type
     TimeoutSec: Integer;
     Stride:     Integer;
     Args:       string;
+    Counting:   Boolean;
   end;
 
 procedure PrintUsage;
 begin
-  Writeln('Usage: LineProbeCost -file <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>]');
-  Writeln('       LineProbeCost -live [-n <reps>] [-timeout <s>] <exe> [args...]');
+  Writeln('Usage: LineProbeCost -file [-counting] <exe-or-bpl> [-map <file.map>] [-zydis <Zydis.dll>]');
+  Writeln('       LineProbeCost -live [-counting] [-n <reps>] [-timeout <s>] <exe> [args...]');
   Writeln('       LineProbeCost -synthetic <stride> <exe> [args...]');
 end;
 
@@ -108,6 +121,8 @@ begin
       Options.Mode := tmFile
     else if SameText(Arg, '-live') then
       Options.Mode := tmLive
+    else if SameText(Arg, '-counting') then
+      Options.Counting := True
     else if SameText(Arg, '-synthetic') and HasValue then begin
       Options.Mode := tmSynthetic;
       if not TryStrToInt(ParamStr(I + 1), Options.Stride) or (Options.Stride < 1) then
@@ -218,6 +233,39 @@ begin
     end;
 end;
 
+// The counting form of every confirmed record, as a session's request would
+// choose it (TLiveCodeAnalysis.CountingProbePlans over the file).
+procedure PrintCountingForms(Analysis: TLiveCodeAnalysis; Base: UInt64);
+begin
+  var Plans: TArray<TCountingFormChoice>;
+  var Tally: TConfirmedLineTally;
+  var WhyNot: string;
+  if not Analysis.CountingProbePlans(Base, nil, True, TCountingFormOptions.AllForms, Plans, Tally, WhyNot) then
+    raise Exception.Create('no counting plans: ' + WhyNot);
+  var Forms: array[TCountingForm] of Integer;
+  var Reasons: array[TCountingFormReason] of Integer;
+  FillChar(Forms, SizeOf(Forms), 0);
+  FillChar(Reasons, SizeOf(Reasons), 0);
+  var MovedSites := 0;
+  for var Plan in Plans do begin
+    Inc(Forms[Plan.Form]);
+    if Plan.Form = cfNone then
+      Inc(Reasons[Plan.Reason]);
+    if (Plan.Form <> cfNone) and (Plan.SiteRva <> Plan.LineRva) then
+      Inc(MovedSites);
+  end;
+  var Total := Max(1, Length(Plans));
+  Writeln('counting forms of the confirmed records (TLiveCodeAnalysis.CountingProbePlans)');
+  Writeln(Format('  confirmed records                 %10d  in %.0f ms', [Length(Plans), Tally.Milliseconds]));
+  for var Form := Low(TCountingForm) to High(TCountingForm) do
+    Writeln(Format('  %-33s %10d  (%5.1f %%)', [CountingFormName(Form), Forms[Form], 100 * Forms[Form] / Total]));
+  Writeln(Format('  of the forms, site after the line start %4d', [MovedSites]));
+  Writeln('  without a form, by reason:');
+  for var Reason := Low(TCountingFormReason) to High(TCountingFormReason) do
+    if Reasons[Reason] > 0 then
+      Writeln(Format('    %8d  %s', [Reasons[Reason], CountingFormReasonText(Reason)]));
+end;
+
 procedure RunFile(const Options: TOptions);
 begin
   var Image := TPeImageFile.Create(Options.BinaryPath);
@@ -283,6 +331,10 @@ begin
       Writeln(Format('  routines analysed / incomplete    %10d / %d', [Tally.RoutinesAnalysed, Tally.RoutinesIncomplete]));
       Writeln(Format('  first call (code map included)    %10.0f ms', [FirstMs]));
       Writeln(Format('  again (verdicts only)             %10.0f ms', [Tally.Milliseconds]));
+      if Options.Counting then begin
+        PrintCountingForms(Analysis, Base);
+        Exit;
+      end;
 
       var Target := TFileTarget.Create(Image);
       var Map := TCodePatchMap.Create(Target.Access);
@@ -403,8 +455,128 @@ begin
   end;
 end;
 
+type
+  TCountingRun = record
+    RunMs:    Double;
+    ExitCode: Integer;
+    Exited:   Boolean;
+    Report:   TLineProbeReport;
+    Stats:    TCountingPatchStats;
+    Counted:  UInt64;
+    Lines:    Integer;
+  end;
+
+  TExitWatch = class
+    Code:   Integer;
+    Exited: Boolean;
+    procedure HandleExit(ExitCode: Integer);
+  end;
+
+procedure TExitWatch.HandleExit(ExitCode: Integer);
+begin
+  Code   := ExitCode;
+  Exited := True;
+end;
+
+function OneCountingRun(const Options: TOptions; WithProbes: Boolean): TCountingRun;
+begin
+  Result := Default(TCountingRun);
+  var ModuleName := ExtractFileName(Options.BinaryPath);
+  var Watch := TExitWatch.Create;
+  var Session := LaunchStopped(Options);
+  try
+    Session.OnSessionExited := Watch.HandleExit;
+    if WithProbes then begin
+      var Deadline := GetTickCount64 + 30000;
+      while Session.DebugInfo.AnyBackgroundIndexingPending and (GetTickCount64 < Deadline) do
+        Sleep(5);
+      var Request := Default(TLineProbeRequest);
+      Request.ModuleName      := ModuleName;
+      Request.WholeModule     := True;
+      Request.Counting        := True;
+      Request.CountingOptions := TCountingFormOptions.AllForms;
+      if not Session.LineProbes.Arm(Request, Result.Report) then
+        raise Exception.Create('the request was refused: ' + Result.Report.Note);
+    end;
+    var Clock := TStopwatch.StartNew;
+    Session.ContinueExecution;
+    var Deadline := GetTickCount64 + UInt64(Options.TimeoutSec) * 1000;
+    while (not Session.HasExited) and (GetTickCount64 < Deadline) do begin
+      Session.Pump;
+      if Session.State = dsStopped then
+        Session.ContinueExecution;
+    end;
+    Result.RunMs := Clock.Elapsed.TotalMilliseconds;
+    if not Session.HasExited then
+      raise Exception.Create('the program did not end within the timeout');
+    Result.Exited   := Watch.Exited;
+    Result.ExitCode := Watch.Code;
+    if WithProbes then begin
+      var Counting: ICountingPatchTarget;
+      if Supports(Session.Debugger, ICountingPatchTarget, Counting) then
+        Result.Stats := Counting.CountingPatchStats;
+      for var Count in Session.LineProbes.Counts(ModuleName) do begin
+        Inc(Result.Counted, Count.Count);
+        if Count.Count > 0 then
+          Inc(Result.Lines);
+      end;
+    end;
+  finally
+    if not Session.HasExited then
+      Session.Terminate;
+    Session.Free;
+    Watch.Free;
+  end;
+end;
+
+procedure RunLiveCounting(const Options: TOptions);
+begin
+  Writeln(Format('%s %s  (%d repetitions, counting probes)', [Options.BinaryPath, Options.Args, Options.Reps]));
+  if GetEnvironmentVariable('DAP_LOG') = '1' then
+    Writeln('  warning: DAP_LOG=1, the engine logs every event; set DAP_LOG=0 to measure');
+  var Plain: TArray<Double>;
+  var Probed: TArray<Double>;
+  var Same := True;
+  var LastPlain := Default(TCountingRun);
+  var Last := Default(TCountingRun);
+  for var Rep := 1 to Options.Reps do begin
+    LastPlain := OneCountingRun(Options, False);
+    Last      := OneCountingRun(Options, True);
+    Plain  := Plain + [LastPlain.RunMs];
+    Probed := Probed + [Last.RunMs];
+    if (LastPlain.Exited <> Last.Exited) or (LastPlain.ExitCode <> Last.ExitCode) then
+      Same := False;
+  end;
+  var R := Last.Report;
+  Writeln(Format('  request: state %d, armed at "%s", note "%s"', [Ord(R.State), R.ArmedAt, R.Note]));
+  Writeln(Format('  line records / confirmed          %10d / %d', [R.Tally.Asked, R.Tally.Confirmed]));
+  Writeln(Format('  planned: retargeted call / jump / call form / none   %d / %d / %d / %d',
+    [R.Forms[cfRetargetedCall], R.Forms[cfJump], R.Forms[cfCallForm], R.Forms[cfNone]]));
+  Writeln(Format('  installed: retargeted call / jump / call form        %d / %d / %d',
+    [R.CountingOutcome.Installed[cfRetargetedCall], R.CountingOutcome.Installed[cfJump],
+     R.CountingOutcome.Installed[cfCallForm]]));
+  for var Refusal := Low(TCountingSiteRefusal) to High(TCountingSiteRefusal) do
+    if R.CountingOutcome.Refused[Refusal] > 0 then
+      Writeln(Format('    refused %6d  %s', [R.CountingOutcome.Refused[Refusal], CountingSiteRefusalText(Refusal)]));
+  Writeln(Format('  analysis / install                %10.1f / %.1f ms', [R.Tally.Milliseconds, R.CountingOutcome.Milliseconds]));
+  Writeln(Format('  trampoline bytes / pool bytes     %10d / %d', [Last.Stats.TrampolineBytes, Last.Stats.PoolBytes]));
+  Writeln(Format('  faults sent back                  %10d', [Last.Stats.FaultsRedirected]));
+  Writeln(Format('  lines counted / passes counted    %10d / %d', [Last.Lines, Last.Counted]));
+  Writeln(Format('  exit code: unprobed %d, probed %d', [LastPlain.ExitCode, Last.ExitCode]));
+  Writeln(Format('  run to the end, no probes         %10.1f ms  (median)', [Median(Plain)]));
+  Writeln(Format('  run to the end, counting probes   %10.1f ms  (median)', [Median(Probed)]));
+  if not Same then begin
+    Writeln('  THE TWO RUNS ENDED DIFFERENTLY');
+    ExitCode := 1;
+  end;
+end;
+
 procedure RunLive(const Options: TOptions);
 begin
+  if Options.Counting then begin
+    RunLiveCounting(Options);
+    Exit;
+  end;
   Writeln(Format('%s %s  (%d repetitions)', [Options.BinaryPath, Options.Args, Options.Reps]));
   if GetEnvironmentVariable('DAP_LOG') = '1' then
     Writeln('  warning: DAP_LOG=1, the engine logs every event; set DAP_LOG=0 to measure');

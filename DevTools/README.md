@@ -1708,7 +1708,26 @@ DevTools\Win64\Debug\LineProbeCost.exe -live -n 7 DebuggerTests\TestTarget\Win64
 
 rem the writes alone at scale: a probe every <stride> bytes of code, the program never runs again
 DevTools\Win64\Debug\LineProbeCost.exe -synthetic 4 DebuggerTests\Win64\Debug\RunTests.exe
+
+rem COUNTING probes (increment 10): the form of every confirmed record, nothing run
+DevTools\Win64\Debug\LineProbeCost.exe -file -counting C:\Athens\hydra_2\Win64\Debug\Hydra2SingleEXE.exe
+
+rem COUNTING probes on every line of a program run to its end, against an unprobed run
+DevTools\Win64\Debug\LineProbeCost.exe -live -counting -n 3 -timeout 300 <PrebuildIdx built with -V> <symdir> -verify
 ```
+
+With `-counting`, `-file` prints the share of each counting form
+(`TLiveCodeAnalysis.CountingProbePlans`: retargeted call, jump, call form,
+none) and why the records without a form have none; `-live` runs the program
+alternately unprobed and with a counting probe on every confirmed line of the
+executable installed at the entry stop, and prints the request's state, the
+forms planned and installed, the sites refused by reason, analysis and
+install time, trampoline and pool bytes, faults sent back, lines and passes
+counted, both exit codes and both median run times; exit code 1 when the two
+runs ended differently. Measured 2026-11-29: shares in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Counting probes"; `PrebuildIdx -verify` over
+twenty sidecars (a copy built with `-V`): 2 614 lines, 2 459 sites, exit code 0
+both ways, 2.43 billion passes, 1.56 s -> 6.71 s.
 
 The measurements of `docs\PROFILER_COVERAGE_PLAN.md`, increment 5 (the patch map
 and the one-shot form; `DebuggerCore\CodePatchMap.pas`, `LineProbes.pas`). In

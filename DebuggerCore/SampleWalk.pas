@@ -65,6 +65,13 @@ type
   /// breakpoint or a code patch written over them.</summary>
   TSampleReadProc = reference to function(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
 
+  /// <summary>Maps a program counter that stands in code the debugger wrote
+  /// (the trampoline of a counting probe) to the program's address it stands
+  /// for, adding to the stack pointer what that code has pushed. False, and
+  /// both unchanged, anywhere else. Called off the pump thread: it must be
+  /// thread safe (ICountingPatchTarget.MapPatchedAddress is).</summary>
+  TSamplePcMapper = reference to function(var Pc, Sp: UInt64): Boolean;
+
   /// <summary>One module mapped in the target.</summary>
   TSampleModuleInfo = record
     /// <summary>Address the image is mapped at.</summary>
@@ -629,6 +636,7 @@ type
     FContext:   Pointer;
     FWow64Suspend: Boolean;
     FDiscarded: Int64;
+    FPcMapper:  TSamplePcMapper;
     function ReadTargetPointer(VA: UInt64; out Value: UInt64): Boolean;
     function ReadRegisters(Thread: THandle; out Regs: TSampleRegisters): Boolean;
     function SuspendTarget(Thread: THandle): Boolean;
@@ -663,6 +671,12 @@ type
     /// <summary>Samples discarded because the stack pointer lay outside the
     /// thread's stack.</summary>
     property Discarded: Int64 read FDiscarded;
+    /// <summary>Optional: a thread sampled in the trampoline of a counting
+    /// probe is walked, and its first frame named, from the program's address
+    /// (docs/PROFILER_COVERAGE_PLAN.md, "A trampoline address is never
+    /// shown"). Applied to the registers of a capture before its walk; the
+    /// stack copy already holds what the trampoline pushed.</summary>
+    property PcMapper: TSamplePcMapper read FPcMapper write FPcMapper;
   end;
 
 /// <summary>Text for a walk's ending, for messages and tools.</summary>
@@ -2674,6 +2688,8 @@ var
 begin
   if Timing <> nil then
     QueryPerformanceCounter(T0);
+  if Assigned(FPcMapper) then
+    FPcMapper(Shot.Regs.Pc, Shot.Regs.Gpr[4]);
   Result := FModules.Walk(Shot.Regs, Shot.Stack, Frames, MaxFrames);
   Shot.Walk := Result;
   if Timing = nil then

@@ -388,6 +388,21 @@ The published description of epilogues admits a `ret` or an indirect `jmp`
 only; the relative `jmp` is the implementation's behaviour. A user breakpoint
 has always been safe here because it is a `$CC`.
 
+Measured again on 2026-11-29 with the engine's own counting probes
+(`DebuggerTests\CountingProbeTests.pas`, fixture `CountingSample`, same
+Windows build): with a counting probe on every line -- the call form at every
+site in a window, retargeted calls, jumps elsewhere -- exceptions raised below
+a call that is the last statement of a routine (its epilogue at the return
+address) and of a line reach their handlers as in the plain run, and the
+program's own `RtlCaptureStackBackTrace` (which unwinds with the same
+epilogue test) returns the same frames, with every return address passing the
+call-site test; with jumps allowed in the windows (rule 6 off) the same
+program does not end as it ends alone. A `pushfq` payload on the way to the
+callee of a retargeted call, or in front of displaced instructions, is not in
+any frame's window: the unwinder never reads a trampoline, because no return
+address is ever in one (calls are not displaced, and a retargeted call pushes
+the address it always pushed).
+
 ## x64 — what a walker has to implement
 
 Measured 2026-11-28 with `DebuggerCore\SampleWalk.pas` against dbghelp's

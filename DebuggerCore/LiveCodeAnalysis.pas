@@ -47,7 +47,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, System.SyncObjs,
-  DebugInfoTypes, DebugTarget, CodeMap, Disassembler, RoutineAnalysis;
+  DebugInfoTypes, DebugTarget, CodeMap, Disassembler, RoutineAnalysis, CountingProbeForms;
 
 type
   /// <summary>One loaded module, as the owner of the analysis describes it.</summary>
@@ -266,6 +266,25 @@ type
     function ConfirmedLineRecords(ModuleBase: UInt64; const Wanted: TArray<Cardinal>;
       WholeModule: Boolean; out Confirmed: TArray<Cardinal>; out Tally: TConfirmedLineTally;
       out WhyNot: string): Boolean;
+    /// <summary>The counting form of every line record of a module that the
+    /// routine analysis confirms (<c>CountingProbeForms.ChooseCountingForm</c>):
+    /// the plans a request for counting probes hands the engine.</summary>
+    /// <remarks>The same records as <c>ConfirmedLineRecords</c>, each with its
+    /// form, site and span, or <c>cfNone</c> and the reason. The routine's
+    /// bytes are read through the reader: the program's, under breakpoints and
+    /// probes.</remarks>
+    /// <param name="ModuleBase">Load address of the module.</param>
+    /// <param name="Wanted">Module-relative addresses; ignored with
+    /// <c>WholeModule</c>.</param>
+    /// <param name="WholeModule">True for every line record.</param>
+    /// <param name="Options">What the choice may use.</param>
+    /// <param name="Plans">One per confirmed record, ascending by record.</param>
+    /// <param name="Tally">Counts by verdict, as for <c>ConfirmedLineRecords</c>.</param>
+    /// <param name="WhyNot">When the result is False: why not now.</param>
+    /// <returns>False when the module cannot be analysed now.</returns>
+    function CountingProbePlans(ModuleBase: UInt64; const Wanted: TArray<Cardinal>; WholeModule: Boolean;
+      const Options: TCountingFormOptions; out Plans: TArray<TCountingFormChoice>;
+      out Tally: TConfirmedLineTally; out WhyNot: string): Boolean;
     /// <summary>Whether the analysis of a module was built without its second
     /// routine provider because that one was still indexing, and still is.</summary>
     /// <remarks>Cheap: builds nothing. Once it answers False, the next
@@ -371,7 +390,7 @@ type
 implementation
 
 uses
-  System.Diagnostics;
+  System.Diagnostics, System.Generics.Defaults;
 
 const
   PE_HEADER_PROBE = $400;
@@ -1053,6 +1072,155 @@ begin
     finally
       Found.Free;
     end;
+    LocalTally.SecondProviderPending := State.SecondPending;
+    LocalTally.Milliseconds := Clock.Elapsed.TotalMilliseconds;
+    Tally := LocalTally;
+    Result := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TLiveCodeAnalysis.CountingProbePlans(ModuleBase: UInt64; const Wanted: TArray<Cardinal>;
+  WholeModule: Boolean; const Options: TCountingFormOptions; out Plans: TArray<TCountingFormChoice>;
+  out Tally: TConfirmedLineTally; out WhyNot: string): Boolean;
+var
+  State: TModuleState;
+  Found: TList<TCountingFormChoice>;
+  LocalTally: TConfirmedLineTally;
+  Judged: TArray<Boolean>;
+  Wants: TArray<Boolean>;
+  Mode: TDisasmMachineMode;
+
+  // The routine's own bytes, read once per routine.
+  function RoutineBytes(const Analysis: TRoutineAnalysis): TBytes;
+  begin
+    Result := nil;
+    if Analysis.EndRva <= Analysis.StartRva then
+      Exit;
+    SetLength(Result, Analysis.EndRva - Analysis.StartRva);
+    var Got := FReader(State.Base + Analysis.StartRva, @Result[0], Length(Result));
+    if Got <> NativeUInt(Length(Result)) then
+      Result := nil;
+  end;
+
+  procedure Judge(const Analysis: TRoutineAnalysis; const Code: TBytes; const Line: TRoutineLine);
+  begin
+    if (Line.LineIndex >= 0) and (Line.LineIndex < Length(Judged)) then begin
+      if Judged[Line.LineIndex] then
+        Exit;
+      Judged[Line.LineIndex] := True;
+      if (Length(Wants) > 0) and not Wants[Line.LineIndex] then
+        Exit;
+    end;
+    Inc(LocalTally.Asked);
+    case Line.Verdict of
+      lvNotCode: begin
+        Inc(LocalTally.NotCode);
+        Exit;
+      end;
+      lvUnconfirmed: begin
+        Inc(LocalTally.Unconfirmed);
+        Exit;
+      end;
+    end;
+    var Choice: TCountingFormChoice;
+    if EntryIsUnproven(State, Line) then begin
+      Choice := Default(TCountingFormChoice);
+      Choice.LineRva := Line.Rva;
+      Choice.Reason  := cfrEntryUnproven;
+    end else
+      Choice := ChooseCountingForm(Mode, Analysis, Code, State.Base + Analysis.StartRva, Line, Options);
+    Inc(LocalTally.Confirmed);
+    Found.Add(Choice);
+  end;
+
+  procedure Sweep(const Analysis: TRoutineAnalysis);
+  begin
+    Inc(LocalTally.RoutinesAnalysed);
+    if not Analysis.Complete then
+      Inc(LocalTally.RoutinesIncomplete);
+    var Code := RoutineBytes(Analysis);
+    for var Line in Analysis.Lines do
+      Judge(Analysis, Code, Line);
+  end;
+
+  // Wanted as a flag per line record of the map; records nobody asked about
+  // are not judged at all.
+  procedure MarkWanted;
+  begin
+    var Map := State.Map;
+    SetLength(Wants, Length(Map.Lines));
+    for var Rva in Wanted do begin
+      var Index := Map.FindLine(Rva);
+      if Index < 0 then
+        Inc(LocalTally.NotALineRecord)
+      else
+        Wants[Index] := True;
+    end;
+  end;
+
+  function RoutineIsWanted(Routine: Integer): Boolean;
+  begin
+    if Length(Wants) = 0 then
+      Exit(True);
+    var Map := State.Map;
+    var First := Map.Routines[Routine].FirstLine;
+    for var I := First to First + Map.Routines[Routine].LineCount - 1 do
+      if Wants[I] then
+        Exit(True);
+    Result := False;
+  end;
+
+begin
+  Plans  := nil;
+  Tally  := Default(TConfirmedLineTally);
+  WhyNot := '';
+  LocalTally := Default(TConfirmedLineTally);
+  var Clock := TStopwatch.StartNew;
+  FLock.Enter;
+  try
+    State := StateFor(ModuleBase);
+    if (State = nil) or (State.Base <> ModuleBase) then begin
+      WhyNot := 'no module with a readable, relocated image and ready line records is loaded at that address';
+      Exit(False);
+    end;
+    if not EnsureWholeMap(State) then begin
+      WhyNot := 'its debug information cannot supply line records together with routine ranges';
+      Exit(False);
+    end;
+    if not State.Analyzer.Available then begin
+      WhyNot := 'the decoder is not available: ' + State.Analyzer.StatusText;
+      Exit(False);
+    end;
+    Mode := dmmLegacy32;
+    if State.Is64 then
+      Mode := dmmLong64;
+    var Map := State.Map;
+    SetLength(Judged, Length(Map.Lines));
+    if not WholeModule then
+      MarkWanted;
+    Found := TList<TCountingFormChoice>.Create;
+    try
+      for var R := 0 to High(Map.Routines) do
+        if (Map.Routines[R].LineCount > 0) and RoutineIsWanted(R) then
+          Sweep(State.Analyzer.Analyze(R));
+      // x64: the bodies of anonymous methods, which only .pdata knows.
+      for var U := 0 to High(State.Analyzer.UnmappedFunctions) do
+        Sweep(State.Analyzer.AnalyzeUnmapped(U));
+      Plans := Found.ToArray;
+    finally
+      Found.Free;
+    end;
+    TArray.Sort<TCountingFormChoice>(Plans, TComparer<TCountingFormChoice>.Construct(
+      function(const A, B: TCountingFormChoice): Integer
+      begin
+        if A.LineRva < B.LineRva then
+          Exit(-1);
+        if A.LineRva > B.LineRva then
+          Exit(1);
+        Result := 0;
+      end));
     LocalTally.SecondProviderPending := State.SecondPending;
     LocalTally.Milliseconds := Clock.Elapsed.TotalMilliseconds;
     Tally := LocalTally;

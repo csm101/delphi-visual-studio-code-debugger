@@ -1,6 +1,7 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 9 and 12; each
+Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 9, 10 without
+its `$CC`-entered form, and 12; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1826,6 +1827,64 @@ silent:
 - Refused, and not named above: `int3` / `int n`, `66` or `67` on a branch,
   `xbegin`, a RIP-relative operand that reaches its address only by wrapping,
   a memory reference or address-sized immediate pointing into the run.
+
+## Verified in increment 10: trampolines in the engine (three forms of four)
+
+2026-11-29. `CountingProbeForms.pas` (the form chosen per line record,
+`ICountingPatchTarget`), `CountingPatches.pas` (pools near the module,
+trampolines, payload, install and withdraw per span, overlay, address map),
+fixture `CountingSample`, `LineProbeCost -counting`. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Counting probes"; tests in `TEST_CATALOG.md`,
+"AP" (12). Suite: 1740 found / 1736 pass / 0 fail / 4 ignored.
+
+**Built:** the retargeted call (direct, and through memory as `90 E8`), the
+jump with a trampoline, the call form on x64. **Not built yet: the
+`$CC`-entered form**, the one for sites no cheap form fits; it only matters
+for `exactCounts`, and increment 11 starts with it. Until then such a record
+has no counting form (`cfNone`) and keeps the one-shot.
+
+**The equivalence test holds on both bitnesses.** With a counting probe on
+every line of an executable and a package, the fixture computes the same
+digest, the same in-process stack trace and the same call sites, and every
+fully probed line's count equals the program's own counter. A displaced
+instruction that faults, and payloads whose counters were made inaccessible
+(more than 100 faults), are redirected and the program does not notice.
+`PrebuildIdx -verify`, a real program of this repository, run with a counting
+probe on all 2 614 of its confirmed lines, still verifies: 2.4 billion passes
+counted, 1.6 s -> 6.7 s.
+
+| image | retargeted call | jump | call form | none |
+|---|---|---|---|---|
+| largest x64 (2 876 724 records, choice in 5.8 s) | 45.8 % | 44.7 % | 5.5 % | 3.9 % |
+| largest x86 (2 753 921 records, 5.0 s) | 40.7 % | 49.2 % | — | 10.1 % |
+
+The "none" share is increment 0's. A retargeted call is preferred where a jump
+would also fit, which moves a few points from the jump column.
+
+Without counting probes the breakpoint path costs the same within the spread
+of two runs.
+
+What was built differently from the sections above, or where they were
+silent:
+
+- `ICountingPatchTarget` is a sibling of `ICodePatchTarget`, not more methods
+  on it (that interface has a recording fake in the tests).
+- The flags are always saved around the payload: nothing proves them dead. On
+  x86 the counter is 64 bits, each half incremented atomically.
+- Pools of 256 KB per module region, never freed while the process lives;
+  every copy is checked by the relocator's checker before anything is written.
+- Stepping needs a rule the plan does not have: where the re-arm single step
+  of a breakpoint lands inside a trampoline.
+- Arming refuses a span that holds a one-shot `$CC`: one-shot and counting
+  probes on the same bytes are not mixed. A withdrawn site is never
+  reinstalled (increment 11's pause and clear must decide).
+- Routines whose entry only a MAP names get no counting form.
+- A contended `lock inc` on a line many threads run is expensive: the
+  multi-threaded `PrebuildIdx` ran 4.3 times slower.
+
+Fixed on the way, a defect of the released engine: the exit of a program that
+died of an exception (an exit code above `MaxInt`) raised `ERangeError` in the
+range-checked builds and went unreported.
 
 ## Verified in increment 12: the sampling walkers
 

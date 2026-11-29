@@ -828,8 +828,11 @@ event whose handler raised was never continued; a symbol reader's index thread
 that raised left its index pending for ever. Increment 9 is done: the
 instruction relocator that counting probes will need (0 failures over 251
 million relocated copies of both large images, checked by the decoder).
-Suite on the branch: 1728 found / 1724 pass / 0 fail / 4 ignored. Next: increment 10, trampolines in the
-engine. The release with coverage stage 1 and the debugger fixes (0.10.0)
+Increment 10 is done except its `$CC`-entered form: counting probes (retargeted
+call, jump with trampoline, call form on x64) install, count, step, fault and
+detach correctly on both bitnesses; not reachable from MCP yet. Suite on the
+branch: 1740 found / 1736 pass / 0 fail / 4 ignored. Next: increment 11,
+starting with the `$CC`-entered form, then hit counts in coverage. The release with coverage stage 1 and the debugger fixes (0.10.0)
 waits until the owner has used the branch on real projects; there is no
 deadline (owner, 2026-11-28).
 

@@ -4082,6 +4082,85 @@ an instruction whose meaning depends on its address in a way the decoder's
 text does not show would pass; none is known in user-mode code besides the
 ones refused (the traps) and `call`, which is never copied.
 
+## AP. Counting probes: trampolines in the engine (PROFILER_COVERAGE_PLAN.md increment 10)
+
+`DebuggerTests\CountingProbeTests.pas` (fixture `TCountingProbeTests`),
+protocol-free: every test drives `TDebugSession`. Fixture
+`DebuggerTests\TestTarget\CountingSample.dpr` (both bitnesses; it loads
+`TestPackage.bpl` twice). Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Counting probes". The program keeps its own counters (`Tick(n)` alone on its
+line) and a digest of what it computed, writes both with an in-process stack
+trace (`RtlCaptureStackBackTrace` plus the call-site test JCL applies), and
+every dynamic test compares that with an undebugged run. Every test but the
+rule 6 one runs on both bitnesses and collects its failures. Each hook's
+negative control was run by reverting it (results in the last column of the
+hooks table of the architecture section).
+
+- [x] **The forms the analysis chooses**
+      (`Forms_OfTheFixture_EveryFormIsChosen_AndRule6ShowsInTheChoice`), from
+      the file, nothing run: retargeted call and jump on both bitnesses, the
+      call form on x64 only; with rule 6 switched off the call form disappears
+      and the jumps take its sites.
+- [x] **Equivalence** (`Equivalence_ACountingProbeOnEveryLine_TheProgramComputesTheSame`):
+      a counting probe on every confirmed line of the executable and of the
+      package. Same digest, stack trace digest, frames and valid call sites,
+      package result and counters as alone, exit code 0; every form installed,
+      none refused; the probe count of every `Tick(n)` line whose records all
+      carry a probe equals the program's counter (at least 20 lines compared);
+      exactly one fault sent back (the read through nil that a jump displaces
+      in `NilRead`); the package armed in both mappings and counted across its
+      unload (a line counted twice). Covers loops, `case`, nested routines,
+      recursion, exceptions raised below a call that ends a line and a routine
+      (on x64 through frames whose return address is in a probed window: rule
+      6), `finally` run plainly and by an exception, a procedure variable (a
+      retargeted call through memory), four threads, module unload and reload,
+      and the program's own stack tracer.
+- [x] **Rule 6 is load-bearing, x64**
+      (`Rule6_JumpsWhereTheUnwinderReads_TheExceptionsReachNoHandler`): with
+      jumps allowed in the windows of return addresses the program does not
+      end as it ends alone.
+- [x] **Payload faults** (`FaultRedirect_PayloadsThatFault_AreSentBackToTheirSites`):
+      the counters made inaccessible, every payload faults at its first run;
+      more than 100 faults sent back, the program computes the same.
+- [x] **Breakpoints on a site of each form, in both orders**
+      (`Breakpoint_OnASiteOfEachForm_InBothOrders_StopsAndTheProgramComputesTheSame`):
+      an address breakpoint on a retargeted call, a jump and (x64) a call-form
+      site whose line runs at least twice, planted after the site and before
+      it (then the site is installed under it); it stops at the site, is
+      removed, the program computes the same and the line's count is
+      unchanged.
+- [x] **A breakpoint inside a span** (`Breakpoint_InsideASpan_TakesTheSiteAwayAndStops`):
+      on the second instruction a jump displaces; the site is taken away and
+      the breakpoint stops.
+- [x] **Steps across sites** (`Steps_AcrossCountingSites_LandWhereTheyLandWithoutThem`):
+      twelve steps over and twelve steps into from the first statement of
+      `Nested` (a breakpoint on a jump site), with and without probes: the
+      same lines.
+- [x] **Instruction steps refused** (`InstructionStep_WhileCountingSitesAreInstalled_IsRefusedWithTheReason`):
+      accepted before the request, refused after it with "counting probes" in
+      the reason.
+- [x] **A thread inside a payload** (`ThreadInsideAPayload_IsShownAtItsSite_AndAnEvaluationThereWorks`):
+      stopped on a jump site, the thread is put one instruction into the
+      payload (flags pushed): the address maps to the site with the push
+      added, frame 0 is the site and the stack is the stack at the site, an
+      evaluation that calls a routine of the program (`Twice(21)`) runs on
+      that thread, and the program computes the same.
+- [x] **Detach** (`Detach_WithCountingSites_TheProgramRunsOnAndComputesTheSame`):
+      attached with killOnDetach false, refused without the acceptance;
+      accepted, detached before the second half: the program computes what
+      it computes alone and a site holds the program's bytes again.
+- [x] **Readers and memory writes** (`MemoryWrite_OverASpan_TakesTheSiteAwayFirst`):
+      `ReadCodeMemoryAt` and `ReadProcessMemoryAt` show the file's bytes at an
+      installed jump site; a write of the program's byte into the span takes
+      the site away first and the target holds the program's bytes.
+- [x] **Inert without a request** (`WithoutCountingProbes_NothingIsAllocatedAndNothingMapped`):
+      a whole run, no pool reserved, nothing installed, no address mapped.
+- [ ] Not tested: a data breakpoint reported from inside a trampoline (the
+      mapping is in place, no fixture writes a watched cell from a displaced
+      instruction); a fault of another thread in a trampoline while a
+      synthetic call runs; the sampler's `PcMapper` (no sampler is wired to a
+      session yet); the call form refused under hardware shadow stacks.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

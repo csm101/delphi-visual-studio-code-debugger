@@ -37,7 +37,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections,
-  CodePatchMap, LiveCodeAnalysis;
+  CodePatchMap, CountingProbeForms, LiveCodeAnalysis;
 
 type
   /// <summary>One request for line probes in one module.</summary>
@@ -53,6 +53,14 @@ type
     /// <summary>Must be True for a process attached to with killOnDetach
     /// false (see <c>TCodePatchArmRequest</c>).</summary>
     AcceptBreakpointBytesLeftBehindIfTheDebuggerDies: Boolean;
+    /// <summary>True for COUNTING probes (a retargeted call, a jump or the
+    /// call form, chosen per record by the routine analysis:
+    /// CountingProbeForms.pas) instead of one-shots. A record no counting form
+    /// fits gets nothing; which fallback it deserves is the caller's choice.
+    /// Fixed by the first request for a module.</summary>
+    Counting: Boolean;
+    /// <summary>With <c>Counting</c>: what the choice of forms may use.</summary>
+    CountingOptions: TCountingFormOptions;
   end;
 
   /// <summary>Where a request stands for the current mapping of its module.</summary>
@@ -95,6 +103,15 @@ type
     Tally: TConfirmedLineTally;
     /// <summary>What the engine did with the confirmed ones.</summary>
     Outcome: TCodePatchArmOutcome;
+    /// <summary>A request for counting probes.</summary>
+    Counting: Boolean;
+    /// <summary>Counting: the forms the routine analysis chose, over the
+    /// confirmed records of the last arming.</summary>
+    Forms: array[TCountingForm] of Integer;
+    /// <summary>Counting: why the records without a form got none.</summary>
+    NoForm: array[TCountingFormReason] of Integer;
+    /// <summary>Counting: what the engine did with the forms.</summary>
+    CountingOutcome: TCountingArmOutcome;
   end;
 
   /// <summary>The engine of the live process, or nil when there is none.</summary>
@@ -130,12 +147,15 @@ type
     FStanding: TObjectList<TStanding>;
     // Results taken from an engine that has gone away, by key.
     FKept:     TDictionary<string, TArray<Cardinal>>;
+    FKeptCounts: TDictionary<string, TArray<TCountingProbeCount>>;
     // Every key a request was ever made under: a withdrawn request leaves its
     // results behind, and they are taken over from the engine like the others.
     FKeys:     TList<string>;
     function  Find(const ModuleName: string): TStanding;
     function  IsWaiting(Standing: TStanding): Boolean;
     procedure TryArm(Standing: TStanding; const AtWhat: string);
+    procedure TryArmCounting(Standing: TStanding; const Target: ICodePatchTarget; Base: UInt64;
+      const AtWhat: string);
     procedure ArmWhatIsDue(const LoadedModule: string; RelocatedBase: UInt64; OnlyWaiting: Boolean;
       const Otherwise: string);
     procedure Log(const Text: string);
@@ -167,6 +187,12 @@ type
     /// <returns>Module-relative addresses, ascending. Valid while the process
     /// runs and after it has ended.</returns>
     function Hits(const ModuleName: string): TArray<Cardinal>;
+    /// <summary>The counts of the counting probes of a module.</summary>
+    /// <param name="ModuleName">The module.</param>
+    /// <returns>One entry per line record that carried a counting probe,
+    /// ascending. Valid while the process runs and after it has ended (the
+    /// values read last).</returns>
+    function Counts(const ModuleName: string): TArray<TCountingProbeCount>;
     /// <summary>Where the request for a module stands.</summary>
     /// <param name="ModuleName">The module.</param>
     /// <param name="Report">The report.</param>
@@ -229,12 +255,14 @@ begin
   FLookup   := Lookup;
   FStanding := TObjectList<TStanding>.Create(True);
   FKept     := TDictionary<string, TArray<Cardinal>>.Create;
+  FKeptCounts := TDictionary<string, TArray<TCountingProbeCount>>.Create;
   FKeys     := TList<string>.Create;
 end;
 
 destructor TLineProbeHost.Destroy;
 begin
   FKeys.Free;
+  FKeptCounts.Free;
   FKept.Free;
   FStanding.Free;
   inherited;
@@ -302,6 +330,11 @@ begin
       Exit;
   end;
 
+  if Standing.Request.Counting then begin
+    TryArmCounting(Standing, Target, Base, AtWhat);
+    Exit;
+  end;
+
   var Confirmed: TArray<Cardinal>;
   var Tally: TConfirmedLineTally;
   var WhyNot: string;
@@ -347,6 +380,70 @@ begin
      Outcome.OwnBreakpointInstruction, Outcome.WriteCalls, Tally.Milliseconds, Outcome.Milliseconds]));
 end;
 
+// A request for counting probes: the routine analysis chooses a form per
+// confirmed record (CountingProbeForms.pas), the engine installs them
+// (ICountingPatchTarget), each site checked again against the live process.
+procedure TLineProbeHost.TryArmCounting(Standing: TStanding; const Target: ICodePatchTarget; Base: UInt64;
+  const AtWhat: string);
+begin
+  var Counting: ICountingPatchTarget;
+  if not Supports(Target, ICountingPatchTarget, Counting) then begin
+    Standing.Report.State      := lpsRefused;
+    Standing.Report.ModuleBase := Base;
+    Standing.Report.Note       := 'the engine has no counting probes';
+    Exit;
+  end;
+  var Plans: TArray<TCountingFormChoice>;
+  var Tally: TConfirmedLineTally;
+  var WhyNot: string;
+  if not FAnalysis.CountingProbePlans(Base, Standing.Request.Rvas, Standing.Request.WholeModule,
+       Standing.Request.CountingOptions, Plans, Tally, WhyNot) then begin
+    Standing.Report.State      := lpsWaitingForAnalysis;
+    Standing.Report.ModuleBase := Base;
+    Standing.Report.Note       := WhyNot;
+    Exit;
+  end;
+  var Request := Default(TCountingArmRequest);
+  Request.ModuleBase := Base;
+  Request.ResultKey  := Standing.Key;
+  Request.Plans      := Plans;
+  Request.AcceptBytesLeftBehindIfTheDebuggerDies := Standing.Request.AcceptBreakpointBytesLeftBehindIfTheDebuggerDies;
+  var Outcome: TCountingArmOutcome;
+  var Refusal: string;
+  if not Counting.ArmCountingProbes(Request, Outcome, Refusal) then begin
+    Standing.Report.State      := lpsRefused;
+    Standing.Report.ModuleBase := Base;
+    Standing.Report.Note       := Refusal;
+    Exit;
+  end;
+  if Standing.ArmedBase <> Base then
+    Inc(Standing.Report.Loads);
+  Standing.ArmedBase         := Base;
+  Standing.Stale             := False;
+  Standing.Report.State      := lpsArmed;
+  Standing.Report.Note       := '';
+  Standing.Report.ArmedAt    := AtWhat;
+  Standing.Report.ModuleBase := Base;
+  Standing.Report.Partial    := Tally.SecondProviderPending;
+  Standing.Report.Tally      := Tally;
+  Standing.Report.Counting   := True;
+  Standing.Report.CountingOutcome := Outcome;
+  for var Form := Low(TCountingForm) to High(TCountingForm) do
+    Standing.Report.Forms[Form] := 0;
+  for var Reason := Low(TCountingFormReason) to High(TCountingFormReason) do
+    Standing.Report.NoForm[Reason] := 0;
+  for var Plan in Plans do begin
+    Inc(Standing.Report.Forms[Plan.Form]);
+    if Plan.Form = cfNone then
+      Inc(Standing.Report.NoForm[Plan.Reason]);
+  end;
+  Log(Format('counting probes: %s at $%x armed at %s: %d confirmed, %d retargeted calls, %d jumps, ' +
+    '%d call forms planned, %d without a form; %d installed, %d refused; analysis %.1f ms, install %.1f ms',
+    [Standing.Key, Base, AtWhat, Tally.Confirmed, Standing.Report.Forms[cfRetargetedCall],
+     Standing.Report.Forms[cfJump], Standing.Report.Forms[cfCallForm], Standing.Report.Forms[cfNone],
+     Outcome.InstalledTotal, Outcome.RefusedTotal, Tally.Milliseconds, Outcome.Milliseconds]));
+end;
+
 function TLineProbeHost.Arm(const Request: TLineProbeRequest; out Report: TLineProbeReport): Boolean;
 begin
   var Standing := Find(Request.ModuleName);
@@ -383,10 +480,26 @@ begin
     var Standing := FStanding[I];
     if (ModuleName <> '') and (Standing.Key <> LowerCase(ModuleName)) then
       Continue;
-    if (Target <> nil) and (Standing.ArmedBase <> 0) then
-      Target.DisarmProbes(Standing.ArmedBase);
+    var Counting: ICountingPatchTarget;
+    if (Target <> nil) and (Standing.ArmedBase <> 0) then begin
+      if Standing.Request.Counting and Supports(Target, ICountingPatchTarget, Counting) then
+        Counting.DisarmCountingProbes(Standing.ArmedBase)
+      else
+        Target.DisarmProbes(Standing.ArmedBase);
+    end;
     FStanding.Delete(I);
   end;
+end;
+
+function TLineProbeHost.Counts(const ModuleName: string): TArray<TCountingProbeCount>;
+begin
+  var Key := LowerCase(ModuleName);
+  var Counting: ICountingPatchTarget;
+  var Target := FEngine();
+  if (Target <> nil) and Supports(Target, ICountingPatchTarget, Counting) then
+    Exit(Counting.CountingProbeCounts(Key));
+  if not FKeptCounts.TryGetValue(Key, Result) then
+    Result := nil;
 end;
 
 function TLineProbeHost.Hits(const ModuleName: string): TArray<Cardinal>;
@@ -482,14 +595,20 @@ procedure TLineProbeHost.EngineGoingAway(const Engine: ICodePatchTarget);
 begin
   if Engine = nil then
     Exit;
-  for var Key in FKeys do
+  var Counting: ICountingPatchTarget;
+  var HasCounting := Supports(Engine, ICountingPatchTarget, Counting);
+  for var Key in FKeys do begin
     FKept.AddOrSetValue(Key, Engine.ProbeHits(Key));
+    if HasCounting then
+      FKeptCounts.AddOrSetValue(Key, Counting.CountingProbeCounts(Key));
+  end;
   ProcessGone;
 end;
 
 procedure TLineProbeHost.NewProcess;
 begin
   FKept.Clear;
+  FKeptCounts.Clear;
   for var Standing in FStanding do begin
     Standing.ArmedBase := 0;
     Standing.Report.Loads      := 0;
