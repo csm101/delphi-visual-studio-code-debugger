@@ -876,6 +876,31 @@ until the owner has used the branch on real projects; there is no deadline
 4. **Much later: continuous testing** — rebuild and re-run the affected tests on
    every change. Not planned yet.
 
+Distribution, a third channel beside the VS Code extension and the GitHub
+release with `Setup.exe` (owner, 2026-11-29; not scheduled yet):
+
+- **A Claude Code plugin** that installs the MCP server without VS Code and
+  keeps it updated through the plugin marketplace's own updates. Feasible: the
+  maintainer's .NET-for-Android debugger already ships this way
+  (`net-android-debugger-profiler\plugin\.claude-plugin\plugin.json`: a
+  `mcpServers` entry pointing at `${CLAUDE_PLUGIN_ROOT}/bin/<server>.exe`, a
+  `marketplace.json` beside it). What it needs here:
+  - a marketplace that Claude Code can update from (a git repository, or a
+    branch of this one, holding the plugin folder per release), and the
+    plugin's version derived from the one source of truth,
+    `install\mca-software.delphi-debugger\package.json`, by
+    `scripts\make_release.bat`;
+  - the binaries in the plugin: `DelphiDebuggerMcp.exe` and `Zydis.dll` (a
+    few MB per release in git), or a small launcher that fetches the release
+    asset on first run; to be decided;
+  - one server name, `delphi-debugger`, whichever channel installed it:
+    `Setup.exe` registers the server with Claude Code too, so the plugin and
+    `Setup.exe` must detect each other and not register it twice;
+  - a skill with the operating guide (when to launch, attach, stop, collect
+    coverage; the waits), as the .NET-for-Android plugin has;
+  - Windows only: on another OS the server is not started and the plugin says
+    why.
+
 Everything below keeps its own status and is not scheduled ahead of these.
 
 Integration with delphi-devkit (DDK), in this order:
