@@ -115,7 +115,39 @@ type
     // flight must resume exactly as it was, or the trap it did not ask for is
     // mistaken for progress.
     StepOffOnly: Boolean;
+    // The instruction at VA is a system call (syscall, sysenter, int n): it
+    // may wait in the kernel for another thread, so no thread is held for it
+    // (TWinDebugger.ApplyRearmHold).
+    AtSystemCall: Boolean;
   end;
+
+  // A thread running past a `rep` string instruction (TWinDebugger.
+  // StartRunPast). A single step retires one iteration of such an instruction
+  // and leaves the thread on it, so the engine plants a one-shot at the
+  // instruction after it and lets the thread run there.
+  TRunPast = record
+    // The `rep` instruction, and the instruction after it.
+    FromVA: UInt64;
+    ToVA:   UInt64;
+    // The run is the rest of a breakpoint's re-arm: the byte at FromVA is away
+    // until the thread reaches ToVA (its pending re-arm stays recorded).
+    OwesRearm: Boolean;
+    // A one-shot of the run's own was planted at ToVA; False when a record
+    // already sat there and its hit ends the run instead.
+    OwnOneShot: Boolean;
+  end;
+
+  /// <summary>What the line record at a routine's entry is
+  /// (TWinDebugger.EntryRecordKind).</summary>
+  TEntryRecordKind = (
+    /// <summary>The routine's <c>begin</c>: a preamble follows, and the body
+    /// starts at the next line record.</summary>
+    erkPreamble,
+    /// <summary>The routine's first statement: no preamble was compiled.</summary>
+    erkStatement,
+    /// <summary>The entry's code could not be read.</summary>
+    erkUnknown
+  );
 
   // A module event the pump of a synthetic call saw (an evaluation that loads
   // or frees a library). The main loop is not running then; it does what such
@@ -325,6 +357,14 @@ type
     // ends: the thread's single step, an exception raised by the instruction
     // itself (CompletePendingRearm), the thread's exit.
     FPendingRearms: TDictionary<DWORD, TPendingRearm>;
+    // Threads suspended while a thread that owes a re-arm runs the instruction
+    // under a breakpoint whose byte is away: without the hold, any other thread
+    // passed the breakpoint in that window (ApplyRearmHold).
+    FRearmHeldTids: TList<DWORD>;
+    // Threads running past a `rep` string instruction to the instruction after
+    // it: the rest of a breakpoint's re-arm, or a step that met one
+    // (StartRunPast). Keyed by thread.
+    FRunPasts: TDictionary<DWORD, TRunPast>;
     FPendingContinueStatus: DWORD; // DBG_CONTINUE or DBG_EXCEPTION_NOT_HANDLED for next resume
     FIsStopped:            Boolean; // True between ReportStopped and resume command
     FPauseRequested:       Boolean; // True after ckPause, until injected BP fires
@@ -721,6 +761,56 @@ type
     // not come.
     procedure ArmPendingRearm(Tid: DWORD; VA: UInt64; StepOffOnly: Boolean);
     procedure CompletePendingRearm(Tid: DWORD; ThreadIsAlive: Boolean; const Why: string);
+    // The hold (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Persistent breakpoint
+    // re-arming", "The other threads are held"). A thread that owes a re-arm
+    // RUNS when it can execute its instruction now, the byte being away for
+    // it: it is not frozen by a step's isolation, whose owners have their byte
+    // planted again (ParkFrozenRearmOwners).
+    function  RearmOwnerRuns(Tid: DWORD): Boolean;
+    // A thread that owes a re-arm runs, and none of them is about to execute a
+    // system call (which may wait for a held thread).
+    function  RearmHoldIsNeeded: Boolean;
+    // Every thread that does not owe a re-arm is suspended once, every owner
+    // that runs is not; nothing while the process is stopped or a pause is
+    // being asked for.
+    procedure ApplyRearmHold;
+    procedure ReleaseRearmHold(const Why: string);
+    // After a re-arm completed or was armed: the hold follows.
+    procedure RearmOwnersChanged;
+    // Owners a step's isolation froze cannot run their instruction: their byte
+    // goes back meanwhile, and they take it away again when they trap on it.
+    procedure ParkFrozenRearmOwners;
+    // The instruction at VA as the program has it.
+    function  ProgramBytesAt(VA: UInt64; out Bytes: TBytes): Integer;
+    // Length of the `rep` string instruction at VA, or 0.
+    function  RepStringLengthAt(VA: UInt64): Integer;
+    // Starts a run past the `rep` instruction at FromVA to ToVA (TRunPast).
+    procedure StartRunPast(Tid: DWORD; FromVA, ToVA: UInt64; OwesRearm: Boolean);
+    // A breakpoint event at the end of a thread's run past a `rep`: the run is
+    // over (the re-arm it owed completed). True when the event was dealt with
+    // completely; False leaves it to the record that sits at the address.
+    function  FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64): Boolean;
+    // Drops a thread's run (its one-shot goes); the re-arm it owed is the
+    // caller's to complete.
+    procedure AbandonRunPast(Tid: DWORD);
+    // Another thread's run ends at ToVA too: the one-shot there is its own now.
+    // True when there was one.
+    function  HandOverRunPastOneShot(ToVA: UInt64): Boolean;
+    // Drops the runs that belong to a step (they owe no re-arm): the step is over.
+    procedure AbandonStepRunPasts;
+    // A step goes on: the trap flag, or a run past the `rep` instruction the
+    // thread stands on.
+    procedure KeepSingleStepping(Tid: DWORD; PcVA: UInt64);
+    // The single step of the stepping thread, or what stands for one (the end
+    // of a run past a `rep`), judged by the step mode in flight.
+    procedure JudgeSingleStepLanding(const Ev: TDebugEvent; ExcAddr: UInt64);
+    // A breakpoint that did not stop, at the resume address of a range step
+    // over, hit by the stepping thread in the stepped frame: the step's resume
+    // landing, which its one-shot could not be planted for.
+    function  StepResumeLandsOnBreakpoint(BpVA: UInt64; Tid: DWORD): Boolean;
+    // What the resume one-shot of a range step over does when it fires: stop on
+    // a new line, or single-step on.
+    procedure LandOnStepResume(const Ev: TDebugEvent; BpVA: UInt64);
     // The module at Base is mapped but not yet relocated: watch its entry point.
     // LoadedBefore: its load is over (its entry point has run), so it is
     // relocated by definition.
@@ -994,9 +1084,20 @@ type
     function  ExcStepLandedAt(BpVA: UInt64; Tid: DWORD): Boolean;
     procedure EndExceptionStep;
     procedure ApplyAllBreakpoints;
+    // Source breakpoints registered before the image could be read: their
+    // address is decided again from their line record, now that the entry's
+    // code says whether its record is a `begin` or a first statement.
+    procedure RebindSourceBreakpointsOfTheStartup;
+    // A source record of the same file and line at the same address, among
+    // the records before Index.
+    function  SourceRecordExistsBefore(Index: Integer; const BP: TBreakpointRec): Boolean;
     // Moves a breakpoint that landed on a routine's ENTRY (a `begin` line) to
     // the first address of its body, where the parameters are actually spilled.
     function  BreakpointBodyRva(Rva: UInt64): UInt64;
+    // What the line record at a routine's entry is: the routine's `begin` (the
+    // code there is a preamble), its first statement, or unknown (the code
+    // cannot be read yet). FuncStartRva is the routine's entry.
+    function  EntryRecordKind(FuncStartRva: UInt64): TEntryRecordKind;
     procedure ClearBreakpointsByFile(const SourceFile: string);
     procedure UnpatchBpAtRip(Tid: DWORD = 0; ContinueStatus: DWORD = DBG_CONTINUE);
     // Freeze every thread except StepTid for the duration of a step; thaw them
@@ -1821,6 +1922,8 @@ begin
   FBreakpoints   := TList<TBreakpointRec>.Create;
   FRefusedPlantVAs := TList<UInt64>.Create;
   FPendingRearms   := TDictionary<DWORD, TPendingRearm>.Create;
+  FRearmHeldTids   := TList<DWORD>.Create;
+  FRunPasts        := TDictionary<DWORD, TRunPast>.Create;
   FRelocationWatch := TDictionary<UInt64, UInt64>.Create;
   FCommandQueue  := TQueue<TCommand>.Create;
   FDllBases      := TDictionary<string, UInt64>.Create;
@@ -1864,6 +1967,8 @@ begin
   FBreakpoints.Free;
   FRelocationWatch.Free;
   FPendingRearms.Free;
+  FRearmHeldTids.Free;
+  FRunPasts.Free;
   FRefusedPlantVAs.Free;
   FCommandQueue.Free;
   FDllBases.Free;
@@ -2740,8 +2845,17 @@ begin
   var Pending: TPendingRearm;
   Pending.VA          := VA;
   Pending.StepOffOnly := StepOffOnly;
+  // Read once here, not at every continue the hold is decided at.
+  var Bytes: TBytes;
+  var Got := ProgramBytesAt(VA, Bytes);
+  Pending.AtSystemCall := (Got > 0) and IsSystemCallInstruction(Bytes, Got);
   FPendingRearms.AddOrSetValue(Tid, Pending);
   SetTrapFlag(Tid, True);
+  // A thread a step's isolation keeps frozen (a hit queued behind the step's
+  // start) cannot run its instruction until the step ends: the byte goes back
+  // meanwhile, so that the stepping thread meets it.
+  if FStepFrozenTids.Contains(Tid) then
+    ParkFrozenRearmOwners;
 end;
 
 // The single step a pending re-arm waits for will not come: the instruction
@@ -2753,6 +2867,9 @@ end;
 procedure TWinDebugger.CompletePendingRearm(Tid: DWORD; ThreadIsAlive: Boolean;
   const Why: string);
 begin
+  // A run past a `rep` the thread was making ends with it (an exception mid
+  // way, the thread's exit): its one-shot goes too.
+  AbandonRunPast(Tid);
   var Pending: TPendingRearm;
   if not FPendingRearms.TryGetValue(Tid, Pending) then
     Exit;
@@ -2762,6 +2879,280 @@ begin
   RearmInt3At(Pending.VA);
   DapLog(Format('Pending re-arm of $%x on tid %d completed without its single step: %s',
     [Pending.VA, Tid, Why]));
+end;
+
+{ ---------------------------------------------------------------------------
+  The other threads are held while a breakpoint's byte is away
+  (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Persistent breakpoint re-arming").
+
+  The byte of a breakpoint is taken away for ONE thread and ONE instruction.
+  Every other thread used to run in that window, and with threads passing a
+  breakpoint in a tight loop the byte was away for most of the time the
+  process ran: a third thread passed a conditional breakpoint eight times out
+  of eight without a stop. So while a thread that owes a re-arm runs its
+  instruction, every other thread is suspended (once, whatever else suspended
+  it), and released when no owner runs any more.
+
+  Chosen over executing the instruction out of line (a displaced copy, the
+  relocator): every instruction can be held for, a copy only of what the
+  relocator can relocate, and a second mechanism would have been needed for
+  the rest anyway. The cost is two calls per other thread and pass of a
+  breakpoint that does not stop (measured: docs/DAP_DEBUGGER_ARCHITECTURE.md).
+
+  What it must not do:
+    - hold a thread that owes a re-arm itself: two threads at one breakpoint
+      run their instructions side by side (each under its trap flag);
+    - wait on an owner that cannot run: a step's isolation freezes threads,
+      and an owner frozen so has its byte planted again
+      (ParkFrozenRearmOwners) and takes it away when it traps on it;
+    - hold across a system call (syscall / sysenter / int n): the one
+      instruction can wait in the kernel for a held thread. No hold then;
+    - outlive a stop (a synthetic call at the stop runs the program), a pause
+      (the break-in thread must run), a detach or the process.
+  --------------------------------------------------------------------------- }
+
+function TWinDebugger.RearmOwnerRuns(Tid: DWORD): Boolean;
+begin
+  Result := FPendingRearms.ContainsKey(Tid) and not FStepFrozenTids.Contains(Tid);
+end;
+
+function TWinDebugger.RearmHoldIsNeeded: Boolean;
+begin
+  Result := False;
+  for var Owing in FPendingRearms do begin
+    if FStepFrozenTids.Contains(Owing.Key) then
+      Continue;
+    if Owing.Value.AtSystemCall then
+      Exit(False);
+    Result := True;
+  end;
+end;
+
+// Decided at every continue while a re-arm is owed or a thread is held
+// (ContinueEvent), so that no event is released into a process where an
+// owner runs and the others are not held -- and at no other moment: a hit's
+// condition can call a function in the program, which must find the other
+// threads running as it did before (FInRemoteCall).
+procedure TWinDebugger.ApplyRearmHold;
+begin
+  if FIsStopped or FPauseRequested or (FInRemoteCall <> 0) or not RearmHoldIsNeeded then begin
+    ReleaseRearmHold('no thread owes a re-arm that runs');
+    Exit;
+  end;
+  for var KV in FThreads do begin
+    if KV.Value = 0 then
+      Continue;
+    var Held := FRearmHeldTids.Contains(KV.Key);
+    if RearmOwnerRuns(KV.Key) then begin
+      // It owes a re-arm itself now (a hit queued while others were held):
+      // it runs its instruction like every other owner.
+      if Held then begin
+        ResumeThread(KV.Value);
+        FRearmHeldTids.Remove(KV.Key);
+      end;
+      Continue;
+    end;
+    if (not Held) and (SuspendThread(KV.Value) <> DWORD(-1)) then
+      FRearmHeldTids.Add(KV.Key);
+  end;
+end;
+
+procedure TWinDebugger.ReleaseRearmHold(const Why: string);
+begin
+  if FRearmHeldTids.Count = 0 then
+    Exit;
+  for var Tid in FRearmHeldTids do begin
+    var TH := ThreadHandle(Tid);
+    if TH <> 0 then
+      ResumeThread(TH);
+  end;
+  FRearmHeldTids.Clear;
+end;
+
+procedure TWinDebugger.RearmOwnersChanged;
+begin
+  if FPendingRearms.Count = 0 then
+    ReleaseRearmHold('every re-arm is complete')
+  else
+    ApplyRearmHold;
+end;
+
+procedure TWinDebugger.ParkFrozenRearmOwners;
+begin
+  for var Owing in FPendingRearms.ToArray do begin
+    if not FStepFrozenTids.Contains(Owing.Key) then
+      Continue;
+    // Another owner of the same address runs: the byte stays away for it.
+    var Shared := False;
+    for var Other in FPendingRearms do
+      if (Other.Key <> Owing.Key) and (Other.Value.VA = Owing.Value.VA) and RearmOwnerRuns(Other.Key) then
+        Shared := True;
+    if Shared or (PlantedRecordAt(Owing.Value.VA) >= 0) then
+      Continue;
+    RearmInt3At(Owing.Value.VA);
+    DapLog(Format('Re-arm of $%x owed by tid %d, frozen by a step: planted again until the thread runs',
+      [Owing.Value.VA, Owing.Key]));
+  end;
+end;
+
+function TWinDebugger.ProgramBytesAt(VA: UInt64; out Bytes: TBytes): Integer;
+begin
+  SetLength(Bytes, 16);
+  Result := Integer(ReadCodeMemoryAt(VA, @Bytes[0], Length(Bytes)));
+  if Result < 0 then
+    Result := 0;
+end;
+
+function TWinDebugger.RepStringLengthAt(VA: UInt64): Integer;
+begin
+  var Bytes: TBytes;
+  var Got := ProgramBytesAt(VA, Bytes);
+  if Got <= 0 then
+    Exit(0);
+  Result := RepStringInstructionLength(Bytes, Got, TargetLayout.PointerSize = 8);
+end;
+
+{ ---------------------------------------------------------------------------
+  A run past a `rep` string instruction (docs/DAP_DEBUGGER_ARCHITECTURE.md,
+  "Persistent breakpoint re-arming", "A breakpoint on a rep instruction").
+
+  Under the trap flag such an instruction traps once per ITERATION, with the
+  program counter still on it. Two things single-step it:
+
+    - a breakpoint's re-arm: the single step retired one iteration, and the
+      byte went back under a thread that had not finished the instruction, so
+      the breakpoint stopped once per iteration (six continues, six stops at
+      one `rep movsb`, both bitnesses);
+    - a step into or over: one event per iteration, and a step into gave up
+      after 10 000 of them, in the middle of the instruction.
+
+  Both now run to the instruction after it on a one-shot, as an instruction
+  step already did: the re-arm completes there (the other threads stay held
+  meanwhile), and the landing is judged as the landing of the single step
+  that would have completed the instruction. A record already at that address
+  (a user breakpoint, an instruction step's own one-shot) ends the run with
+  its hit instead.
+  --------------------------------------------------------------------------- }
+
+procedure TWinDebugger.StartRunPast(Tid: DWORD; FromVA, ToVA: UInt64; OwesRearm: Boolean);
+begin
+  AbandonRunPast(Tid);
+  var Run: TRunPast;
+  Run.FromVA     := FromVA;
+  Run.ToVA       := ToVA;
+  Run.OwesRearm  := OwesRearm;
+  Run.OwnOneShot := FindBreakpointByVA(ToVA) < 0;
+  if Run.OwnOneShot then begin
+    var BP := Default(TBreakpointRec);
+    BP.VA        := ToVA;
+    BP.IsOneShot := True;
+    BP.RunPast   := True;
+    PlantInt3(BP);
+    FBreakpoints.Add(BP);
+  end;
+  FRunPasts.AddOrSetValue(Tid, Run);
+  DapLog(Format('Run past the rep instruction at $%x to $%x on tid %d (re-arm owed: %s, own one-shot: %s)',
+    [FromVA, ToVA, Tid, BoolToStr(OwesRearm, True), BoolToStr(Run.OwnOneShot, True)]));
+end;
+
+procedure TWinDebugger.AbandonRunPast(Tid: DWORD);
+begin
+  var Run: TRunPast;
+  if not FRunPasts.TryGetValue(Tid, Run) then
+    Exit;
+  FRunPasts.Remove(Tid);
+  if not Run.OwnOneShot then
+    Exit;
+  // Another thread's run that ends at the same address found this record there
+  // and planted none: the record stays, and is that run's now.
+  if HandOverRunPastOneShot(Run.ToVA) then
+    Exit;
+  for var I := FBreakpoints.Count - 1 downto 0 do
+    if FBreakpoints[I].RunPast and (FBreakpoints[I].VA = Run.ToVA) then
+      DeleteBreakpointRecord(I);
+end;
+
+function TWinDebugger.HandOverRunPastOneShot(ToVA: UInt64): Boolean;
+begin
+  Result := False;
+  for var Other in FRunPasts.ToArray do begin
+    if Other.Value.ToVA <> ToVA then
+      Continue;
+    var Taken := Other.Value;
+    Taken.OwnOneShot := True;
+    FRunPasts[Other.Key] := Taken;
+    Result := True;
+  end;
+end;
+
+procedure TWinDebugger.AbandonStepRunPasts;
+begin
+  for var Run in FRunPasts.ToArray do
+    if not Run.Value.OwesRearm then
+      AbandonRunPast(Run.Key);
+end;
+
+function TWinDebugger.FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64): Boolean;
+begin
+  Result := False;
+  var Tid := Ev.dwThreadId;
+  var Run: TRunPast;
+  if (not FRunPasts.TryGetValue(Tid, Run)) or (Run.ToVA <> BpVA) then
+    Exit;
+  FRunPasts.Remove(Tid);
+  var StepOffOnly := False;
+  if Run.OwesRearm then begin
+    var Pending: TPendingRearm;
+    if FPendingRearms.TryGetValue(Tid, Pending) then begin
+      StepOffOnly := Pending.StepOffOnly;
+      FPendingRearms.Remove(Tid);
+      RearmInt3At(Pending.VA);
+    end;
+  end;
+  DapLog(Format('Run past the rep instruction at $%x ended at $%x on tid %d', [Run.FromVA, BpVA, Tid]));
+  // The hit belongs to the record that sat at the address already.
+  if not Run.OwnOneShot then
+    Exit;
+  if HandOverRunPastOneShot(BpVA) then begin
+    // Another thread's run ends here too and relies on the record: it stays,
+    // and this thread steps over its byte as over any breakpoint's (the byte
+    // goes back after its next instruction).
+    SuspendInt3At(BpVA);
+    ArmPendingRearm(Tid, BpVA, False);
+  end else begin
+    for var I := FBreakpoints.Count - 1 downto 0 do
+      if FBreakpoints[I].RunPast and (FBreakpoints[I].VA = BpVA) then
+        DeleteBreakpointRecord(I);
+    // A record added at the address since (a breakpoint set at a stop
+    // meanwhile) takes the hit as usual.
+    if FindBreakpointByVA(BpVA) >= 0 then
+      Exit;
+  end;
+  SetRIP(Tid, BpVA);
+  FStoppedTid := Tid;
+  Result := True;
+  if StepOffOnly then begin
+    ContinueEvent(Ev.dwProcessId, Tid, DBG_CONTINUE);
+    Exit;
+  end;
+  // The landing of the single step that would have completed the instruction.
+  var Landing := Ev;
+  Landing.Exception.ExceptionRecord.ExceptionAddress := Pointer(BpVA);
+  JudgeSingleStepLanding(Landing, BpVA);
+end;
+
+procedure TWinDebugger.KeepSingleStepping(Tid: DWORD; PcVA: UInt64);
+begin
+  var RepLength := RepStringLengthAt(PcVA);
+  if RepLength > 0 then begin
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+    StartRunPast(Tid, PcVA, PcVA + UInt64(RepLength), False);
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+    ContinueEvent(FProcessId, Tid, DBG_CONTINUE);
+    Exit;
+  end;
+  SetTrapFlag(Tid, True);
+  ContinueEvent(FProcessId, Tid, DBG_CONTINUE);
 end;
 
 // Call before any step/continue command. If RIP has a planted persistent BP,
@@ -2983,6 +3374,11 @@ begin
   FStepIsoQuietSince := GetTickCount64;
   FStepIsoLastProbe  := FStepIsoQuietSince;
   FStepIsoCpuAtQuiet := ThreadCpuTime100ns(StepTid);
+  // A frozen thread that owes a re-arm cannot run its instruction for the
+  // whole step: its byte goes back meanwhile, or the stepped thread would pass
+  // that breakpoint unseen (and wait for an owner that cannot run).
+  if FPendingRearms.Count > 0 then
+    ParkFrozenRearmOwners;
   DapLog(Format('FreezeThreadsForStep: stepping tid=%d, froze %d other thread(s)',
     [StepTid, FStepFrozenTids.Count]));
 end;
@@ -4273,8 +4669,9 @@ begin
       Exit;
     end;
     FStepPrevSP := CurSP;
-    SetTrapFlag(Tid, True);
-    ContinueEvent(FProcessId, Tid, DBG_CONTINUE);
+    // A `rep` string instruction is stepped as one instruction: one event per
+    // iteration otherwise.
+    KeepSingleStepping(Tid, PcVA);
     Exit;
   end;
 
@@ -5623,6 +6020,7 @@ end;
 
 procedure TWinDebugger.ApplyAllBreakpoints;
 begin
+  RebindSourceBreakpointsOfTheStartup;
   for var I := 0 to FBreakpoints.Count - 1 do begin
     if FBreakpoints[I].IsPlanted then
       Continue;
@@ -5671,6 +6069,16 @@ end;
 // A routine whose body shares the entry's line record (one-liner, or a
 // frameless `asm` body) has no such address. Then the entry IS the answer and
 // the RVA is returned unchanged, rather than guessing past the prologue.
+//
+// Nor is there anything to move past when the record at the entry is the
+// routine's FIRST STATEMENT. A routine without a preamble -- x86: no locals and
+// no stack parameters; x64: a leaf without parameters -- has no record for its
+// `begin` (the compiler gives that line one only for code compiled for it), and
+// its first statement starts at the entry. Taken for the `begin`, a breakpoint
+// on that statement stopped on the second one, and a step into the routine ran
+// on past it (EntryRecordKind). When the code cannot be read yet (a breakpoint
+// registered before the process has an image), the entry is taken for a
+// `begin` as before, and RebindSourceBreakpointsOfTheStartup decides again.
 function TWinDebugger.BreakpointBodyRva(Rva: UInt64): UInt64;
 const
   PREAMBLE_SCAN_LIMIT = 4096;
@@ -5683,6 +6091,8 @@ begin
     Exit;
   // Already on a statement: the user picked a real line, leave it alone.
   if Rva <> FuncStart then
+    Exit;
+  if EntryRecordKind(FuncStart) = erkStatement then
     Exit;
   if not FDebugInfo.RvaToSourceLine(Rva, EntryLoc) then
     Exit;
@@ -5698,6 +6108,75 @@ begin
        not SameText(Loc.SourceFile, EntryLoc.SourceFile) then
       Exit(Scan);
   end;
+end;
+
+// The line table alone cannot tell a `begin` record from a first statement:
+// both start at the entry and are followed by the next line. The code can. A
+// `begin` has a record only when code was compiled for it -- the frame, the
+// saved registers, the spilled parameters, the initialised locals, the
+// implicit try of managed locals -- and that code starts with a push, a stack
+// adjustment, a home-slot spill (x64 leaf) or a constructor's flag test
+// (X86Decode.StartsWithPreambleInstruction). Measured against the source of
+// every routine of the fixtures and of a 500 MB application, both bitnesses
+// (DevTools\RoutineEntryProbe; docs/DAP_DEBUGGER_ARCHITECTURE.md, "The record
+// at a routine's entry"). Not from the routine's frame: an x64 leaf with
+// parameters has no frame and a `begin` record (the spills), and a frameless
+// routine whose body starts with a loop has a `begin` record holding the jump
+// to the loop's test, which is no preamble and is reported as a statement --
+// stopping there, at the entry, is what the old rule's run to the loop's body
+// could miss.
+//
+// Read through the overlay: a breakpoint or a probe at the entry shows the
+// program's byte.
+function TWinDebugger.EntryRecordKind(FuncStartRva: UInt64): TEntryRecordKind;
+begin
+  if (FProcess = 0) or (FImageBase = 0) then
+    Exit(erkUnknown);
+  var Bytes: array[0..15] of Byte;
+  FillChar(Bytes, SizeOf(Bytes), 0);
+  var Got := Integer(ReadCodeMemoryAt(RvaToVA(FuncStartRva), @Bytes[0], SizeOf(Bytes)));
+  if Got <= 0 then
+    Exit(erkUnknown);
+  if StartsWithPreambleInstruction(Bytes, Got, TargetLayout.PointerSize = 8) then
+    Exit(erkPreamble);
+  Result := erkStatement;
+end;
+
+// A source breakpoint registered before the startup break was bound with the
+// entry rule blind (no image to read: the session posts its breakpoints before
+// the process reports its image). Its address is decided again here, from its
+// line record, before anything is planted; a record that now lands where
+// another record of the same line already is goes, as DoSetBreakpoints would
+// not have added it.
+procedure TWinDebugger.RebindSourceBreakpointsOfTheStartup;
+begin
+  var I := 0;
+  while I < FBreakpoints.Count do begin
+    var BP := FBreakpoints[I];
+    if (BP.LineRva = 0) or BP.IsPlanted or BP.IsOneShot or (BP.Kind <> bkSource) then begin
+      Inc(I);
+      Continue;
+    end;
+    BP.Rva     := BreakpointBodyRva(BP.LineRva);
+    BP.VA      := RvaToVA(BP.Rva);
+    BP.LineRva := 0;
+    FBreakpoints[I] := BP;
+    if SourceRecordExistsBefore(I, BP) then
+      FBreakpoints.Delete(I)
+    else
+      Inc(I);
+  end;
+end;
+
+function TWinDebugger.SourceRecordExistsBefore(Index: Integer; const BP: TBreakpointRec): Boolean;
+begin
+  for var J := 0 to Index - 1 do begin
+    var Other := FBreakpoints[J];
+    if (Other.VA = BP.VA) and (not Other.IsOneShot) and (Other.Kind = bkSource) and
+       (Other.SourceLine = BP.SourceLine) and SameText(Other.SourceFile, BP.SourceFile) then
+      Exit(True);
+  end;
+  Result := False;
 end;
 
 procedure TWinDebugger.DoSetBreakpoints(const Spec: TBpSpec);
@@ -5744,7 +6223,10 @@ begin
       BP.Kind         := bkSource;
       BP.ModuleName   := '';
       // Before the startup break, ApplyAllBreakpoints will plant it (after
-      // FImageBase is set), so we just register the spec here.
+      // FImageBase is set), so we just register the spec here -- and the
+      // line's own address, from which the entry rule decides again then.
+      if not FFirstBreak then
+        BP.LineRva := Candidate;
       // After startup, FImageBase is known and VA is correct -- plant immediately.
       if FFirstBreak then
         PlantInt3(BP);
@@ -6188,6 +6670,9 @@ begin
           if FStepFreezeActive then
             DapLog('ckPause: releasing the step isolation for the break-in');
           ResumeStepFrozenThreads('pause requested');
+          // The same for a hold: the break-in runs, and an owner whose one
+          // instruction waits on a held thread is released by it.
+          ReleaseRearmHold('pause requested');
           DebugBreakProcess(FProcess);
           DapLog('ckPause: DebugBreakProcess called');
         end;
@@ -6285,6 +6770,10 @@ end;
 
 function TWinDebugger.ContinueEvent(ProcessId, ThreadId, Status: DWORD): Boolean;
 begin
+  // Every continue: no event is released into a process where a thread that
+  // owes a re-arm runs and the others are not held (ApplyRearmHold).
+  if (FPendingRearms.Count > 0) or (FRearmHeldTids.Count > 0) then
+    RearmOwnersChanged;
   Result := Winapi.Windows.ContinueDebugEvent(ProcessId, ThreadId, Status);
   // Only a continue Windows accepted releases the event: one made under
   // another thread's id fails and leaves it outstanding.
@@ -6581,6 +7070,12 @@ begin
   // point -- every stop path (breakpoint / step / exception / pause / entry)
   // funnels through here.
   ThawStepFrozenThreads;
+  // Nothing runs while stopped, and an evaluation at the stop runs the program
+  // as it was: the hold goes back on at the resume, if a re-arm is still owed.
+  ReleaseRearmHold('stop reported');
+  // A run past a `rep` that a step was making ends with the step; one that
+  // completes a re-arm goes on after the resume.
+  AbandonStepRunPasts;
   SF := '';
   SL := 0;
   if FDebugInfo.RvaToSourceLine(VAToRva(VA), Loc) then begin
@@ -6724,6 +7219,8 @@ begin
   for var I := FStepFrozenTids.Count - 1 downto 0 do
     if FStepFrozenTids[I] = Ev.dwThreadId then
       FStepFrozenTids.Delete(I);
+  // And from the hold, for the same reason.
+  FRearmHeldTids.Remove(Ev.dwThreadId);
   // If the thread being stepped exits mid-step, its single-step can never land;
   // thaw everyone so the process is not left with all other threads frozen and
   // nothing runnable (deadlock), and drop the now-orphaned step mode.
@@ -6752,6 +7249,9 @@ begin
   FStepFrozenTids.Clear;
   FStepFreezeActive := False;
   FStepTid          := 0;
+  FRearmHeldTids.Clear;
+  FPendingRearms.Clear;
+  FRunPasts.Clear;
   DiscardSyntheticCallLeftovers;
   // Every patched mapping is gone; what the probes recorded stays readable.
   FPatchMap.ProcessGone;
@@ -7291,6 +7791,223 @@ begin
     FOnNotice(Text);
 end;
 
+procedure TWinDebugger.LandOnStepResume(const Ev: TDebugEvent; BpVA: UInt64);
+begin
+  FStepResumeSP   := 0;
+  FStepResumeVA   := 0;
+  FStepRaiseArmed := False;
+  ClearStepBps;
+  // If the call was the last instruction on its line, the return address is
+  // already the NEXT source line -- stop here. Otherwise a line consisting of a
+  // single parameterless call (`Foo;`) would be skipped: we would single-step
+  // its call instruction, step over that call too, and chain through every
+  // such line.
+  if RvaInStepFunc(VAToRva(BpVA)) and StepOverAtNewLine(VAToRva(BpVA)) then begin
+    FStepMode := smNone;
+    ReportStopped(srStep, BpVA);
+    Exit;
+  end;
+  // Same line (call returned mid-line): resume single-stepping. If the
+  // isolation was released while the call ran, freeze again.
+  FStepPrevSP := CurrentRSP(Ev.dwThreadId);
+  if not FStepFreezeActive then
+    FreezeThreadsForStep(Ev.dwThreadId);
+  KeepSingleStepping(Ev.dwThreadId, BpVA);
+end;
+
+// The resume breakpoint of a range step over sits at the return address into
+// the stepped routine. When a user's breakpoint already occupies that address,
+// PlantStepBp plants nothing there and only the user's breakpoint is hit. If
+// it stops, it ends the step as a breakpoint stop (as before). If it does not
+// stop (a logpoint, a false condition), its hit by the stepping thread in the
+// stepped frame or above (not a deeper recursion returning to the same site)
+// is the step's resume landing: without this the step, which does not judge
+// the single steps of its run to the resume address, ran free.
+function TWinDebugger.StepResumeLandsOnBreakpoint(BpVA: UInt64; Tid: DWORD): Boolean;
+begin
+  if (FStepMode <> smOver) or (FStepResumeVA = 0) or (BpVA <> FStepResumeVA) then
+    Exit(False);
+  if StepTargetHitByOtherThread(Tid) then
+    Exit(False);
+  Result := (FStepResumeSP = 0) or (CurrentRSP(Tid) >= FStepResumeSP);
+end;
+
+// The judgement of a single step of the thread a step is in flight on: where
+// it landed decides whether the step stops, goes on, or runs to a one-shot.
+// Also the judgement of what stands for a single step: the end of a run past
+// a `rep` string instruction (FinishRunPastAt), with ExcAddr the address after
+// it.
+procedure TWinDebugger.JudgeSingleStepLanding(const Ev: TDebugEvent; ExcAddr: UInt64);
+begin
+  // The step in flight belongs to ANOTHER thread, and nothing this thread
+  // does decides it: the trap is the re-arm of a breakpoint this thread ran
+  // through (a logpoint, a false condition) while the step's isolation was
+  // off or released, or the trap flag of a step of its own that another
+  // thread's breakpoint stop cut short, whose next single step arrives
+  // during a later step of another thread. Driving the step machinery with
+  // it compared this thread's position and stack pointer with the
+  // stepper's: the step ended on the wrong thread, or planted its resume
+  // breakpoint at whatever this thread's stack top held. The trap flag was
+  // cleared above; the thread runs on.
+  if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
+    ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+    Exit;
+  end;
+
+  // A step that landed in the trampoline of a counting probe goes on
+  // through it: the step decides nothing on addresses the program does
+  // not have. A breakpoint on a counting site saved the patch's first byte,
+  // so its re-arm single step lands in there too, and the first address of
+  // the program it reaches is judged like the plain engine's landing.
+  if StepOnThroughTrampoline(Ev) then
+    Exit;
+
+  // Instruction granularity. This trap IS the completed instruction --
+  // there is no line-table condition to satisfy and nothing to run on to,
+  // which is the whole point of the mode. Reached only for a trap-flag
+  // plan; while a run-to-one-shot plan is in flight the trap flag is off,
+  // so a single-step event here is not ours and the one-shot still owns
+  // the thread. A watchpoint that fired during either was already dealt
+  // with above, through DR6, and never arrives here as a step completion.
+  if FStepMode = smInstr then begin
+    if FInstrStepTrapFlag and (Ev.dwThreadId = FInstrStepTid) then begin
+      EndInstructionStep;
+      ReportStopped(srStep, ExcAddr);
+      Exit;
+    end;
+    ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+    Exit;
+  end;
+
+  if FStepMode = smInto then begin
+    // Walk instructions until we land on a source line different from
+    // where the step started.
+    Inc(FStepSafetyCount);
+    var CurRva := VAToRva(ExcAddr);
+    var CurLoc: TSourceLocation;
+    var HasCurLoc := FDebugInfo.RvaToSourceLine(CurRva, CurLoc);
+    var AtNewLine := HasCurLoc and
+      (not FStepHasFromLoc or
+       not SameText(CurLoc.SourceFile, FStepFromLoc.SourceFile) or
+       (CurLoc.Line <> FStepFromLoc.Line));
+    // A step-OUT that had to fall back to single-stepping has only succeeded
+    // once the frame is gone -- a new source line inside the same frame is not
+    // a step-out (see FStepMinSP).
+    if AtNewLine and (FStepMinSP <> 0) then
+      AtNewLine := CurrentRSP(Ev.dwThreadId) > FStepMinSP;
+    // A callee's ENTRY address already maps to a source line, so the test above
+    // is satisfied by the very FIRST instruction of the function we just
+    // stepped into -- before its prologue established the frame and before the
+    // register arguments were spilled to their home slots. Everything read
+    // there (Self, every by-register parameter) is the CALLER's leftover frame,
+    // typed correctly and flagged as nothing. Run on to the start of the
+    // function body instead: the same address a breakpoint on the first
+    // statement binds to, which is why breakpoints were never affected.
+    //
+    // A one-shot BP rather than more single-stepping, because a preamble may
+    // CALL (managed-local initialisation, stack probes); single-stepping would
+    // dive into sourceless RTL code and resurface in the middle of the
+    // preamble. Reuses the run-to-VA-then-report-a-step path already used by
+    // the sourceless pivot below.
+    if AtNewLine then begin
+      var BodyVA := FunctionBodyStartVA(ExcAddr);
+      if (BodyVA > ExcAddr) and IsPlausibleReturnAddress(BodyVA) then begin
+        FStepMode   := smOut;
+        FStepOverVA := BodyVA;
+        FStepMinSP  := 0;
+        if FindBreakpointByVA(BodyVA) < 0 then begin
+          var BP := Default(TBreakpointRec);
+          BP.VA         := BodyVA;
+          BP.OrigByte   := 0;
+          BP.SourceFile := '';
+          BP.SourceLine := 0;
+          BP.IsOneShot  := True;
+          BP.IsPlanted  := False;
+          PlantInt3(BP);
+          FBreakpoints.Add(BP);
+        end;
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        Exit;
+      end;
+    end;
+    if AtNewLine then begin
+      ReportStopped(srStep, ExcAddr);
+      Exit;
+    end;
+    // Sourceless code (import thunk, system DLL, RTL internals): pivot to
+    // step-out -- plant a one-shot BP at the caller's return address so we
+    // resurface at the next Delphi source line without burning thousands of
+    // single-steps through unknown territory.
+    if not HasCurLoc then begin
+      var RetAddr := CallerReturnAddress(FStoppedTid);
+      // Same guard as ckStepOut: a leaf-convention guess must never be
+      // patched with an INT3.
+      if IsPlausibleReturnAddress(RetAddr) then begin
+        FStepMode   := smOut;
+        FStepOverVA := RetAddr;
+        FStepMinSP  := 0;
+        // If a persistent BP already exists at the return address, rely on
+        // the BP hit handler to report srStep -- don't plant a duplicate.
+        if FindBreakpointByVA(RetAddr) < 0 then begin
+          var BP := Default(TBreakpointRec);
+          BP.VA         := RetAddr;
+          BP.OrigByte   := 0;
+          BP.SourceFile := '';
+          BP.SourceLine := 0;
+          BP.IsOneShot  := True;
+          BP.IsPlanted  := False;
+          PlantInt3(BP);
+          FBreakpoints.Add(BP);
+        end;
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+        Exit;
+      end;
+    end;
+    // Safety net: stop after too many steps with no new source line.
+    if FStepSafetyCount >= 10000 then begin
+      ReportStopped(srStep, ExcAddr);
+      Exit;
+    end;
+    // Keep stepping (a `rep` string instruction as one instruction).
+    KeepSingleStepping(Ev.dwThreadId, ExcAddr);
+    Exit;
+  end;
+
+  if FStepMode = smOver then begin
+    // A step over by return address (an import thunk, a routine without a
+    // function range) never single-steps: its landing is the one-shot at
+    // FStepOverVA. A single step here is the re-arm of the breakpoint the
+    // step started on, and judging it as a range step -- with the function
+    // and stack pointer of an earlier step -- ended the step after one
+    // instruction, or planted a resume breakpoint at whatever the stack
+    // top held.
+    if FStepOverVA <> 0 then begin
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      Exit;
+    end;
+    // Nor does a range step that is running to its resume breakpoint: the
+    // stepping thread runs free in the callee, and a single step of it is
+    // the re-arm of a breakpoint it met there that did not stop (a logpoint,
+    // a false condition). Judged as a range step from inside the callee,
+    // [RSP] was taken for a return address and the step stopped in the
+    // callee. When the breakpoint is AT the resume address (its one-shot
+    // could not be planted there), its hit is the resume landing:
+    // StepResumeLandsOnBreakpoint.
+    if FStepResumeVA <> 0 then begin
+      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      Exit;
+    end;
+    // A range step. The single step may have been the `call` that entered
+    // a callee (the re-arm of a breakpoint on a line that starts with
+    // one): judged NOW, at the callee entry, where [RSP] is still the
+    // return address -- one more step would be past the prologue push.
+    HandleSmOverStep(Ev.dwThreadId, ExcAddr);
+    Exit;
+  end;
+
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+end;
+
 procedure TWinDebugger.HandleException(const Ev: TDebugEvent;
   out ContinueStatus: DWORD);
 var
@@ -7398,6 +8115,12 @@ begin
         Exit;
       end;
 
+      // The end of the thread's run past a `rep` instruction: the re-arm it
+      // owed completes, and the landing is judged -- or, when a record already
+      // sat at the address, that record takes the hit below.
+      if (FRunPasts.Count > 0) and FinishRunPastAt(Ev, BpVA) then
+        Exit;
+
       BpIdx := FindBreakpointByVA(BpVA);
       DapLog(Format('BP hit at $%x BpIdx=%d', [BpVA, BpIdx]));
 
@@ -7448,6 +8171,18 @@ begin
 
       if BP.IsOneShot then begin
         FBreakpoints.Delete(BpIdx);
+        // The one-shot of another thread's run past a `rep` (its own thread's
+        // hit ended the run above): stepped off, and planted again for it.
+        if BP.RunPast then begin
+          var Again := Default(TBreakpointRec);
+          Again.VA        := BpVA;
+          Again.IsOneShot := True;
+          Again.RunPast   := True;
+          FBreakpoints.Add(Again);
+          ArmPendingRearm(Ev.dwThreadId, BpVA, True);
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          Exit;
+        end;
         // The entry point of a module that was not relocated at its load
         // event: it is now, and none of its code has run.
         if FRelocationWatch.ContainsKey(BpVA) then begin
@@ -7519,27 +8254,7 @@ begin
               ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
               Exit;
             end;
-            FStepResumeSP   := 0;
-            FStepResumeVA   := 0;
-            FStepRaiseArmed := False;
-            ClearStepBps;
-            // If the call was the last instruction on its line, the return
-            // address is already the NEXT source line -- stop here. Otherwise a
-            // line consisting of a single parameterless call (`Foo;`) would be
-            // skipped: we would single-step its call instruction, step over that
-            // call too, and chain through every such line.
-            if RvaInStepFunc(VAToRva(BpVA)) and StepOverAtNewLine(VAToRva(BpVA)) then begin
-              FStepMode := smNone;
-              ReportStopped(srStep, BpVA);
-              Exit;
-            end;
-            // Same line (call returned mid-line): resume single-stepping. If
-            // the isolation was released while the call ran, freeze again.
-            FStepPrevSP := CurrentRSP(Ev.dwThreadId);
-            if not FStepFreezeActive then
-              FreezeThreadsForStep(Ev.dwThreadId);
-            SetTrapFlag(Ev.dwThreadId, True);
-            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+            LandOnStepResume(Ev, BpVA);
             Exit;
           end;
           // A raise-catch BP: a raise unwound into the function's handler.
@@ -7612,6 +8327,11 @@ begin
           // behind exactly like an evaluation at a real stop, and this hit
           // resumes without passing through the command queue.
           ReleaseSyntheticCallLeftovers;
+          // At the resume address of a range step over: the step's landing.
+          if StepResumeLandsOnBreakpoint(BpVA, Ev.dwThreadId) then begin
+            LandOnStepResume(Ev, BpVA);
+            Exit;
+          end;
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
@@ -7698,6 +8418,23 @@ begin
 
       var StepPending: TPendingRearm;
       if FPendingRearms.TryGetValue(Ev.dwThreadId, StepPending) then begin
+        // A `rep` string instruction under the breakpoint: the single step
+        // retired ONE iteration and the thread still stands on it. Planted
+        // again now, the byte stopped the breakpoint once per iteration; the
+        // thread runs on to the instruction after it instead, where the
+        // re-arm completes and the landing is judged (StartRunPast,
+        // FinishRunPastAt). The byte stays away meanwhile, and the other
+        // threads held.
+        var RepLength := 0;
+        if ExcAddr = StepPending.VA then
+          RepLength := RepStringLengthAt(ExcAddr);
+        if RepLength > 0 then begin
+          {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+          StartRunPast(Ev.dwThreadId, ExcAddr, ExcAddr + UInt64(RepLength), True);
+          {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          Exit;
+        end;
         // Re-arm persistent BP (only the owning thread's trap-step re-arms; a
         // single-step from a different thread being stepped must fall through to
         // its own step handling and leave every other thread's pending re-arm
@@ -7723,163 +8460,7 @@ begin
         // one call level too deep (the callee's first instruction, a call in a
         // routine without locals, ran unjudged).
       end;
-
-      // The step in flight belongs to ANOTHER thread, and nothing this thread
-      // does decides it: the trap is the re-arm of a breakpoint this thread ran
-      // through (a logpoint, a false condition) while the step's isolation was
-      // off or released, or the trap flag of a step of its own that another
-      // thread's breakpoint stop cut short, whose next single step arrives
-      // during a later step of another thread. Driving the step machinery with
-      // it compared this thread's position and stack pointer with the
-      // stepper's: the step ended on the wrong thread, or planted its resume
-      // breakpoint at whatever this thread's stack top held. The trap flag was
-      // cleared above; the thread runs on.
-      if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
-        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-        Exit;
-      end;
-
-      // A step that landed in the trampoline of a counting probe goes on
-      // through it: the step decides nothing on addresses the program does
-      // not have. A breakpoint on a counting site saved the patch's first byte,
-      // so its re-arm single step lands in there too, and the first address of
-      // the program it reaches is judged like the plain engine's landing.
-      if StepOnThroughTrampoline(Ev) then
-        Exit;
-
-      // Instruction granularity. This trap IS the completed instruction --
-      // there is no line-table condition to satisfy and nothing to run on to,
-      // which is the whole point of the mode. Reached only for a trap-flag
-      // plan; while a run-to-one-shot plan is in flight the trap flag is off,
-      // so a single-step event here is not ours and the one-shot still owns
-      // the thread. A watchpoint that fired during either was already dealt
-      // with above, through DR6, and never arrives here as a step completion.
-      if FStepMode = smInstr then begin
-        if FInstrStepTrapFlag and (Ev.dwThreadId = FInstrStepTid) then begin
-          EndInstructionStep;
-          ReportStopped(srStep, ExcAddr);
-          Exit;
-        end;
-        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-        Exit;
-      end;
-
-      if FStepMode = smInto then begin
-        // Walk instructions until we land on a source line different from
-        // where the step started.
-        Inc(FStepSafetyCount);
-        var CurRva := VAToRva(ExcAddr);
-        var CurLoc: TSourceLocation;
-        var HasCurLoc := FDebugInfo.RvaToSourceLine(CurRva, CurLoc);
-        var AtNewLine := HasCurLoc and
-          (not FStepHasFromLoc or
-           not SameText(CurLoc.SourceFile, FStepFromLoc.SourceFile) or
-           (CurLoc.Line <> FStepFromLoc.Line));
-        // A step-OUT that had to fall back to single-stepping has only succeeded
-        // once the frame is gone -- a new source line inside the same frame is not
-        // a step-out (see FStepMinSP).
-        if AtNewLine and (FStepMinSP <> 0) then
-          AtNewLine := CurrentRSP(Ev.dwThreadId) > FStepMinSP;
-        // A callee's ENTRY address already maps to a source line, so the test above
-        // is satisfied by the very FIRST instruction of the function we just
-        // stepped into -- before its prologue established the frame and before the
-        // register arguments were spilled to their home slots. Everything read
-        // there (Self, every by-register parameter) is the CALLER's leftover frame,
-        // typed correctly and flagged as nothing. Run on to the start of the
-        // function body instead: the same address a breakpoint on the first
-        // statement binds to, which is why breakpoints were never affected.
-        //
-        // A one-shot BP rather than more single-stepping, because a preamble may
-        // CALL (managed-local initialisation, stack probes); single-stepping would
-        // dive into sourceless RTL code and resurface in the middle of the
-        // preamble. Reuses the run-to-VA-then-report-a-step path already used by
-        // the sourceless pivot below.
-        if AtNewLine then begin
-          var BodyVA := FunctionBodyStartVA(ExcAddr);
-          if (BodyVA > ExcAddr) and IsPlausibleReturnAddress(BodyVA) then begin
-            FStepMode   := smOut;
-            FStepOverVA := BodyVA;
-            FStepMinSP  := 0;
-            if FindBreakpointByVA(BodyVA) < 0 then begin
-              var BP := Default(TBreakpointRec);
-              BP.VA         := BodyVA;
-              BP.OrigByte   := 0;
-              BP.SourceFile := '';
-              BP.SourceLine := 0;
-              BP.IsOneShot  := True;
-              BP.IsPlanted  := False;
-              PlantInt3(BP);
-              FBreakpoints.Add(BP);
-            end;
-            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-            Exit;
-          end;
-        end;
-        if AtNewLine then begin
-          ReportStopped(srStep, ExcAddr);
-          Exit;
-        end;
-        // Sourceless code (import thunk, system DLL, RTL internals): pivot to
-        // step-out -- plant a one-shot BP at the caller's return address so we
-        // resurface at the next Delphi source line without burning thousands of
-        // single-steps through unknown territory.
-        if not HasCurLoc then begin
-          var RetAddr := CallerReturnAddress(FStoppedTid);
-          // Same guard as ckStepOut: a leaf-convention guess must never be
-          // patched with an INT3.
-          if IsPlausibleReturnAddress(RetAddr) then begin
-            FStepMode   := smOut;
-            FStepOverVA := RetAddr;
-            FStepMinSP  := 0;
-            // If a persistent BP already exists at the return address, rely on
-            // the BP hit handler to report srStep -- don't plant a duplicate.
-            if FindBreakpointByVA(RetAddr) < 0 then begin
-              var BP := Default(TBreakpointRec);
-              BP.VA         := RetAddr;
-              BP.OrigByte   := 0;
-              BP.SourceFile := '';
-              BP.SourceLine := 0;
-              BP.IsOneShot  := True;
-              BP.IsPlanted  := False;
-              PlantInt3(BP);
-              FBreakpoints.Add(BP);
-            end;
-            ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-            Exit;
-          end;
-        end;
-        // Safety net: stop after too many steps with no new source line.
-        if FStepSafetyCount >= 10000 then begin
-          ReportStopped(srStep, ExcAddr);
-          Exit;
-        end;
-        // Keep stepping
-        SetTrapFlag(Ev.dwThreadId, True);
-        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-        Exit;
-      end;
-
-      if FStepMode = smOver then begin
-        // A step over by return address (an import thunk, a routine without a
-        // function range) never single-steps: its landing is the one-shot at
-        // FStepOverVA. A single step here is the re-arm of the breakpoint the
-        // step started on, and judging it as a range step -- with the function
-        // and stack pointer of an earlier step -- ended the step after one
-        // instruction, or planted a resume breakpoint at whatever the stack
-        // top held.
-        if FStepOverVA <> 0 then begin
-          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Exit;
-        end;
-        // A range step. The single step may have been the `call` that entered
-        // a callee (the re-arm of a breakpoint on a line that starts with
-        // one): judged NOW, at the callee entry, where [RSP] is still the
-        // return address -- one more step would be past the prologue push.
-        HandleSmOverStep(Ev.dwThreadId, ExcAddr);
-        Exit;
-      end;
-
-      ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      JudgeSingleStepLanding(Ev, ExcAddr);
     end;
 
     MS_VC_EXCEPTION:
@@ -10638,6 +11219,11 @@ begin
     if FIsStopped then
       ReleaseSyntheticCallLeftovers;
     ThawStepFrozenThreads;
+    // A thread held while another owed a re-arm would stay suspended in the
+    // detached program; a run past a `rep` ends (its one-shot goes back with
+    // every other byte below).
+    ReleaseRearmHold('detach');
+    FRunPasts.Clear;
     if FWatchArmedSlots <> 0 then
       for var Slot := 0 to 3 do
         if FWatchSlots[Slot].InUse then
@@ -12146,6 +12732,10 @@ begin
   var FuncStart := ImageBase + RF.BeginAddress;
   var FuncEnd   := ImageBase + RF.EndAddress;
   if (VA < FuncStart) or (VA >= FuncEnd) or (FuncEnd <= FuncStart) then
+    Exit;
+  // The record at the entry is the routine's first statement, not its
+  // `begin`: no preamble to run past (BreakpointBodyRva, EntryRecordKind).
+  if EntryRecordKind(VAToRva(FuncStart)) = erkStatement then
     Exit;
 
   var EntryLoc: TSourceLocation;

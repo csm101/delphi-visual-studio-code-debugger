@@ -355,6 +355,13 @@ type
     // second time in another piece of the same routine (x64: the funclet of a
     // `finally` block). The records of one source line share one hit count.
     IsCopy:       Boolean;
+    // bkSource registered before the startup break: the address of its line
+    // record, from which Rva is decided again once the image can be read (the
+    // entry rule reads the routine's code). 0 once decided.
+    LineRva:      UInt64;
+    // A one-shot that ends a run past a `rep` string instruction, planted at
+    // the instruction after it (TWinDebugger.StartRunPast).
+    RunPast:      Boolean;
   end;
 
   // The managed result kinds a synthetic call can leave behind, one per RTL

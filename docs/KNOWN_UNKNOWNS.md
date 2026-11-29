@@ -2009,52 +2009,32 @@ of these is fixed.
   whether such a row should be skipped instead is open. An unchecked build
   (the DevTools) wraps silently.
 
-## A routine whose first statement is at its entry loses that statement — OPEN
+## Entry records the entry rule leaves as they were — OPEN
 
-Found 2026-11-29 while building `StepLandingSample`; measured, not fixed. A
-routine without a frame (x86: no locals and no stack parameters; x64: a leaf
-without a prologue) has the line record of its FIRST STATEMENT at its entry,
-and the engine takes the record at a routine's entry for the `begin` line, the
-preamble: `BreakpointBodyRva` moves a breakpoint set there to the next line
-record, and `FunctionBodyStartVA` runs a step into the routine on to it. So a
-breakpoint on the first statement stops on the second (`GA := 1;` in a
-frameless `OneInstructionLines` stopped on `GB := 2;`, both bitnesses), and a
-step into the routine skips its first statement (x86 `Outer`: lands on its
-second line; x64 frameless `Inner`: lands on its `end`). The debug info says
-where the preamble ends (the TD32 procedure record's debug start); the line
-table alone cannot tell a `begin` record from a first statement.
+Found 2026-11-29 while fixing the record at a routine's entry
+(`DAP_DEBUGGER_ARCHITECTURE.md`, "The record at a routine's entry"; measured with
+`DevTools\RoutineEntryProbe` on Hydra2SingleEXE). Three shapes keep the old
+behaviour -- the entry's record taken for a `begin` and a breakpoint on it moved
+to the next record -- because the first instruction alone does not tell them
+apart from a `begin`:
 
-## A step over runs into a breakpoint that does not stop — OPEN
+- a unit's `finalization` (and some `initialization`) section whose first
+  statement shares the entry's record with the prologue (`GLocalSink.Free;` in
+  `TestTargetCollider`, `dxUnitsLoader.RemoveUnit(...)`): a breakpoint on that
+  statement stops on the section's `end`, past it;
+- a hand-written `asm` routine whose first instruction is a `push`: a
+  breakpoint on that line stops on the second line;
+- x86 only: a routine with a frame whose `begin` record ends with the jump to a
+  loop's test (1 075 routines of the x86 Hydra2SingleEXE, 2 in the fixtures,
+  `ProfilerSample.Worker`): the body start is the loop's BODY, so a step into
+  such a routine runs to the body and runs free when the loop does not run, and
+  a breakpoint on its `begin` stops once per iteration. The jump's target is the
+  real body start; whether a breakpoint on `begin` should stop there (once per
+  pass of the test) is the open question.
 
-Found 2026-11-29; measured, not fixed. A step over whose callee meets a
-breakpoint that does not stop (a logpoint, a false condition) on the stepping
-thread: the breakpoint's re-arm single step reaches `HandleSmOverStep` while
-the step is running to its resume breakpoint, and is judged as a range step
-from inside the callee -- [RSP] taken for a return address, a resume breakpoint
-planted there. Measured: x64, step over `Outer;` with a logpoint in `Inner`
-(which `Outer` calls) stopped inside `Outer` instead of on the next line; x86
-landed right by chance. Not judging that single step is the obvious fix, but
-not enough: when the resume address itself carries a user breakpoint,
-`PlantStepBp` plants nothing, and only that breakpoint's hit can end the step.
-
-## A breakpoint on a `rep` instruction stops once per iteration — OPEN
-
-Found 2026-11-29; measured, not fixed. The re-arm single step of a breakpoint
-on a `rep`-prefixed instruction retires ONE iteration and leaves the thread on
-the same address (`TRAPS.md`, "A `rep`-prefixed instruction traps ONCE PER
-ITERATION"); the byte is planted again under it, and the thread hits it again.
-Measured on `InstructionStepSample`'s `rep movsb` over 64 KB: six continues,
-six breakpoint stops at the same address, both bitnesses. A step from such a
-breakpoint stops on it again as a breakpoint.
-
-## Other threads run through a breakpoint while its byte is away — OPEN
-
-Measured 2026-11-29, not fixed. The byte of a breakpoint is taken away for one
-thread and one instruction, and every other thread runs during that
-instruction. With two threads hitting a breakpoint in a tight loop (a false
-condition each time), the byte is away for most of the time the process runs,
-and a third thread passed it eight times out of eight without a stop. The
-usual remedy is to suspend the other threads for the re-arm single step.
+The procedure record's debug start (TD32 `S_GPROC32`, `+16`) may say where the
+compiler thinks the preamble ends; it is not read, and a MAP or an RSM does not
+have it.
 
 ## Profiler and code coverage — what the plan still assumes
 

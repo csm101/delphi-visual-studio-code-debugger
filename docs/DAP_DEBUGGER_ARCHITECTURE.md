@@ -3551,11 +3551,55 @@ returns the CALLER's frame bytes, correctly typed and flagged as nothing.
 Measured on a parameter the caller passed as 1234: without the move it reads 99
 on x64 and 13023708 on x86. The destination is the first address inside the
 routine whose line record differs from the entry's — the same boundary
-`FunctionBodyStartVA` derives for the step-into pivot, but taken from the line
-table alone, because this runs before the image base is known and a 32-bit
-target has no `.pdata` to consult. A routine whose body shares the entry's line
-record (a one-liner, a frameless `asm` body) has no such address and is left at
-the entry rather than guessed past.
+`FunctionBodyStartVA` derives for the step-into pivot, taken from the line table
+because a 32-bit target has no `.pdata` to consult. A routine whose body shares
+the entry's line record (a one-liner, a frameless `asm` body) has no such
+address and is left at the entry rather than guessed past.
+
+**The record at a routine's entry** is not always the `begin`
+(`EntryRecordKind`, `X86Decode.StartsWithPreambleInstruction`). dcc32 and dcc64
+give the `begin` line a record only when they compile code for it — the frame,
+saved registers, spilled parameters, initialised locals, the implicit try of
+managed locals — and that code starts with a push, a stack adjustment
+(`sub esp` / `add esp,-N` / `lea esp`), `mov ebp,esp`, `enter`, an x64 leaf's
+spill of a parameter to its home slot (`mov [rsp+8..20h], reg`, an SSE store),
+or an optimised constructor's `test dl, dl`. A routine without that code
+(x86: no locals and no stack parameters; x64: a leaf without parameters) has
+no record for its `begin`, and the record at its entry is its FIRST
+STATEMENT. The line table cannot tell the two apart (both are followed by the
+next line); the first instruction at the entry, read through the overlay, can.
+Taking every entry record for the `begin` moved a breakpoint on such a first
+statement to the second one, and ran a step into the routine on past it (x86
+`Outer` landed on its second line, an x64 frameless leaf on its `end`).
+Measured against the source text of every routine of the fixtures and of
+Hydra2SingleEXE, both bitnesses (`DevTools\RoutineEntryProbe`):
+
+| | x86 | x64 |
+|---|---|---|
+| `begin` line, preamble instruction | 318 321 | 374 104 |
+| `begin` line, no preamble instruction | 546 | 249 |
+| statement line, no preamble instruction (fixed) | 13 642 | 10 491 |
+| statement line, preamble instruction | 50 877 | 10 253 |
+
+The second row is optimised library code (Embarcadero RTL, VCL, Indy) whose
+`begin` holds no preamble: a register move, a class constructor's counter, the
+jump to a loop's test. Stopping at its entry there is harmless (no frame is set
+up; the registers are intact). The last row is almost all an oracle that read
+the wrong or a stale file of the same name; the rest keep the old behaviour:
+hand-written `asm` whose first instruction is a `push`, and a unit's
+finalization whose first statement shares the entry's record with the
+prologue (`KNOWN_UNKNOWNS.md`). A frameless routine whose body starts with a
+loop has a `begin` record holding only the jump to the loop's test (x86): it is
+reported as a statement, so a step into stops at the entry -- the old rule ran
+on to the loop's BODY, and when the loop did not run the step ran free.
+
+A breakpoint registered before the process has an image (the session posts
+its breakpoints before the process reports it) cannot read the entry: it is
+bound as before, keeps its line record's address (`TBreakpointRec.LineRva`),
+and is decided again at the startup break
+(`RebindSourceBreakpointsOfTheStartup`). Today the session posts the specs
+again at every module load before that break, so the rebind finds nothing to
+change; it keeps the binding independent of that.
 
 **One byte, several records.** Two source lines can resolve to one address
 (the move above maps `begin` onto the first statement), a source breakpoint and
@@ -4329,13 +4373,38 @@ Three modes plus a none state:
   without judging. Handed to `HandleSmOverStep`, it was judged with the
   function and stack pointer of an earlier step and the step stopped one
   instruction into the system DLL
-  (`StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller`). Still open: the
-  re-arm of a breakpoint that does not stop, met by the stepping thread inside
-  a stepped-over callee, reaches `HandleSmOverStep` during the run to the resume
-  breakpoint (`KNOWN_UNKNOWNS.md`). When a resume BP fires, the return address is re-checked for a
+  (`StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller`). Nor does a
+  range step that is RUNNING TO ITS RESUME BREAKPOINT (`FStepResumeVA <> 0`):
+  the stepping thread runs free in the callee, and a single step of it then is
+  the re-arm of a breakpoint it met there that did not stop (a logpoint, a
+  false condition). Judged as a range step from inside the callee, `[RSP]` was
+  taken for a return address and the step stopped inside the callee (x64 `Outer`
+  with a logpoint in `Inner`, `StepOver_ACallWhoseCalleeMeetsABreakpointThat...`).
+  The rule's other half: when a user breakpoint occupies the resume address,
+  `PlantStepBp` plants nothing there, and only that breakpoint's hit can end the
+  run. If it stops, it ends the step as a breakpoint stop (as before). If it
+  does not stop, its hit by the stepping thread at or above the stepped frame's
+  stack pointer (not a deeper recursion returning to the same site) IS the
+  resume landing (`StepResumeLandsOnBreakpoint` → `LandOnStepResume`, the same
+  code as the resume one-shot's). Without it the step, which no longer judges
+  that run's single steps, ran free; before either rule it went on
+  single-stepping and, from a line of one call before a line of one
+  instruction, landed a line too far
+  (`StepOver_ToAReturnAddressThatCarriesABreakpointThat...`). When a resume BP fires, the return address is re-checked for a
   new line first: a line that is a single parameterless call (`Foo;`) returns
   straight onto the next line's `call`, and stepping that instruction blindly
   would step over it too, chaining through the whole block.
+
+  **A `rep` string instruction is stepped as one instruction.** Under the trap
+  flag it traps once per iteration with the program counter still on it, so a
+  step into gave up after 10 000 events in the middle of the instruction and a
+  step over took one event per byte moved. Every step that would set the trap
+  flag again at such an instruction (`KeepSingleStepping`: `smInto`, the range
+  step over, the resume landing's single-stepping) runs to the instruction
+  after it on a one-shot instead (`StartRunPast`), and the landing there is
+  judged as the single step that completed it (`FinishRunPastAt` →
+  `JudgeSingleStepLanding`). A record already at that address (a user
+  breakpoint) ends the run with its own hit.
 
   Membership is decided by RVA range, **not** by RSP magnitude, so stepping from
   a function's `begin` (entry RSP, before the prologue allocates the frame) works
@@ -4376,7 +4445,9 @@ Three modes plus a none state:
   a step by the existing run-to-`FStepOverVA` path (single-stepping would dive
   into the sourceless RTL helpers a preamble may call). Breakpoints were never
   affected: they bind to the line-table address of the statement, which is
-  exactly the address this computes.
+  exactly the address this computes. A routine without a preamble has nothing
+  to run past: its entry record is its first statement ("Breakpoints", "The
+  record at a routine's entry"), and `FunctionBodyStartVA` answers 0 for it.
 
   `FunctionBodyStartVA` derives the boundary from the binary, never from
   instruction guessing: `.pdata`/`UNWIND_INFO` gives the function's exact extent
@@ -4568,7 +4639,11 @@ step) or a `ResumeVA` to run to, plus `MinResumeSP`.
   `rep`-prefixed instruction traps once per ITERATION and leaves the PC exactly
   where it was (measured, both bitnesses), so "one instruction" would appear not
   to advance and a caller looping until it does would take one stop per byte
-  moved. A string move has no callee, so nothing is lost.
+  moved. A string move has no callee, so nothing is lost. From a breakpoint on
+  the `rep`, the breakpoint's re-arm single step runs one iteration first; the
+  re-arm then runs on to the same address ("Persistent breakpoint re-arming",
+  "A breakpoint on a `rep` instruction"), whose one-shot is the step's, and the
+  step lands there (`Steps_FromABreakpointOnARepInstruction_...`).
 - `iskOut` — `CallerReturnAddress` (`.pdata` on x64; on x86 the same unwind as
   the call stack: the code from the program counter to the routine's `ret`
   names the slot of the return address, `[EBP+4]` being what it falls back on
@@ -6435,6 +6510,72 @@ callee's first instruction, a call in a routine without a frame, ran unjudged
 (`StepLandingTests.pas`, `TEST_CATALOG.md` section AQ). An instruction that
 raises sends no single step at all; the re-arm is completed at the exception,
 as below.
+
+**The other threads are held while the byte is away** (`ApplyRearmHold`). The
+byte goes away for ONE thread and ONE instruction, and every other thread used
+to run in that window: with two threads hitting a breakpoint in a tight loop
+(each hit a false condition) the byte was away for most of the time the process
+ran, and a third thread passed the breakpoint unseen (measured 8 passes of 8
+before the fix; `ConditionalBreakpoint_PassedByThreadsInATightLoop_...`, 4-5
+stops of 8 with the hold switched off). Now, at every continue
+(`ContinueEvent`), while a thread that owes a re-arm RUNS, every thread that
+does not owe one is suspended once (`FRearmHeldTids`), and all are released
+when no owner runs any more. Rules:
+
+- **Owners are never held.** Two threads at one breakpoint (a hit queued
+  behind another's) run their instructions side by side, each under its trap
+  flag; a held thread that becomes an owner is released.
+- **An owner that cannot run gives its byte back.** A step's isolation freezes
+  the other threads for the whole step; an owner among them could never run
+  its instruction, so the stepped thread would both pass its breakpoint unseen
+  and wait on it forever. Its byte is planted again (`ParkFrozenRearmOwners`, at
+  the freeze and when a frozen thread's queued hit arms a re-arm); when the
+  thread runs it traps on the byte, which the existing "owner traps on the
+  address it owes" path takes away again without counting a hit.
+- **No hold across a system call** (`syscall`, `sysenter`, `int n`, decided
+  once at the arm, `TPendingRearm.AtSystemCall`): the one instruction can wait
+  in the kernel for a held thread.
+- **Not while stopped, nor during a synthetic call, nor while a pause is
+  asked for.** `ReportStopped` releases the hold (an evaluation at the stop, or
+  a condition's function call, `FInRemoteCall`, runs the program as it did
+  before); the resume puts it back. A pause releases it so the break-in
+  thread runs, and so does a clean detach before it restores the bytes.
+- Threads created while the hold is on are held by the next continue; an
+  exiting thread leaves the list before its handle closes.
+
+Chosen over executing the instruction out of line (a displaced copy through
+`InsnRelocator`): every instruction can be held for, a copy only what the
+relocator can relocate (a second mechanism for the rest would remain), and the
+copy would have to stand in for the instruction's effect on the return address
+of a `call`. The cost is two calls (`SuspendThread`, `ResumeThread`) per other
+thread and pass. Measured with `DevTools\BreakpointHitCost` on
+`BreakpointByteSample -cost 5000 K` (median per pass of a breakpoint that does
+not stop, 5 to 7 runs; this machine):
+
+| | K = 0 | K = 8 | K = 32 | K = 64 |
+|---|---|---|---|---|
+| x64 before | 144 / 154 us | 149 us | 151 / 154 us | 152 us |
+| x64 after  | 161 / 145 us | 163 us | 179 / 173 us | 217 us |
+| x86 before | 170 us | | 200 us | |
+| x86 after  | 167 us | | 199 us | |
+
+About 0.6 to 1 us per held thread on x64; within the noise on x86.
+
+**A breakpoint on a `rep` instruction** (`StartRunPast`). The re-arm single
+step of such an instruction retires ONE iteration and leaves the thread on it
+(`TRAPS.md`). Planted again at once, the byte stopped the thread on every
+iteration (six continues, six stops at one `rep movsb`; a step from it stopped
+on it again as a breakpoint). When the re-arm single step lands on the address
+it owes and the instruction there is a `rep` string instruction, the thread
+runs on to the instruction after it on a one-shot (`TRunPast`, the byte still
+away, the other threads still held); there the re-arm completes and the
+landing is judged as the single step that would have completed the
+instruction (`FinishRunPastAt` → `JudgeSingleStepLanding`): a continue goes
+on, a step into or over lands on the next line, an instruction step on the
+next instruction. A record already at that address -- an instruction step's own
+one-shot, a user breakpoint -- ends the run with its hit instead. An exception
+in the middle of the instruction, or the thread's exit, abandons the run and
+completes the re-arm (`CompletePendingRearm`).
 
 **The pending re-arm is per THREAD** (`FPendingRearms: thread id -> address`).
 A thread executes one instruction between two of its traps, so it owes at most

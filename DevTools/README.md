@@ -1178,6 +1178,30 @@ DevTools\Win64\Debug\PrologProbe.exe -q     REM decodes only, no raw hex
 
 Takes no target: the binary under inspection is itself.
 
+#### RoutineEntryProbe
+
+```bat
+DevTools\Win64\Debug\RoutineEntryProbe.exe <exe-or-bpl> -src <dir>[;<dir>...] [-list N] [-class pn|sp] [-all]
+```
+
+Is the line record at a routine's entry its `begin` or its first statement?
+Checks the engine's rule (`X86Decode.StartsWithPreambleInstruction`: the entry
+starts with a preamble instruction) against the SOURCE TEXT of every routine of
+a binary, read as a file (nothing is launched): the entry's line starting with
+`begin` / `asm` / `initialization` / `finalization`, or holding `begin` (a
+routine on one line), is a preamble line; anything else a statement. `-src`
+lists the directories searched recursively for the files the line records
+name; the first file of a name wins, so a tree with several copies of a unit
+(or sources newer than the binary) misleads the oracle. Prints the four counts
+(preamble or statement by the source, prologue or none by the rule), the
+first-instruction shapes of each class, the disagreements with their records
+(`-class pn`: a preamble line without a preamble instruction, the class the
+rule changes behaviour on; `-class sp`: a statement line with one, the class
+that keeps the old behaviour), and how many preamble records end with a jump.
+Measured on the fixtures and on Hydra2SingleEXE, both bitnesses
+(`DAP_DEBUGGER_ARCHITECTURE.md`, "The record at a routine's entry"). Run it
+after any change to the rule, on a large real binary of each bitness.
+
 #### VmtProbe
 
 ```bat

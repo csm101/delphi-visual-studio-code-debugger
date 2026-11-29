@@ -66,6 +66,50 @@ function CallSiteEndsAt(const ReadCode: TReadCodeProc;
   StartVA, EndVA: UInt64; out CallInsn: TX86Insn;
   MaxBytes: Integer = 4096): TCallSiteAnswer; overload;
 
+/// <summary>Whether the instruction at a routine's ENTRY belongs to a preamble:
+/// it saves a register, moves the stack pointer, sets the frame pointer up,
+/// spills a parameter to its home slot (x64) or tests a constructor's
+/// allocation flag. Both bitnesses: the one exception to this unit's 32-bit
+/// scope, for the entry rule of breakpoints and steps, which exists for
+/// both.</summary>
+/// <remarks>dcc32 and dcc64 give a routine's <c>begin</c> line a line record
+/// only when they compile code for it, and that code starts with one of these
+/// instructions. A routine without it (x86: no locals and no stack parameters;
+/// x64: a leaf without parameters) has its FIRST STATEMENT at its entry
+/// (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Breakpoints", "The record at a
+/// routine's entry"; measured with DevTools\RoutineEntryProbe). False means the
+/// entry is a statement; a routine of hand-written <c>asm</c> whose first
+/// instruction is a <c>push</c> answers True.</remarks>
+/// <param name="Bytes">The bytes at the entry, as the program has them (a
+/// breakpoint's or a probe's byte restored).</param>
+/// <param name="Avail">Number of valid bytes.</param>
+/// <param name="Is64">64-bit code.</param>
+/// <returns>True when the first instruction is a preamble instruction.</returns>
+function StartsWithPreambleInstruction(const Bytes: array of Byte; Avail: Integer; Is64: Boolean): Boolean;
+
+/// <summary>Length of a <c>rep</c>-prefixed string instruction (<c>movs</c>,
+/// <c>cmps</c>, <c>stos</c>, <c>lods</c>, <c>scas</c>, <c>ins</c>, <c>outs</c>
+/// with an F2 / F3 prefix), or 0 for any other instruction. Both
+/// bitnesses.</summary>
+/// <remarks>Such an instruction traps once per ITERATION under the trap flag:
+/// a single step retires one and leaves the program counter on the instruction
+/// (docs/TRAPS.md). The engine runs past it instead, to the address this length
+/// gives.</remarks>
+/// <param name="Bytes">The instruction's bytes, as the program has them.</param>
+/// <param name="Avail">Number of valid bytes.</param>
+/// <param name="Is64">64-bit code (a REX prefix may precede the opcode).</param>
+/// <returns>The length in bytes, or 0.</returns>
+function RepStringInstructionLength(const Bytes: array of Byte; Avail: Integer; Is64: Boolean): Integer;
+
+/// <summary>Whether the instruction is a system call: <c>syscall</c>,
+/// <c>sysenter</c> or <c>int n</c>. Such an instruction can wait inside the
+/// kernel for another thread, which a debugger must not keep suspended while
+/// it single-steps it.</summary>
+/// <param name="Bytes">The instruction's bytes, as the program has them.</param>
+/// <param name="Avail">Number of valid bytes.</param>
+/// <returns>True for a system call.</returns>
+function IsSystemCallInstruction(const Bytes: array of Byte; Avail: Integer): Boolean;
+
 implementation
 
 const
@@ -469,6 +513,145 @@ begin
   end;
 
   Result := csaUndecidable;
+end;
+
+function StartsWithPreambleInstruction(const Bytes: array of Byte; Avail: Integer; Is64: Boolean): Boolean;
+
+  function At(Index: Integer): Integer;
+  begin
+    Result := -1;
+    if (Index >= 0) and (Index < Avail) and (Index <= High(Bytes)) then
+      Result := Bytes[Index];
+  end;
+
+  // push r32 / push r64 (with REX.B: r8..r15).
+  function PushesARegister(Op: Integer): Boolean;
+  begin
+    Result := (Op >= $50) and (Op <= $57);
+  end;
+
+  // 83 /5 ib, 81 /5 id: sub esp. 83 /0 ib, 81 /0 id with a negative immediate:
+  // add esp,-N, dcc32's way of allocating. lea esp,[esp+d] (8D 64 24 / 8D A4 24).
+  function AdjustsTheStackPointer(Start: Integer): Boolean;
+  begin
+    var Op := At(Start);
+    var ModRM := At(Start + 1);
+    if (Op = $83) or (Op = $81) then begin
+      if ModRM = $EC then
+        Exit(True);
+      if ModRM <> $C4 then
+        Exit(False);
+      if Op = $83 then
+        Exit(At(Start + 2) >= $80);
+      Exit(At(Start + 5) >= $80);
+    end;
+    Result := (Op = $8D) and ((ModRM = $64) or (ModRM = $A4)) and (At(Start + 2) = $24);
+  end;
+
+  // mov ebp,esp in either encoding (8B EC, 89 E5).
+  function SetsTheFramePointer(Start: Integer): Boolean;
+  begin
+    var Op := At(Start);
+    Result := ((Op = $8B) and (At(Start + 1) = $EC)) or ((Op = $89) and (At(Start + 1) = $E5));
+  end;
+
+  // A parameter spilled to its home slot, [rsp+8] .. [rsp+20h], by a routine
+  // without a frame (an x64 leaf): mov [rsp+d8], r (88 / 89, a 66 or REX
+  // prefix allowed), or an SSE store of an xmm register (F2 / F3 0F 11,
+  // 66 0F D6). Measured: dcc64 compiles it for the `begin` of a leaf with
+  // parameters, and nothing else stores there first.
+  function SpillsToAHomeSlot: Boolean;
+  begin
+    var I := 0;
+    var Sse := False;
+    while (At(I) = $66) or (At(I) = $F2) or (At(I) = $F3) do begin
+      Sse := Sse or (At(I) <> $66);
+      Inc(I);
+    end;
+    if (At(I) >= $40) and (At(I) <= $4F) then
+      Inc(I);
+    if At(I) = $0F then begin
+      if (At(I + 1) <> $11) and (At(I + 1) <> $D6) then
+        Exit(False);
+      Inc(I, 2);
+    end else if Sse or ((At(I) <> $88) and (At(I) <> $89)) then
+      Exit(False)
+    else
+      Inc(I);
+    // ModRM mod 01 rm 100, SIB base rsp without an index, disp8.
+    if ((At(I) and $C7) <> $44) or (At(I + 1) <> $24) then
+      Exit(False);
+    var Disp := At(I + 2);
+    Result := (Disp >= 8) and (Disp <= $20) and (Disp mod 8 = 0);
+  end;
+
+begin
+  // enter.
+  if At(0) = $C8 then
+    Exit(True);
+  // test dl, dl: a constructor without a frame tests its allocation flag
+  // before it calls the class allocator (the RTL's, compiled optimised).
+  if (At(0) = $84) and (At(1) = $D2) then
+    Exit(True);
+  if not Is64 then
+    Exit(PushesARegister(At(0)) or AdjustsTheStackPointer(0) or SetsTheFramePointer(0));
+  if SpillsToAHomeSlot then
+    Exit(True);
+  // A REX prefix: push r8..r15 with REX.B; the stack and frame forms with REX.W.
+  var Rex := At(0);
+  if (Rex < $40) or (Rex > $4F) then
+    Exit(PushesARegister(Rex));
+  if PushesARegister(At(1)) then
+    Exit(True);
+  if (Rex and $08) = 0 then
+    Exit(False);
+  Result := AdjustsTheStackPointer(1) or SetsTheFramePointer(1);
+end;
+
+function RepStringInstructionLength(const Bytes: array of Byte; Avail: Integer; Is64: Boolean): Integer;
+const
+  LONGEST = 15;
+begin
+  Result := 0;
+  var Count := Avail;
+  if Count > Length(Bytes) then
+    Count := Length(Bytes);
+  if Count > LONGEST then
+    Count := LONGEST;
+  var I := 0;
+  var Rep := False;
+  // Legacy prefixes in any order: operand and address size, segment, rep.
+  while I < Count do begin
+    case Bytes[I] of
+      $F2, $F3:
+        Rep := True;
+      $66, $67, $26, $2E, $36, $3E, $64, $65: ;
+    else
+      Break;
+    end;
+    Inc(I);
+  end;
+  // A REX prefix stands right in front of the opcode.
+  if Is64 and (I < Count) and (Bytes[I] >= $40) and (Bytes[I] <= $4F) then
+    Inc(I);
+  if (not Rep) or (I >= Count) then
+    Exit;
+  case Bytes[I] of
+    $6C..$6F, $A4..$A7, $AA..$AF:
+      Result := I + 1;
+  end;
+end;
+
+function IsSystemCallInstruction(const Bytes: array of Byte; Avail: Integer): Boolean;
+begin
+  var Count := Avail;
+  if Count > Length(Bytes) then
+    Count := Length(Bytes);
+  if Count < 2 then
+    Exit(False);
+  if Bytes[0] = $CD then
+    Exit(True);
+  Result := (Bytes[0] = $0F) and ((Bytes[1] = $05) or (Bytes[1] = $34));
 end;
 
 end.

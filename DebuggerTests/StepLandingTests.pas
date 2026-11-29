@@ -88,6 +88,27 @@ type
     /// the next line, or is cut short by another thread's breakpoint stop; the
     /// single steps of the other threads decide nothing.</summary>
     [Test] procedure StepInto_FromABreakpointOtherThreadsRunThrough_LandsOnTheSteppedThread;
+    /// <summary>A breakpoint on the first statement of a routine without a
+    /// preamble, which starts at the routine's entry, stops on that statement;
+    /// a breakpoint on the <c>begin</c> of a routine with a preamble (a frame, an
+    /// x64 leaf with a parameter, a managed local, nested routines) stops on its
+    /// first statement.</summary>
+    [Test] procedure Breakpoint_OnTheFirstStatementOfARoutineWithoutAPreamble_StopsOnIt;
+    /// <summary>A step into a routine without a preamble lands on its first
+    /// statement, at its entry; into a routine with one, on the first statement
+    /// after it; into a routine whose <c>begin</c> holds only the jump to a
+    /// loop's test, at its entry.</summary>
+    [Test] procedure StepInto_ARoutineWithoutAPreamble_LandsOnItsFirstStatement;
+    /// <summary>The same breakpoints set before the launch, when the process has
+    /// no image to read yet: decided again at the startup break.</summary>
+    [Test] procedure Breakpoint_SetBeforeTheLaunch_OnAFirstStatementAtTheEntry_StopsOnIt;
+    /// <summary>A step over a call whose callee meets a breakpoint that does not
+    /// stop (a logpoint, a false condition) lands at the start of the next
+    /// line.</summary>
+    [Test] procedure StepOver_ACallWhoseCalleeMeetsABreakpointThatDoesNotStop_LandsOnTheNextLine;
+    /// <summary>A step over a call whose return address carries a breakpoint that
+    /// does not stop lands there, at the start of the next line.</summary>
+    [Test] procedure StepOver_ToAReturnAddressThatCarriesABreakpointThatDoesNotStop_LandsThere;
   end;
 
 implementation
@@ -161,6 +182,8 @@ type
     function RvasOfLine(Line: Integer): TArray<Cardinal>;
     function InstructionsOfLine(Line: Integer): TArray<TZydisInstructionDetail>;
     function FirstInstructionOfRoutineAtLine(Line: Integer; out Detail: TZydisInstructionDetail): Boolean;
+    // The entry of the routine that holds the line's first record; 0 if none.
+    function RoutineEntryOfLine(Line: Integer): Cardinal;
   end;
 
 var
@@ -342,6 +365,17 @@ begin
   if Routine < 0 then
     Exit(False);
   Result := Decode(FMap.Routines[Routine].StartRva, Detail);
+end;
+
+function TSampleFile.RoutineEntryOfLine(Line: Integer): Cardinal;
+begin
+  Result := 0;
+  var Index := FirstRecordOfLine(Line);
+  if Index < 0 then
+    Exit;
+  var Routine := FMap.FindRoutine(FMap.Lines[Index].Rva);
+  if Routine >= 0 then
+    Result := FMap.Routines[Routine].StartRva;
 end;
 
 function Sample(Is64: Boolean): TSampleFile;
@@ -633,11 +667,10 @@ procedure TStepLandingTests.StepInto_FromABreakpointOnALineThatStartsWithACall_L
 // call level too deep.
 //
 // The reference is the same step into from CALL_LINE without a breakpoint on
-// it. On x64 that is OUTER_FIRST. On x86 it is OUTER_SECOND: a routine without
-// a frame has its first statement at its entry, and FunctionBodyStartVA takes
-// the record there for the preamble and runs on to the next line -- a separate
-// defect of every step into such a routine, breakpoint or not
-// (docs/KNOWN_UNKNOWNS.md), which this test does not pin.
+// it: OUTER_FIRST on both bitnesses. On x86 Outer has no frame and its first
+// statement starts at its entry; the step into used to take that record for
+// the `begin` and run on to OUTER_SECOND, breakpoint or not (the entry rule,
+// StepInto_ARoutineWithoutAPreamble_LandsOnItsFirstStatement).
 begin
   var CallLine   := MarkerLine('CALL_LINE');
   var OuterFirst := MarkerLine('OUTER_FIRST');
@@ -652,9 +685,8 @@ begin
     var Reference: TPlace;
     var Reached := ReferenceStepIntoFromTheCallLine(Binary, Reference);
     Check(Reached and Reference.Routine.Contains('Outer') and Reference.AtLineStart and
-      ((not Is64) or (Reference.Line = OuterFirst)), Format('%s: the reference step into from CALL_LINE without a ' +
-      'breakpoint: %s, expected the start of a line of Outer (x64: line %d)', [Binary.Caption, Reference.Text,
-      OuterFirst]));
+      (Reference.Line = OuterFirst), Format('%s: the reference step into from CALL_LINE without a ' +
+      'breakpoint: %s, expected the start of line %d of Outer', [Binary.Caption, Reference.Text, OuterFirst]));
     for var WithProbes in [False, True] do begin
       var Caption := CaptionOf(Is64, WithProbes, 'step into from CALL_LINE');
       var Places := StepsFromABreakpoint(Binary, CallLine, skInto, 1, WithProbes);
@@ -1003,6 +1035,276 @@ begin
   end;
   Check(CutShort > 0, 'no hit of another thread came in during a step in any round: the test exercised nothing');
   Check(Completed > 0, 'every round was cut short by another thread''s hit: no landing was checked');
+  AssertNoProblems;
+end;
+
+{ 6. the record at a routine's entry }
+
+function LineSpecs(const Lines: array of Integer): TArray<TBpLineSpec>;
+begin
+  SetLength(Result, Length(Lines));
+  for var I := 0 to High(Lines) do begin
+    Result[I] := Default(TBpLineSpec);
+    Result[I].Line := Lines[I];
+  end;
+end;
+
+// Where the stop is against what was expected: a stop of that reason at the
+// start of Line, and, when AtEntry, at the entry of the routine Line is in.
+procedure CheckStopAt(Test: TStepLandingTests; Is64: Boolean; const Caption: string; const Place: TPlace;
+  Reason: TStopReason; Line: Integer; AtEntry: Boolean);
+begin
+  var Entry := Sample(Is64).RoutineEntryOfLine(Line);
+  Test.Check(Place.Valid and (Place.Reason = Reason) and (Place.Line = Line) and Place.AtLineStart and
+    ((not AtEntry) or (Place.Rva = Entry)), Format('%s: %s, expected a %s stop at the start of line %d%s', [Caption,
+    Place.Text, ReasonName(Reason), Line, IfThen(AtEntry, Format(', the routine''s entry (RVA $%x)', [Entry]), '')]));
+end;
+
+// The routines EntryRecords calls, in order: the line a breakpoint is set on
+// (its first statement, or its `begin`), and the line it must stop on.
+const
+  ENTRY_BREAKPOINTS: array[0..5] of array[0..1] of string = (
+    ('ENTRY_FL_FIRST', 'ENTRY_FL_FIRST'),
+    ('ENTRY_FR_BEGIN', 'ENTRY_FR_FIRST'),
+    ('ENTRY_LP_BEGIN', 'ENTRY_LP_FIRST'),
+    ('ENTRY_MG_BEGIN', 'ENTRY_MG_FIRST'),
+    ('ENTRY_NP_BEGIN', 'ENTRY_NP_FIRST'),
+    ('ENTRY_NU_BEGIN', 'ENTRY_NU_FIRST'));
+
+// From a session at its entry stop with the ENTRY_BREAKPOINTS set: every stop
+// in order, then the run to the end.
+procedure CheckTheEntryBreakpoints(Test: TStepLandingTests; Session: TDebugSession; Is64: Boolean;
+  const Caption: string);
+begin
+  for var I := 0 to High(ENTRY_BREAKPOINTS) do begin
+    var BpMarker   := ENTRY_BREAKPOINTS[I][0];
+    var StopMarker := ENTRY_BREAKPOINTS[I][1];
+    var Place := Default(TPlace);
+    if RunToNextStop(Session) then
+      Place := Here(Session, Is64);
+    // Only EntryFrameless is without a preamble: its first statement is at its
+    // entry. Each other stop is on the first statement after a preamble.
+    CheckStopAt(Test, Is64, Format('%s, breakpoint on %s', [Caption, BpMarker]), Place, srBreakpoint,
+      MarkerLine(StopMarker), BpMarker = 'ENTRY_FL_FIRST');
+    if not Place.Valid then
+      Exit;
+  end;
+  Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+  Session.Pump;
+  Test.Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+end;
+
+function EntryBreakpointLines: TArray<Integer>;
+begin
+  Result := nil;
+  for var I := 0 to High(ENTRY_BREAKPOINTS) do
+    Result := Result + [MarkerLine(ENTRY_BREAKPOINTS[I][0])];
+end;
+
+procedure TStepLandingTests.Breakpoint_OnTheFirstStatementOfARoutineWithoutAPreamble_StopsOnIt;
+// EntryFrameless has no preamble on either bitness, and its first statement
+// starts at its entry. The engine took the record at every entry for the
+// `begin` and moved the breakpoint to the second statement. The other routines
+// have a preamble -- a frame, the home-slot spill of an x64 leaf, the implicit
+// try of a managed local, the frame of a nested routine -- and a breakpoint on
+// their `begin` still stops on their first statement.
+begin
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Binary := SampleBinary(Is64);
+      var Caption := CaptionOf(Is64, WithProbes, 'breakpoints at routine entries');
+      var Session := Launch(Binary, '', [], False);
+      try
+        if WithProbes then
+          ArmCountingOnEveryLine(Session, Binary);
+        SetLineBreakpoints(Session, EntryBreakpointLines);
+        CheckTheEntryBreakpoints(Self, Session, Is64, Caption);
+      finally
+        EndSession(Session);
+      end;
+    end;
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.Breakpoint_SetBeforeTheLaunch_OnAFirstStatementAtTheEntry_StopsOnIt;
+// The session posts the breakpoints set before the launch before the process
+// reports its image: the entry rule cannot read the routine's code then, and
+// takes the entry for a `begin` as before. Each such breakpoint is decided
+// again at the startup break, from its line record.
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Caption := CaptionOf(Is64, False, 'breakpoints set before the launch');
+    var Session := TDebugSession.Create;
+    try
+      GWatch.Reset;
+      Session.OnSessionExited := GWatch.HandleExit;
+      Session.SetBreakpoints(SAMPLE_SOURCE, LineSpecs(EntryBreakpointLines));
+      var Opts := Default(TLaunchOptions);
+      Opts.ExePath     := Binary.Exe;
+      Opts.MapPath     := Binary.Map;
+      Opts.RsmPath     := Binary.Rsm;
+      Opts.SourceRoot  := Binary.SourceRoot;
+      Opts.StopAtEntry := True;
+      Opts.ExceptionFiltersSet := True;
+      Assert.IsTrue(Session.Launch(Opts), Caption + ': Launch returned False');
+      PumpUntilStoppedOrExited(Session);
+      Check(Session.State = dsStopped, Caption + ': did not stop at entry');
+      if Session.State = dsStopped then
+        CheckTheEntryBreakpoints(Self, Session, Is64, Caption);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.StepInto_ARoutineWithoutAPreamble_LandsOnItsFirstStatement;
+// From a breakpoint on each call of EntryRecords, a step into. EntryFrameless:
+// its first statement, at its entry (the step ran on to the second statement).
+// The routines with a preamble: their first statement after it (controls).
+// EntryLoopFirst has no frame and its body starts with a loop whose test is
+// false at once: on x86 its `begin` record holds only the jump to the test, on
+// x64 the jump belongs to the `while` line. The step lands at its entry; it
+// used to run on to the loop's BODY, which never runs, and ran free.
+const
+  STEPS: array[0..6] of array[0..1] of string = (
+    ('ENTRY_CALL_FL', 'ENTRY_FL_FIRST'),
+    ('ENTRY_CALL_FR', 'ENTRY_FR_FIRST'),
+    ('ENTRY_CALL_LP', 'ENTRY_LP_FIRST'),
+    ('ENTRY_CALL_MG', 'ENTRY_MG_FIRST'),
+    ('ENTRY_CALL_NP', 'ENTRY_NP_FIRST'),
+    ('ENTRY_CALL_NU', 'ENTRY_NU_FIRST'),
+    ('ENTRY_CALL_LF', ''));
+begin
+  var CallLines: TArray<Integer> := nil;
+  for var I := 0 to High(STEPS) do
+    CallLines := CallLines + [MarkerLine(STEPS[I][0])];
+  var LoopAfter := MarkerLine('ENTRY_LF_AFTER');
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Binary := SampleBinary(Is64);
+      var Session := Launch(Binary, '', [], False);
+      try
+        if WithProbes then
+          ArmCountingOnEveryLine(Session, Binary);
+        SetLineBreakpoints(Session, CallLines);
+        for var I := 0 to High(STEPS) do begin
+          var Step := STEPS[I];
+          var Caption := CaptionOf(Is64, WithProbes, 'step into from ' + Step[0]);
+          var AtCall := Default(TPlace);
+          if RunToNextStop(Session) then
+            AtCall := Here(Session, Is64);
+          if not (AtCall.Valid and (AtCall.Line = MarkerLine(Step[0]))) then begin
+            Check(False, Format('%s: %s, expected the breakpoint on line %d (%s)', [Caption, AtCall.Text,
+              MarkerLine(Step[0]), HowItEnded]));
+            Break;
+          end;
+          var Landed := Default(TPlace);
+          if StepAndWait(Session, skInto) then
+            Landed := Here(Session, Is64);
+          if Step[1] <> '' then begin
+            CheckStopAt(Self, Is64, Caption, Landed, srStep, MarkerLine(Step[1]), Step[0] = 'ENTRY_CALL_FL');
+            Continue;
+          end;
+          // At the entry of EntryLoopFirst, on the line of its entry record.
+          var Entry := Sample(Is64).RoutineEntryOfLine(LoopAfter);
+          Check(Landed.Valid and (Landed.Reason = srStep) and Landed.AtLineStart and (Landed.Rva = Entry),
+            Format('%s: %s, expected a step stop at the entry of EntryLoopFirst (RVA $%x)', [Caption, Landed.Text,
+            Entry]));
+        end;
+        Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+        Session.Pump;
+        Check(RunToTheEnd(Session), CaptionOf(Is64, WithProbes, 'steps into') + ': the program did not end ' +
+          'normally: ' + HowItEnded);
+      finally
+        EndSession(Session);
+      end;
+    end;
+  AssertNoProblems;
+end;
+
+{ 7. a step over and the breakpoints that do not stop }
+
+// From the breakpoint on CALL_LINE with the extra breakpoints set as well, one
+// step over: element 0 the breakpoint stop, element 1 the landing.
+function StepOverWith(const Binary: TSampleBinary; const Extra: array of TBpLineSpec; WithProbes: Boolean): TArray<TPlace>;
+begin
+  Result := nil;
+  var Session := Launch(Binary, '', [], False);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    var Specs := LineSpecs([MarkerLine('CALL_LINE')]);
+    for var Spec in Extra do
+      Specs := Specs + [Spec];
+    Session.SetBreakpoints(SAMPLE_SOURCE, Specs);
+    Session.Pump;
+    if not RunToNextStop(Session) then
+      Exit;
+    Result := [Here(Session, Binary.Is64)];
+    if StepAndWait(Session, skOver) then
+      Result := Result + [Here(Session, Binary.Is64)]
+    else
+      Result := Result + [Default(TPlace)];
+  finally
+    EndSession(Session);
+  end;
+end;
+
+function Logpoint(const Marker: string): TBpLineSpec;
+begin
+  Result := Default(TBpLineSpec);
+  Result.Line       := MarkerLine(Marker);
+  Result.LogMessage := 'passed ' + Marker;
+end;
+
+function FalseCondition(const Marker, Condition: string): TBpLineSpec;
+begin
+  Result := Default(TBpLineSpec);
+  Result.Line      := MarkerLine(Marker);
+  Result.Condition := Condition;
+end;
+
+procedure TStepLandingTests.StepOver_ACallWhoseCalleeMeetsABreakpointThatDoesNotStop_LandsOnTheNextLine;
+// The step over CALL_LINE runs to its resume breakpoint while Outer and Inner
+// run. A breakpoint in Inner that does not stop gives the stepping thread a
+// re-arm single step there, and it was judged as a range step from inside the
+// callee: [RSP] taken for a return address, and the step stopped inside Outer
+// (x64). The single steps of a run to the resume breakpoint decide nothing.
+begin
+  var CallLine  := MarkerLine('CALL_LINE');
+  var AfterCall := MarkerLine('AFTER_CALL');
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Binary := SampleBinary(Is64);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over CALL_LINE, a logpoint in Inner'),
+        StepOverWith(Binary, [Logpoint('INNER_BODY')], WithProbes), CallLine, [AfterCall]);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over CALL_LINE, a false condition in Inner'),
+        StepOverWith(Binary, [FalseCondition('INNER_BODY', 'GInner < 0')], WithProbes), CallLine, [AfterCall]);
+    end;
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.StepOver_ToAReturnAddressThatCarriesABreakpointThatDoesNotStop_LandsThere;
+// CALL_LINE is one call, so the step's resume address is the start of
+// AFTER_CALL. A breakpoint there takes the address, and the resume one-shot is
+// not planted. When it does not stop, its hit by the stepping thread is the
+// resume landing; before, the step went on single-stepping and stopped one
+// instruction into AFTER_CALL (the right line from the wrong address), and with
+// the run to the resume address no longer judging single steps it would run
+// free.
+begin
+  var CallLine  := MarkerLine('CALL_LINE');
+  var AfterCall := MarkerLine('AFTER_CALL');
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Binary := SampleBinary(Is64);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over CALL_LINE, a logpoint on AFTER_CALL'),
+        StepOverWith(Binary, [Logpoint('AFTER_CALL')], WithProbes), CallLine, [AfterCall]);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over CALL_LINE, a false condition on AFTER_CALL'),
+        StepOverWith(Binary, [FalseCondition('AFTER_CALL', 'GC < 0')], WithProbes), CallLine, [AfterCall]);
+    end;
   AssertNoProblems;
 end;
 

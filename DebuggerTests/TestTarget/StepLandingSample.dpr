@@ -14,17 +14,19 @@
 //   - a line whose first instruction faults: no single step comes at all;
 //   - a loop whose body starts with a line of one instruction;
 //   - a call through an import thunk: a step over by return address;
-//   - with -threads, three threads through the same lines in a tight loop.
+//   - with -threads, three threads through the same lines in a tight loop;
+//   - routines whose entry record is their `begin` or their first statement
+//     (without a preamble, with a frame, an x64 leaf with a parameter, a
+//     managed local, nested routines, a loop first).
 //
 // The program checks what it computed: an instruction that a breakpoint makes
 // run twice, or not at all, changes a value, and the exit code is then 3.
 //
-// No line a test sets a breakpoint on stands at the entry of its routine: a
-// routine without a frame has its first statement there, and the engine takes
-// the record at a routine's entry for the preamble and moves a breakpoint on it
-// to the next line (each such routine starts with `Inc(GEntry)` instead).
-// Outer stays that way on purpose: the x86 case needs its first instruction to
-// be a call.
+// The first scenarios keep the lines a test sets a breakpoint on away from the
+// entry of their routine (each such routine starts with `Inc(GEntry)`): they
+// were written while the engine took the record at every entry for the
+// preamble. Outer stays that way on purpose: the x86 case needs its first
+// instruction to be a call.
 //
 // Separate target on purpose (docs/TRAPS.md, "Fixture design"). GUI subsystem
 // and silent: launched by the test runner, never shows a window.
@@ -56,6 +58,11 @@ var
   GSpin:       array[1..THREAD_COUNT] of Integer;
   GNoted:      array[1..THREAD_COUNT] of Integer;
   GEntry:      Integer = 0;
+  GE1:         Integer = 0;
+  GE2:         Integer = 0;
+  GE3:         Integer = 0;
+  GE4:         Integer = 0;
+  GE5:         Integer = 0;
   GBad:        Integer = 0;
 
 // A routine of the system called through the import thunk the compiler writes
@@ -198,6 +205,97 @@ begin
   end;
 end;
 
+{ ----------------------------------------- the record at a routine's entry -- }
+
+// Whether the line record at a routine's entry is its `begin` or its first
+// statement (docs/DAP_DEBUGGER_ARCHITECTURE.md, "The record at a routine's
+// entry"). The compiler gives `begin` a record only for code compiled for it.
+
+// No locals, no parameters, no call: no preamble on either bitness, and the
+// first statement starts at the entry.
+procedure EntryFrameless;
+begin                                        // {SL:ENTRY_FL_BEGIN}
+  GE1 := GE1 + 1;                            // {SL:ENTRY_FL_FIRST}
+  GE2 := GE2 + 1;                            // {SL:ENTRY_FL_SECOND}
+end;
+
+// A local and a call: a frame on both bitnesses, and a record for `begin`.
+procedure EntryFramed;
+var
+  Local: Integer;
+begin                                        // {SL:ENTRY_FR_BEGIN}
+  Local := GE1 + 1;                          // {SL:ENTRY_FR_FIRST}
+  CheckValue(Local, GE1 + 1);                // {SL:ENTRY_FR_SECOND}
+end;
+
+// x64: a leaf with a parameter, which it spills to its home slot without a
+// frame (the `begin` record). x86: a frame, the parameter is stored in it.
+procedure EntryLeafWithParameter(Value: Integer);
+begin                                        // {SL:ENTRY_LP_BEGIN}
+  GE3 := GE3 + Value;                        // {SL:ENTRY_LP_FIRST}
+  GE4 := GE4 + 1;                            // {SL:ENTRY_LP_SECOND}
+end;
+
+// A managed local: the preamble sets up an implicit try/finally.
+procedure EntryManaged;
+var
+  Text: string;
+begin                                        // {SL:ENTRY_MG_BEGIN}
+  Text := IntToStr(GE1);                     // {SL:ENTRY_MG_FIRST}
+  GE5 := GE5 + Length(Text);                 // {SL:ENTRY_MG_SECOND}
+end;
+
+// Nested routines: one that touches nothing of its parent, one that does.
+procedure EntryNestedHost;
+var
+  Shared: Integer;
+
+  procedure NestedPlain;
+  begin                                      // {SL:ENTRY_NP_BEGIN}
+    GE1 := GE1 + 1;                          // {SL:ENTRY_NP_FIRST}
+    GE2 := GE2 + 1;                          // {SL:ENTRY_NP_SECOND}
+  end;
+
+  procedure NestedUsingParent;
+  begin                                      // {SL:ENTRY_NU_BEGIN}
+    Shared := Shared + 1;                    // {SL:ENTRY_NU_FIRST}
+    GE4 := GE4 + Shared;                     // {SL:ENTRY_NU_SECOND}
+  end;
+
+begin
+  Shared := 1;
+  NestedPlain;                               // {SL:ENTRY_CALL_NP}
+  NestedUsingParent;                         // {SL:ENTRY_CALL_NU}
+  GE5 := GE5 + Shared;
+end;
+
+// No frame, and the body starts with a loop whose test is false at once: on
+// x86 the `begin` record holds only the jump to the test, which no preamble
+// starts with, and the loop's body never runs.
+procedure EntryLoopFirst;
+begin                                        // {SL:ENTRY_LF_BEGIN}
+  while GE5 < 0 do                           // {SL:ENTRY_LF_TEST}
+    Inc(GE5);                                // {SL:ENTRY_LF_BODY}
+  GE4 := GE4 + 1;                            // {SL:ENTRY_LF_AFTER}
+end;
+
+procedure EntryRecords;
+begin
+  GE3 := GE3 + 1;
+  EntryFrameless;                            // {SL:ENTRY_CALL_FL}
+  EntryFramed;                               // {SL:ENTRY_CALL_FR}
+  EntryLeafWithParameter(2);                 // {SL:ENTRY_CALL_LP}
+  EntryManaged;                              // {SL:ENTRY_CALL_MG}
+  EntryNestedHost;                           // {SL:ENTRY_CALL_NH}
+  EntryLoopFirst;                            // {SL:ENTRY_CALL_LF}
+  // What the routines above compute untouched.
+  CheckValue(GE1, 2);
+  CheckValue(GE2, 2);
+  CheckValue(GE3, 3);
+  CheckValue(GE4, 4);
+  CheckValue(GE5, 3);
+end;
+
 { ------------------------------------------------------------- the frame -- }
 
 procedure Scenarios;
@@ -207,6 +305,7 @@ begin
   Faults;
   Loop;
   CallThroughAThunk;
+  EntryRecords;
   CheckValue(GA, 1);
   CheckValue(GB, 3);
   CheckValue(GC, 4);

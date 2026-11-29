@@ -145,6 +145,13 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug StepLandingSample.dpr
 set STEPLAND64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug StepLandingSample.dpr 2>&1
 set STEPLAND32_ERR=%errorlevel%
+rem Breakpoint-byte fixture: what happens to a breakpoint's byte while one thread
+rem runs the instruction under it (threads through one conditional breakpoint,
+rem a rep instruction, the cost of a pass with idle threads). Both bitnesses.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug BreakpointByteSample.dpr 2>&1
+set BPBYTE64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug BreakpointByteSample.dpr 2>&1
+set BPBYTE32_ERR=%errorlevel%
 rem Coverage start-up fixture: an executable built WITH RUNTIME PACKAGES that
 rem statically requires CoverageStartPkg.bpl and statically imports
 rem CoverageStartLib.dll, a DLL that is not a package. Each has code that runs
@@ -281,6 +288,8 @@ if not "%COUNTSAMPLE64_ERR%"=="0" exit /b %COUNTSAMPLE64_ERR%
 if not "%COUNTSAMPLE32_ERR%"=="0" exit /b %COUNTSAMPLE32_ERR%
 if not "%STEPLAND64_ERR%"=="0" exit /b %STEPLAND64_ERR%
 if not "%STEPLAND32_ERR%"=="0" exit /b %STEPLAND32_ERR%
+if not "%BPBYTE64_ERR%"=="0" exit /b %BPBYTE64_ERR%
+if not "%BPBYTE32_ERR%"=="0" exit /b %BPBYTE32_ERR%
 if not "%COVPKG64_ERR%"=="0" exit /b %COVPKG64_ERR%
 if not "%COVPKG32_ERR%"=="0" exit /b %COVPKG32_ERR%
 if not "%COVLIB64_ERR%"=="0" exit /b %COVLIB64_ERR%

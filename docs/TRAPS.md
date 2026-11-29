@@ -176,6 +176,16 @@ absurdly.
   `LineProbeCost.dpr` lost theirs that way in one session, silently (they are
   ASCII today, so nothing failed). Check `git show HEAD:<file> | head -c 3`
   before a scripted rewrite and keep what was there; the Edit tool keeps it.
+- **A PowerShell double-quoted string eats the backtick of Delphi comment text.**
+  A comment written through `"..."` that quotes `` `rep` `` turned `` `r `` into a
+  carriage return: the line read "(a ^Mep string ...)" and dcc64 stopped with a
+  cascade of "Undeclared identifier" errors 300 lines further on. Write source
+  text with the Edit tool or perl, and find a stray `\r` with
+  `perl -ne 'print "$.: $_" if /\r(?!\n)/'`.
+- **`[Array]::IndexOf` over a unit's lines finds the INTERFACE declaration
+  first.** A scripted cut "from the line of `function Foo(...)`" cut the unit at
+  its interface section and the rest was lost (restored from git). Anchor on
+  `TClass.Foo` or on the implementation's text, and check the index.
 - **In a CRLF file `.` matches the `\r` of a blank line.** Re-indenting a range
   with `perl -pi -e 's/^(?=.)/  / if $. >= A && $. <= B'` indented the blank
   lines too (two spaces before the `\r`). Match `(?=[^\r\n])`, or strip
@@ -295,6 +305,15 @@ absurdly.
   hides a defect for exactly the case it does not cover. Take the address
   first (`VirtualAlloc(..., MEM_RESERVE)`, `ProfilerSample -pkgmove`) to test
   the other case on purpose.
+- **A breakpoint set before the launch is posted again at every module load
+  before the startup break.** The session's `HandleDllLoaded` reposts the specs
+  whenever a module "owns" a pending breakpoint, and that test is conservative
+  enough to say yes for the system DLLs; by then the process has its image. So
+  a test of the before-launch path cannot fail on what the ENGINE does with a
+  breakpoint registered before the image exists: with
+  `RebindSourceBreakpointsOfTheStartup` switched off,
+  `Breakpoint_SetBeforeTheLaunch_...` still passed. That rebind is guarded,
+  not proven.
 - **A source breakpoint reads the code before it is planted.** The session
   judges every source breakpoint through the routine analysis, which reads the
   routine's bytes through the overlay -- so anything the overlay corrects (a
@@ -454,7 +473,11 @@ absurdly.
   watched write for exactly this reason. The same adjustment makes a stop on
   the first statement of a routine WITHOUT a frame report the next line on x86
   and its own line on x64: a test that maps the stop line back to a marker
-  finds none on one bitness (`SW_STEP_START` in `SampleWalkSample`).
+  finds none on one bitness (`SW_STEP_START` in `SampleWalkSample`). Since
+  2026-11-29 a routine without a PREAMBLE keeps a breakpoint on its first
+  statement (the entry rule, `DAP_DEBUGGER_ARCHITECTURE.md`, "The record at a
+  routine's entry"); a routine with one still moves a breakpoint on its
+  `begin`, and the old fixtures keep their throwaway first statements.
 - **`Win32_ExceptionStop_NamesClassAndMessage` needs `-run-exception-test`**;
   without the argument the target exits without raising and the test passes
   vacuously.
@@ -889,7 +912,12 @@ absurdly.
   it started from, having retired one iteration. Anything that single-steps such
   an instruction, or loops until the PC moves, produces one stop per byte moved
   and reads as a hang. Run past it with a one-shot at PC + the decoded length,
-  exactly like a `call`.
+  exactly like a `call`. A breakpoint's re-arm single step is such a single
+  step too: re-planted after it, the byte stopped the thread on every
+  iteration, and a step into gave up after 10 000 iterations in the middle of
+  the instruction. The engine runs past a `rep` in a re-arm and in every step
+  (`StartRunPast`); new code that sets the trap flag again at an arbitrary
+  instruction goes through `KeepSingleStepping`.
 - **A transient step breakpoint rejected by the recursion guard must be STEPPED
   OFF before the INT3 goes back.** The hit handler has already restored the
   original byte and rewound the PC onto that address, so re-planting in place
@@ -956,6 +984,13 @@ absurdly.
   purpose-built address-echoing field exists yet.
 - `for var x in ['a','b']` is fine, but `Exit(['a'])` parses as a set ("Ordinal
   type required"). Use `TArray<string>.Create(...)`.
+- **`for var Row in CONST_TABLE` over an `array[..] of array[0..1] of string`
+  enumerates the STRINGS, not the rows.** `Row[0]` then fails with "E2157
+  Element 0 inaccessible - use 'Length' or 'SetLength'" (it is a character of
+  a string). Loop on the index (`for var I := 0 to High(CONST_TABLE)`).
+- **`var S := '?';` infers `Char`, not `string`**: the next `S := Insn.Text` fails
+  with "E2010 Incompatible types: 'Char' and 'string'" at the use, far from the
+  cause. Declare the type (`var S: string := '?';`).
 - **Never use `IsLibrary` or `HInstance` to decide whether code executes inside a
   BPL** — use `RunningInsidePackageModule` (`VirtualQuery` on a local proc
   address).

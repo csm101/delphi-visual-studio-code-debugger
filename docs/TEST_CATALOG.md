@@ -4194,10 +4194,9 @@ kept on the re-arm path only: (4) fails, 3 runs of 3.
       (`StepInto_FromABreakpointOnALineThatStartsWithACall_LandsOnTheCalleesFirstLine`):
       from `CALL_LINE` (`call Outer`) the step lands where the same step into
       lands without a breakpoint on the line (reached by a step over): in
-      `Outer`, at the same address; x64 on `OUTER_FIRST`. Unfixed, x86: in
-      `Inner`, one call level too deep. The x86 reference itself is
-      `OUTER_SECOND` (a routine without a frame loses its first statement,
-      `KNOWN_UNKNOWNS.md`); the test does not pin it.
+      `Outer`, at the same address, on `OUTER_FIRST` on both bitnesses (the
+      x86 reference was `OUTER_SECOND` until the entry rule, section AR).
+      Unfixed, x86: in `Inner`, one call level too deep.
 - [x] **Several instructions, step into**
       (`StepInto_FromABreakpointOnALineOfSeveralInstructions_LandsOnTheNextLine`):
       from `MANY` to `AFTER_MANY`. A control: it landed there unfixed too.
@@ -4233,10 +4232,91 @@ kept on the re-arm path only: (4) fails, 3 runs of 3.
       measured were cut short; the test asks for at least one cut short and
       one landed. Without the guard on every single step: stops on the wrong
       thread.
-- [ ] Not tested: a step from a breakpoint on a `rep` instruction, and a step
-      over whose callee meets a breakpoint that does not stop (both open,
-      `KNOWN_UNKNOWNS.md`).
+- [x] A step from a breakpoint on a `rep` instruction, and a step over whose
+      callee meets a breakpoint that does not stop: section AR.
 
+## AR. The record at a routine's entry, a step over and breakpoints that do not stop, a breakpoint's byte
+
+Two units, both protocol-free (every test drives `TDebugSession`), both
+bitnesses, every test collecting its failures. Mechanisms in
+`DAP_DEBUGGER_ARCHITECTURE.md`: "Breakpoints", "The record at a routine's
+entry"; "Stepping" (`smOver`, a range step running to its resume breakpoint, a
+`rep` instruction); "Persistent breakpoint re-arming" (the other threads held,
+a breakpoint on a `rep` instruction).
+
+`DebuggerTests\StepLandingTests.pas` (fixture `StepLandingSample.dpr`, the
+routines of `EntryRecords`: `EntryFrameless` without a preamble on either
+bitness, `EntryFramed` with a frame, `EntryLeafWithParameter` an x64 leaf that
+spills its parameter, `EntryManaged` with an implicit try, the nested
+`NestedPlain` / `NestedUsingParent`, and `EntryLoopFirst` whose `begin` holds
+only the jump to a loop's test). Every landing is checked at the start of a
+line record; the first three run plain and with a counting probe on every line.
+
+- [x] **A breakpoint on the first statement at a routine's entry** (1)
+      (`Breakpoint_OnTheFirstStatementOfARoutineWithoutAPreamble_StopsOnIt`):
+      on `ENTRY_FL_FIRST` it stops there, at the routine's entry; on the
+      `begin` of the five routines with a preamble it stops on their first
+      statement (controls). Unfixed: on `ENTRY_FL_SECOND`, both bitnesses.
+- [x] **A step into such a routine** (1)
+      (`StepInto_ARoutineWithoutAPreamble_LandsOnItsFirstStatement`): from a
+      breakpoint on each call of `EntryRecords`; `EntryFrameless` lands on its
+      first statement at its entry, the others on their first statement after
+      the preamble, `EntryLoopFirst` at its entry (x86 on its `begin`, x64 on its
+      `while`). Unfixed: `ENTRY_FL_SECOND`; into `EntryLoopFirst` the step ran
+      to the loop's body, which never runs, and did not stop.
+- [x] **The same breakpoints set before the launch**
+      (`Breakpoint_SetBeforeTheLaunch_OnAFirstStatementAtTheEntry_StopsOnIt`).
+      Unfixed (the entry rule off): `ENTRY_FL_SECOND`. With only the startup
+      rebind off it passes: the session posts the specs again at every module
+      load before the startup break (`TRAPS.md`), so the rebind is guarded, not
+      proven.
+- [x] **A step over a call whose callee meets a breakpoint that does not
+      stop** (2)
+      (`StepOver_ACallWhoseCalleeMeetsABreakpointThatDoesNotStop_LandsOnTheNextLine`):
+      from `CALL_LINE`, a logpoint, then a false condition, on `INNER_BODY`;
+      lands at the start of `AFTER_CALL`. Unfixed: inside `Outer` (line 103),
+      both bitnesses.
+- [x] **A step over whose return address carries such a breakpoint** (2)
+      (`StepOver_ToAReturnAddressThatCarriesABreakpointThatDoesNotStop_LandsThere`):
+      a logpoint, then a false condition, on `AFTER_CALL` (the resume address);
+      lands at its start. With the run-to-resume rule but without the resume
+      landing on a breakpoint: no stop at all; with neither: on the line after
+      `AFTER_CALL`.
+- [x] **The x86 reference of** `StepInto_FromABreakpointOnALineThatStartsWithACall_...`
+      (section AQ) is now `OUTER_FIRST`: unfixed (1), `OUTER_SECOND`.
+
+`DebuggerTests\BreakpointByteTests.pas` (fixture `BreakpointByteSample.dpr`:
+`-threads`, two noisy threads and a witness through `Pass`; `-rep`, a
+`rep movsb` over 64 KB on a line of its own, six calls; the program checks its
+arithmetic and exits with 3 when a value is wrong).
+
+- [x] **Threads through one conditional breakpoint** (4)
+      (`ConditionalBreakpoint_PassedByThreadsInATightLoop_StopsEveryPassOfTheWitness`):
+      condition `Who = 3` on `PASS_LINE`; the witness stops eight times in eight
+      passes, every stop is the witness (`Who` evaluated at the stop), the
+      program ends with 0. Without the hold: 5 and 4 stops of 8.
+- [x] **A breakpoint on a `rep` instruction** (3)
+      (`Breakpoint_OnARepInstruction_StopsOncePerExecution`): six stops in six
+      calls, at one address, a rep instruction. Unfixed: more than ten stops in
+      the first call (the loop stops counting at eleven).
+- [x] **Steps from it** (3)
+      (`Steps_FromABreakpointOnARepInstruction_CompleteTheInstruction`): a step
+      over, a step into, an instruction step into and an instruction step over,
+      one per call; each lands on `REP_AFTER` at the address after the
+      instruction. Unfixed: each stops on the rep again, as a breakpoint.
+- [x] **A step into from the line of a rep** (3)
+      (`StepInto_FromTheLineOfARepInstruction_CompletesTheInstruction`): no
+      breakpoint on it; a step into from `REP_BEFORE` lands on the rep line,
+      a step into (then, on the next call, a step over: the control) lands
+      after the instruction. Unfixed: the step into stopped on the rep line, in
+      the middle of the instruction, after 10 000 iterations.
+
+Negative controls, run by reverting each piece and rebuilding the runner:
+(1) the entry rule (`EntryRecordKind` always a preamble); (2) the
+run-to-resume rule, the resume landing on a breakpoint, and both; (3) the rep
+run in the re-arm and in `KeepSingleStepping`; (4) the hold
+(`RearmHoldIsNeeded` always False). Each test fails as stated above, on both
+bitnesses; the unaffected tests of the two units stay green.
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

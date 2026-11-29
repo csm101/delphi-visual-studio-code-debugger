@@ -834,7 +834,13 @@ detach correctly on both bitnesses; not reachable from MCP yet. Step into from
 a breakpoint now lands where it should (a released-engine defect: it skipped
 a one-instruction line, and on x86 went one call level too deep); so do step
 over through an import thunk and a step cut short by another thread's
-breakpoint. Suite on the branch: 1749 found / 1745 pass / 0 fail / 4 ignored. Next: increment 11,
+breakpoint. Four more: a frameless routine's first statement is no longer
+skipped by a breakpoint or a step into; a step over whose callee meets a
+logpoint lands on the next line; a breakpoint on a `rep` instruction stops
+once per execution; and other threads no longer pass a breakpoint while its
+byte is away for one thread (they are held during the re-arm step: about
+1 µs per other thread per pass on x64). Suite on the branch: 1758 found /
+1754 pass / 0 fail / 4 ignored. Next: increment 11,
 starting with the `$CC`-entered form, then hit counts in coverage. The release with coverage stage 1 and the debugger fixes (0.10.0)
 waits until the owner has used the branch on real projects; there is no
 deadline (owner, 2026-11-28).
