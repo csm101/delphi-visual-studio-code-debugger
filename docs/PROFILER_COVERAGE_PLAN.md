@@ -1886,6 +1886,29 @@ Fixed on the way, a defect of the released engine: the exit of a program that
 died of an exception (an exit code above `MaxInt`) raised `ERangeError` in the
 range-checked builds and went unreported.
 
+An independent read-only review found the path without counting probes
+unchanged in behaviour (the landing rule never fires without trampolines; a
+closure frame the data reader built on every call is gone, and the exit code
+is cast in the failed-handler path too). With counting probes armed it found
+these, to be fixed at the start of increment 11:
+
+- at install, threads inside the written bytes are moved to the site before
+  the span is confirmed to be still ours;
+- an x86 payload fault after the `lock add` resumes with the payload's flags,
+  not the program's;
+- the fault redirect swallows a fault that happens only once
+  (`STATUS_GUARD_PAGE_VIOLATION` on a guard page the program set itself);
+- the re-arm landing marker can be left set when a step is abandoned at a
+  thread exit or an unload;
+- `TCountingPatchTable.Overlay` changes state without its lock (a reader off
+  the pump thread would race install and unload);
+- `ArmOneShotProbes` has no counting guard (only the one-request-per-module
+  rule keeps a `$CC` out of a written jump);
+- at a stop that leaves a thread inside a payload, only the stack-walk seed is
+  mapped, not `CurrentRIP` / `CurrentRSP` or the register view;
+- a memory write scans every site;
+- the sampler's `PcMapper` is assigned nowhere yet.
+
 ## Verified in increment 12: the sampling walkers
 
 2026-11-28, built ahead of its turn, in parallel with the coverage increments.

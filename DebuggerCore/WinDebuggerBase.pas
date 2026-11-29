@@ -531,6 +531,11 @@ type
     // In a buffer read raw from the target, puts the program's bytes where a
     // breakpoint is planted or a patch is armed.
     procedure OverlayProgramBytes(VA: UInt64; Buf: Pointer; Size: NativeUInt);
+    // The counting spans' overlay for the data reader, which keeps planted
+    // breakpoint bytes visible. A method of its own so that the reader, called
+    // for every data read, does not build a closure frame while nothing is
+    // armed.
+    procedure OverlayCountingSpansKeepingBreakpoints(VA: UInt64; Buf: Pointer; Size: NativeUInt);
     // The ways the counting probes reach the target, and what the live process
     // says about the moment of a write (CountingPatches.pas).
     function  CountingMemoryAccess: TCountingMemory;
@@ -6486,7 +6491,9 @@ begin
   if not Assigned(FOnExited) then
     Exit;
   try
-    FOnExited(InHand.ExitCode);
+    // An exit code is a DWORD; a crash ($C0000005, Halt(-1)) is above MaxInt
+    // and would raise ERangeError in the range-checked builds.
+    FOnExited(Integer(InHand.ExitCode));
   except
     on E: Exception do
       DapLog(Format('Reporting the exit after a failed exit handler raised %s: %s', [E.ClassName, E.Message]));
@@ -9353,11 +9360,16 @@ begin
   // The same for the counting spans; a breakpoint planted on a counting site
   // stays visible here as everywhere else in this reader.
   if Result and FCounting.Active then
-    FCounting.Overlay(VA, Buf, Size,
-      function(At: UInt64): Boolean
-      begin
-        Result := PlantedRecordAt(At) >= 0;
-      end);
+    OverlayCountingSpansKeepingBreakpoints(VA, Buf, Size);
+end;
+
+procedure TWinDebugger.OverlayCountingSpansKeepingBreakpoints(VA: UInt64; Buf: Pointer; Size: NativeUInt);
+begin
+  FCounting.Overlay(VA, Buf, Size,
+    function(At: UInt64): Boolean
+    begin
+      Result := PlantedRecordAt(At) >= 0;
+    end);
 end;
 
 // Walks the regions VirtualQueryEx reports across [VA, VA + Size). Bounded: a
