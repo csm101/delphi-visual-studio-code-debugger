@@ -136,6 +136,15 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CountingSample.dpr 2>
 set COUNTSAMPLE64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CountingSample.dpr 2>&1
 set COUNTSAMPLE32_ERR=%errorlevel%
+rem Step-landing fixture: the shapes where the landing of a step that starts on
+rem a breakpoint decides the line (lines of one instruction, a line that starts
+rem with a call to a frameless routine, a first instruction that faults, a loop,
+rem an import thunk, threads through one conditional breakpoint). Both
+rem bitnesses; separate target for the usual reason.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug StepLandingSample.dpr 2>&1
+set STEPLAND64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug StepLandingSample.dpr 2>&1
+set STEPLAND32_ERR=%errorlevel%
 rem Coverage start-up fixture: an executable built WITH RUNTIME PACKAGES that
 rem statically requires CoverageStartPkg.bpl and statically imports
 rem CoverageStartLib.dll, a DLL that is not a package. Each has code that runs
@@ -270,6 +279,8 @@ if not "%PROFSAMPLE64_ERR%"=="0" exit /b %PROFSAMPLE64_ERR%
 if not "%PROFSAMPLE32_ERR%"=="0" exit /b %PROFSAMPLE32_ERR%
 if not "%COUNTSAMPLE64_ERR%"=="0" exit /b %COUNTSAMPLE64_ERR%
 if not "%COUNTSAMPLE32_ERR%"=="0" exit /b %COUNTSAMPLE32_ERR%
+if not "%STEPLAND64_ERR%"=="0" exit /b %STEPLAND64_ERR%
+if not "%STEPLAND32_ERR%"=="0" exit /b %STEPLAND32_ERR%
 if not "%COVPKG64_ERR%"=="0" exit /b %COVPKG64_ERR%
 if not "%COVPKG32_ERR%"=="0" exit /b %COVPKG32_ERR%
 if not "%COVLIB64_ERR%"=="0" exit /b %COVLIB64_ERR%

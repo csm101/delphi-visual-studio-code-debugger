@@ -1,0 +1,1018 @@
+﻿unit StepLandingTests;
+
+// The landing of a step that starts on a breakpoint
+// (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Persistent breakpoint re-arming";
+// docs/TEST_CATALOG.md, section AQ). The breakpoint's byte goes back on the
+// thread's own single step, and that single step also runs the first
+// instruction of the step: its landing is judged like the landing of any other
+// single step in that mode. It used to be passed over -- a step into simply
+// set the trap flag again -- so a step into from a breakpoint on a line of one
+// instruction skipped the next line, or stopped in the middle of it, and on
+// x86 a step into from a line that starts with a call came out one call level
+// too deep.
+//
+//   1. STEP INTO from a breakpoint on a line of one instruction, on a line
+//      that starts with a call (the same landing as a step into from that
+//      line without a breakpoint), and on a line of several instructions.
+//   2. STEP OVER from the same three lines, and from a breakpoint on an
+//      import thunk (a step over by return address, which never
+//      single-steps); STEP OUT from a breakpoint.
+//   3. A FIRST INSTRUCTION THAT FAULTS: the step stops on the exception, and
+//      the breakpoint stops the next pass.
+//   4. A LOOP: on every pass, the step into lands on the next line.
+//   5. THREADS running through the breakpoint while another one is stepped
+//      from it: the landing is the stepped thread's.
+//
+// Every scenario runs twice, plain and with a counting probe on every line of
+// the executable (docs/DAP_DEBUGGER_ARCHITECTURE.md, "Counting probes",
+// "Stepping"): the landings are the same.
+//
+// Every landing is checked at the START of its line, not only on its line: a
+// step into from a line of one instruction followed by a longer line used to
+// report the right line from an address in its middle.
+//
+// Protocol-free: every test drives TDebugSession directly. Fixture
+// DebuggerTests\TestTarget\StepLandingSample.dpr, both bitnesses. Tests
+// collect their failures instead of asserting per binary (docs/TRAPS.md).
+
+interface
+
+uses
+  DUnitX.TestFramework,
+  System.SysUtils, System.Classes, System.Generics.Collections;
+
+type
+  /// <summary>Where a step lands when it starts on a breakpoint: plain, and
+  /// with a counting probe on every line.</summary>
+  [TestFixture]
+  TStepLandingTests = class
+  private
+    FProblems: TList<string>;
+    procedure Check(Condition: Boolean; const Problem: string);
+    procedure AssertNoProblems;
+    procedure CheckLineShape(Is64: Boolean; const Marker: string; OneInstruction: Boolean);
+    procedure RunFaultScenario(Is64, WithProbes: Boolean);
+    procedure RunLoopScenario(Is64, WithProbes: Boolean);
+    procedure RunThunkScenario(Is64, WithProbes: Boolean);
+    function  RunThreadScenario(Is64, WithProbes: Boolean; out Completed: Integer): Integer;
+  public
+    [Setup]    procedure Setup;
+    [TearDown] procedure TearDown;
+    /// <summary>A breakpoint on a line of one instruction: a step into lands
+    /// at the start of the next line, and the step after it on the line after
+    /// that.</summary>
+    [Test] procedure StepInto_FromABreakpointOnALineOfOneInstruction_LandsOnTheNextLine;
+    /// <summary>A breakpoint on a line that starts with a call: a step into
+    /// lands on the first line of the callee, exactly where a step into from
+    /// the same line without a breakpoint lands.</summary>
+    [Test] procedure StepInto_FromABreakpointOnALineThatStartsWithACall_LandsOnTheCalleesFirstLine;
+    /// <summary>A breakpoint on a line of several instructions: a step into
+    /// lands at the start of the next line.</summary>
+    [Test] procedure StepInto_FromABreakpointOnALineOfSeveralInstructions_LandsOnTheNextLine;
+    /// <summary>The same three lines, stepped over.</summary>
+    [Test] procedure StepOver_FromABreakpointOnEachOfTheThreeLines_LandsOnTheNextLine;
+    /// <summary>A breakpoint on an import thunk: a step over (by return
+    /// address) lands in the caller, on the line after the call.</summary>
+    [Test] procedure StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller;
+    /// <summary>A step out from a breakpoint lands in the caller.</summary>
+    [Test] procedure StepOut_FromABreakpoint_LandsInTheCaller;
+    /// <summary>A breakpoint on a line whose first instruction faults: a step
+    /// into or over stops on the exception, and the breakpoint stops the next
+    /// pass.</summary>
+    [Test] procedure Steps_FromABreakpointOnALineWhoseFirstInstructionFaults_StopOnTheFault;
+    /// <summary>A breakpoint on the first line of a loop's body: on every pass
+    /// a step into lands at the start of the next line.</summary>
+    [Test] procedure StepInto_FromABreakpointInsideALoop_LandsOnTheNextLineOnEveryPass;
+    /// <summary>Other threads run through the same breakpoint while one is
+    /// stepped from it: every step lands on the stepped thread, at the start of
+    /// the next line, or is cut short by another thread's breakpoint stop; the
+    /// single steps of the other threads decide nothing.</summary>
+    [Test] procedure StepInto_FromABreakpointOtherThreadsRunThrough_LandsOnTheSteppedThread;
+  end;
+
+implementation
+
+uses
+  Winapi.Windows, System.StrUtils,
+  DebugTarget, DebugInfoTypes, DebugSessionTypes, DebugSession,
+  TD32FileReader, CodeMap, PeImageFile, ZydisApi, ZydisDisassembler,
+  CountingProbeForms, LineProbes;
+
+const
+  SAMPLE_NAME     = 'StepLandingSample';
+  SAMPLE_SOURCE   = 'StepLandingSample.dpr';
+  STOP_TIMEOUT_MS = 30000;
+  // The numbers StepLandingSample.dpr runs with.
+  LOOP_PASSES     = 3;
+  FAULT_MARKER: array[Boolean] of string = ('FAULT_LINE_32', 'FAULT_LINE_64');
+  // Rounds of the thread scenario, per binary and per probes setting.
+  THREAD_ROUNDS   = 12;
+  BITNESS_NAME: array[Boolean] of string = ('Win32', 'Win64');
+  PROBES_NAME: array[Boolean] of string = ('plain', 'with counting probes');
+
+type
+  TSampleBinary = record
+    Caption:    string;
+    Exe:        string;
+    Map:        string;
+    Rsm:        string;
+    SourceRoot: string;
+    Is64:       Boolean;
+  end;
+
+  TStepKind = (skInto, skOver, skOut);
+
+  // Where a session stands at a stop.
+  TPlace = record
+    Valid:       Boolean;
+    Reason:      TStopReason;
+    Line:        Integer;
+    Routine:     string;
+    Tid:         Cardinal;
+    IP:          UInt64;
+    // IP less the executable's base; 0 outside it or below it.
+    Rva:         UInt64;
+    AtLineStart: Boolean;
+    function Text: string;
+  end;
+
+  TSessionWatch = class
+  public
+    Exited: Boolean;
+    Code:   Integer;
+    procedure Reset;
+    procedure HandleExit(ExitCode: Integer);
+  end;
+
+  // The executable read as a FILE: the line records of the fixture's source
+  // and the instructions under them.
+  TSampleFile = class
+  private
+    FImage: TPeImageFile;
+    FKeep:  IInterface;
+    FMap:   TModuleCodeMap;
+    FFiles: TArray<Integer>;
+    FMode:  TZydisMachineMode;
+    function FirstRecordOfLine(Line: Integer): Integer;
+    function Decode(Rva: Cardinal; out Detail: TZydisInstructionDetail): Boolean;
+  public
+    constructor Create(const ModulePath: string; Is64: Boolean);
+    destructor Destroy; override;
+    function RvasOfLine(Line: Integer): TArray<Cardinal>;
+    function InstructionsOfLine(Line: Integer): TArray<TZydisInstructionDetail>;
+    function FirstInstructionOfRoutineAtLine(Line: Integer; out Detail: TZydisInstructionDetail): Boolean;
+  end;
+
+var
+  GWatch:  TSessionWatch;
+  GSample: array[Boolean] of TSampleFile;
+
+{ TSessionWatch }
+
+procedure TSessionWatch.Reset;
+begin
+  Exited := False;
+  Code   := 0;
+end;
+
+procedure TSessionWatch.HandleExit(ExitCode: Integer);
+begin
+  Exited := True;
+  Code   := ExitCode;
+end;
+
+{ TPlace }
+
+function ReasonName(Reason: TStopReason): string;
+begin
+  case Reason of
+    srBreakpoint: Result := 'breakpoint';
+    srStep:       Result := 'step';
+    srException:  Result := 'exception';
+    srEntry:      Result := 'entry';
+  else
+    Result := Format('reason %d', [Ord(Reason)]);
+  end;
+end;
+
+function TPlace.Text: string;
+begin
+  if not Valid then
+    Exit('(no stop)');
+  Result := Format('%s stop on line %d in %s at $%x, thread %d', [ReasonName(Reason), Line, Routine, IP, Tid]);
+  if not AtLineStart then
+    Result := Result + ' (not at the start of a record of that line)';
+end;
+
+function Describe(const Places: TArray<TPlace>): string;
+begin
+  Result := '';
+  for var Place in Places do begin
+    if not Place.Valid then begin
+      Result := Result + '(no stop) ';
+      Continue;
+    end;
+    Result := Result + Place.Line.ToString;
+    if not Place.AtLineStart then
+      Result := Result + '+';
+    Result := Result + ' ';
+  end;
+  Result := Result.Trim;
+end;
+
+{ helpers }
+
+function RepoRoot: string;
+begin
+  Result := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\..\..\');
+end;
+
+function TargetDir: string;
+begin
+  Result := RepoRoot + 'DebuggerTests\TestTarget\';
+end;
+
+function SampleBinary(Is64: Boolean): TSampleBinary;
+begin
+  Result := Default(TSampleBinary);
+  Result.Caption    := SAMPLE_NAME + ' ' + BITNESS_NAME[Is64];
+  Result.Exe        := TargetDir + BITNESS_NAME[Is64] + '\Debug\' + SAMPLE_NAME + '.exe';
+  Result.Map        := ChangeFileExt(Result.Exe, '.map');
+  Result.Rsm        := ChangeFileExt(Result.Exe, '.rsm');
+  Result.SourceRoot := TargetDir;
+  Result.Is64       := Is64;
+end;
+
+function MarkerLine(const Marker: string): Integer;
+begin
+  Result := 0;
+  var Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(TargetDir + SAMPLE_SOURCE);
+    for var I := 0 to Lines.Count - 1 do
+      if Lines[I].Contains('{SL:' + Marker + '}') then
+        Exit(I + 1);
+  finally
+    Lines.Free;
+  end;
+  Assert.Fail(Format('marker %s not found in %s', [Marker, SAMPLE_SOURCE]));
+end;
+
+{ TSampleFile }
+
+constructor TSampleFile.Create(const ModulePath: string; Is64: Boolean);
+begin
+  inherited Create;
+  Assert.IsTrue(FileExists(ModulePath), 'fixture missing at ' + ModulePath + ' -- run build_and_run.bat');
+  Assert.IsTrue(ZydisTryLoad(ResolveZydisDllPathForThisExe), 'Zydis is not available');
+  FMode := zmmLegacy32;
+  if Is64 then
+    FMode := zmmLong64;
+  FImage := TPeImageFile.Create(ModulePath);
+  var Reader := TTD32FileReader.Create;
+  FKeep := Reader;
+  Reader.LoadFromFile(ModulePath);
+  var LineProvider: ILineRecordProvider;
+  var RoutineProvider: IRoutineRangeProvider;
+  Assert.IsTrue(TModuleCodeMap.PickProviders([FKeep], LineProvider, RoutineProvider),
+    ModulePath + ': no line records with routine ranges');
+  FMap := TModuleCodeMap.Build(ExtractFileName(ModulePath), LineProvider, RoutineProvider, 0, FImage.SizeOfImage);
+  FFiles := FMap.FindFiles(SAMPLE_SOURCE);
+  Assert.IsTrue(Length(FFiles) > 0, ModulePath + ': no line records of ' + SAMPLE_SOURCE);
+end;
+
+destructor TSampleFile.Destroy;
+begin
+  FMap.Free;
+  FKeep := nil;
+  FImage.Free;
+  inherited;
+end;
+
+function TSampleFile.RvasOfLine(Line: Integer): TArray<Cardinal>;
+begin
+  Result := nil;
+  for var FileIndex in FFiles do
+    for var Index in FMap.LinesAt(FileIndex, Line) do
+      Result := Result + [FMap.Lines[Index].Rva];
+end;
+
+function TSampleFile.FirstRecordOfLine(Line: Integer): Integer;
+begin
+  Result := -1;
+  for var FileIndex in FFiles do
+    for var Index in FMap.LinesAt(FileIndex, Line) do
+      if (Result < 0) or (FMap.Lines[Index].Rva < FMap.Lines[Result].Rva) then
+        Result := Index;
+end;
+
+function TSampleFile.Decode(Rva: Cardinal; out Detail: TZydisInstructionDetail): Boolean;
+begin
+  var Bytes: array[0..15] of Byte;
+  var VA := FImage.ImageBase + Rva;
+  var Got := FImage.Read(VA, @Bytes[0], Length(Bytes));
+  Result := (Got > 0) and ZydisDecodeDetail(FMode, VA, Bytes[0], Got, Detail);
+end;
+
+// The instructions of the line's first record, in order.
+function TSampleFile.InstructionsOfLine(Line: Integer): TArray<TZydisInstructionDetail>;
+begin
+  Result := nil;
+  var Index := FirstRecordOfLine(Line);
+  if Index < 0 then
+    Exit;
+  var Rva := FMap.Lines[Index].Rva;
+  var Stop := Rva + FMap.Lines[Index].CodeLength;
+  while Rva < Stop do begin
+    var Detail: TZydisInstructionDetail;
+    if (not Decode(Rva, Detail)) or (Detail.Length = 0) then
+      Exit(nil);
+    Result := Result + [Detail];
+    Inc(Rva, Detail.Length);
+  end;
+end;
+
+function TSampleFile.FirstInstructionOfRoutineAtLine(Line: Integer; out Detail: TZydisInstructionDetail): Boolean;
+begin
+  Detail := Default(TZydisInstructionDetail);
+  var Index := FirstRecordOfLine(Line);
+  if Index < 0 then
+    Exit(False);
+  var Routine := FMap.FindRoutine(FMap.Lines[Index].Rva);
+  if Routine < 0 then
+    Exit(False);
+  Result := Decode(FMap.Routines[Routine].StartRva, Detail);
+end;
+
+function Sample(Is64: Boolean): TSampleFile;
+begin
+  if GSample[Is64] = nil then
+    GSample[Is64] := TSampleFile.Create(SampleBinary(Is64).Exe, Is64);
+  Result := GSample[Is64];
+end;
+
+{ sessions }
+
+procedure PumpUntilStoppedOrExited(Session: TDebugSession; TimeoutMs: Cardinal = STOP_TIMEOUT_MS);
+begin
+  var Deadline := GetTickCount64 + TimeoutMs;
+  while (Session.State <> dsStopped) and (not Session.HasExited) and (GetTickCount64 < Deadline) do
+    Session.Pump;
+end;
+
+// Stopped at the entry point. Filters are the exception filters (none unless
+// a scenario raises on purpose and wants to see it); IsolationOff lets every
+// other thread run during a step.
+function Launch(const Binary: TSampleBinary; const Args: string; Filters: TExceptionFilters;
+  IsolationOff: Boolean): TDebugSession;
+begin
+  Assert.IsTrue(FileExists(Binary.Exe), Binary.Caption + ': fixture missing at ' + Binary.Exe);
+  Result := TDebugSession.Create;
+  try
+    GWatch.Reset;
+    Result.OnSessionExited := GWatch.HandleExit;
+    var Opts := Default(TLaunchOptions);
+    Opts.ExePath     := Binary.Exe;
+    Opts.MapPath     := Binary.Map;
+    Opts.RsmPath     := Binary.Rsm;
+    Opts.SourceRoot  := Binary.SourceRoot;
+    Opts.Args        := Args;
+    Opts.StopAtEntry := True;
+    Opts.ExceptionFilters    := Filters;
+    Opts.ExceptionFiltersSet := True;
+    if IsolationOff then begin
+      Opts.StepIsolationSet       := True;
+      Opts.StepIsolationReleaseMs := -1;
+    end;
+    Assert.IsTrue(Result.Launch(Opts), Binary.Caption + ': Launch returned False');
+    PumpUntilStoppedOrExited(Result);
+    Assert.AreEqual(Ord(dsStopped), Ord(Result.State), Binary.Caption + ': did not stop at entry');
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+procedure EndSession(var Session: TDebugSession);
+begin
+  if Session = nil then
+    Exit;
+  try
+    if not Session.HasExited then
+      Session.Terminate;
+  finally
+    FreeAndNil(Session);
+  end;
+end;
+
+// A counting probe on every line of the executable.
+procedure ArmCountingOnEveryLine(Session: TDebugSession; const Binary: TSampleBinary);
+begin
+  var Deadline := GetTickCount64 + 15000;
+  while Session.DebugInfo.AnyBackgroundIndexingPending and (GetTickCount64 < Deadline) do
+    Sleep(5);
+  var Request := Default(TLineProbeRequest);
+  Request.ModuleName      := ExtractFileName(Binary.Exe);
+  Request.WholeModule     := True;
+  Request.Counting        := True;
+  Request.CountingOptions := TCountingFormOptions.AllForms;
+  var Report: TLineProbeReport;
+  Assert.IsTrue(Session.LineProbes.Arm(Request, Report), Binary.Caption + ': counting probes refused: ' + Report.Note);
+  Assert.IsTrue((Report.State = lpsArmed) and (Report.CountingOutcome.InstalledTotal > 0),
+    Format('%s: counting probes not installed (state %d, %d installed): %s',
+      [Binary.Caption, Ord(Report.State), Report.CountingOutcome.InstalledTotal, Report.Note]));
+end;
+
+procedure SetLineBreakpoints(Session: TDebugSession; const Lines: array of Integer);
+begin
+  var Specs: TArray<TBpLineSpec>;
+  SetLength(Specs, Length(Lines));
+  for var I := 0 to High(Lines) do begin
+    Specs[I] := Default(TBpLineSpec);
+    Specs[I].Line := Lines[I];
+  end;
+  Session.SetBreakpoints(SAMPLE_SOURCE, Specs);
+  Session.Pump;
+end;
+
+// Continues to the next stop; False when the program ended or nothing came.
+function RunToNextStop(Session: TDebugSession): Boolean;
+begin
+  if Session.State = dsStopped then
+    Session.ContinueExecution;
+  PumpUntilStoppedOrExited(Session);
+  Result := (not Session.HasExited) and (Session.State = dsStopped);
+end;
+
+// Runs to the end, continuing every stop; True when the program exited with
+// code 0 (it checks what it computed, and exits with 3 when a value is wrong).
+function RunToTheEnd(Session: TDebugSession): Boolean;
+begin
+  for var Round := 1 to 100 do
+    if not RunToNextStop(Session) then
+      Break;
+  Result := Session.HasExited and GWatch.Exited and (GWatch.Code = 0);
+end;
+
+function HowItEnded: string;
+begin
+  if not GWatch.Exited then
+    Exit('it was still running');
+  Result := Format('it exited with code %d ($%x)', [GWatch.Code, Cardinal(GWatch.Code)]);
+end;
+
+function StepAndWait(Session: TDebugSession; Kind: TStepKind): Boolean;
+begin
+  case Kind of
+    skInto: Session.StepInto;
+    skOver: Session.StepOver;
+    skOut:  Session.StepOut;
+  end;
+  PumpUntilStoppedOrExited(Session);
+  Result := (not Session.HasExited) and (Session.State = dsStopped);
+end;
+
+function Here(Session: TDebugSession; Is64: Boolean): TPlace;
+begin
+  Result := Default(TPlace);
+  if Session.HasExited or (Session.State <> dsStopped) then
+    Exit;
+  Result.Valid  := True;
+  Result.Reason := Session.StopReason;
+  Result.Tid    := Session.GetStoppedThreadId;
+  var FileName: string;
+  Session.GetCurrentLocation(Result.Routine, FileName, Result.Line);
+  var Frames := Session.GetCallStack;
+  if Length(Frames) > 0 then
+    Result.IP := Frames[0].IP;
+  var Base := Session.Debugger.ImageBase;
+  if Result.IP < Base then
+    Exit;
+  Result.Rva := Result.IP - Base;
+  for var Rva in Sample(Is64).RvasOfLine(Result.Line) do
+    if Result.Rva = Rva then
+      Result.AtLineStart := True;
+end;
+
+// From a breakpoint on BpLine, Steps steps of one kind. Element 0 is the
+// breakpoint stop, element N where step N landed. The breakpoint stays set:
+// a user who stops on one and steps does not remove it first.
+function StepsFromABreakpoint(const Binary: TSampleBinary; BpLine: Integer; Kind: TStepKind; Steps: Integer;
+  WithProbes: Boolean): TArray<TPlace>;
+begin
+  Result := nil;
+  var Session := Launch(Binary, '', [], False);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    SetLineBreakpoints(Session, [BpLine]);
+    if not RunToNextStop(Session) then
+      Exit;
+    Result := [Here(Session, Binary.Is64)];
+    for var Step := 1 to Steps do begin
+      if not StepAndWait(Session, Kind) then
+        Exit(Result + [Default(TPlace)]);
+      Result := Result + [Here(Session, Binary.Is64)];
+    end;
+  finally
+    EndSession(Session);
+  end;
+end;
+
+function CaptionOf(Is64, WithProbes: Boolean; const What: string): string;
+begin
+  Result := Format('%s %s, %s', [SAMPLE_NAME, BITNESS_NAME[Is64], PROBES_NAME[WithProbes]]);
+  if What <> '' then
+    Result := Result + ', ' + What;
+end;
+
+{ TStepLandingTests }
+
+procedure TStepLandingTests.Setup;
+begin
+  FProblems := TList<string>.Create;
+end;
+
+procedure TStepLandingTests.TearDown;
+begin
+  FreeAndNil(FProblems);
+end;
+
+procedure TStepLandingTests.Check(Condition: Boolean; const Problem: string);
+begin
+  if not Condition then
+    FProblems.Add(Problem);
+end;
+
+procedure TStepLandingTests.AssertNoProblems;
+begin
+  if FProblems.Count = 0 then
+    Exit;
+  Assert.Fail(FProblems.Count.ToString + ' problem(s):' + sLineBreak + string.Join(sLineBreak, FProblems.ToArray));
+end;
+
+// Places[0] is the breakpoint stop on BpLine; Places[N] must be a step stop at
+// the start of Lines[N - 1]. A free routine: TPlace is not visible to the
+// class declaration.
+procedure CheckPlaces(Test: TStepLandingTests; const Caption: string; const Places: TArray<TPlace>;
+  BpLine: Integer; const Lines: array of Integer);
+begin
+  if Length(Places) = 0 then begin
+    Test.Check(False, Caption + ': the breakpoint did not stop: ' + HowItEnded);
+    Exit;
+  end;
+  Test.Check((Places[0].Reason = srBreakpoint) and (Places[0].Line = BpLine),
+    Format('%s: the first stop is a %s, expected the breakpoint on line %d', [Caption, Places[0].Text, BpLine]));
+  for var I := 0 to High(Lines) do begin
+    var Landed := Default(TPlace);
+    if I + 1 <= High(Places) then
+      Landed := Places[I + 1];
+    Test.Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = Lines[I]) and Landed.AtLineStart,
+      Format('%s: step %d: %s, expected a step stop at the start of line %d (lines: %s)',
+        [Caption, I + 1, Landed.Text, Lines[I], Describe(Places)]));
+  end;
+end;
+
+// The fixture still builds the case: a line of exactly one instruction, or of
+// more than one.
+procedure TStepLandingTests.CheckLineShape(Is64: Boolean; const Marker: string; OneInstruction: Boolean);
+begin
+  var Count := Length(Sample(Is64).InstructionsOfLine(MarkerLine(Marker)));
+  if OneInstruction then
+    Check(Count = 1, Format('%s %s: line %s has %d instruction(s), not one: the fixture no longer builds the case',
+      [SAMPLE_NAME, BITNESS_NAME[Is64], Marker, Count]))
+  else
+    Check(Count > 1, Format('%s %s: line %s has %d instruction(s), not several: the fixture no longer builds the case',
+      [SAMPLE_NAME, BITNESS_NAME[Is64], Marker, Count]));
+end;
+
+{ 1. step into }
+
+procedure TStepLandingTests.StepInto_FromABreakpointOnALineOfOneInstruction_LandsOnTheNextLine;
+// From ONE_A (one instruction) the re-arm single step lands on ONE_B. Passed
+// over, the step ran ONE_B as well and stopped on ONE_C.
+begin
+  var OneA := MarkerLine('ONE_A');
+  var OneB := MarkerLine('ONE_B');
+  var OneC := MarkerLine('ONE_C');
+  for var Is64 in [False, True] do begin
+    CheckLineShape(Is64, 'ONE_A', True);
+    CheckLineShape(Is64, 'ONE_B', True);
+    for var WithProbes in [False, True] do
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step into from ONE_A'),
+        StepsFromABreakpoint(SampleBinary(Is64), OneA, skInto, 2, WithProbes), OneA, [OneB, OneC]);
+  end;
+  AssertNoProblems;
+end;
+
+// A step into from CALL_LINE reached by a step over, with no breakpoint on
+// CALL_LINE: the landing the same step from a breakpoint must reproduce.
+function ReferenceStepIntoFromTheCallLine(const Binary: TSampleBinary; out Reference: TPlace): Boolean;
+begin
+  Reference := Default(TPlace);
+  var Session := Launch(Binary, '', [], False);
+  try
+    SetLineBreakpoints(Session, [MarkerLine('BEFORE_CALL')]);
+    Result := RunToNextStop(Session);
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    Session.Pump;
+    Result := Result and StepAndWait(Session, skOver) and (Here(Session, Binary.Is64).Line = MarkerLine('CALL_LINE')) and
+      StepAndWait(Session, skInto);
+    if Result then
+      Reference := Here(Session, Binary.Is64);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.StepInto_FromABreakpointOnALineThatStartsWithACall_LandsOnTheCalleesFirstLine;
+// CALL_LINE starts with `call Outer`. Outer has no locals; on x86 it has no
+// frame either, and its first instruction is `call Inner`. The re-arm single
+// step lands on Outer's entry, which is judged like any landing in a callee.
+// Passed over, the step ran `call Inner` too and came out in Inner on x86, one
+// call level too deep.
+//
+// The reference is the same step into from CALL_LINE without a breakpoint on
+// it. On x64 that is OUTER_FIRST. On x86 it is OUTER_SECOND: a routine without
+// a frame has its first statement at its entry, and FunctionBodyStartVA takes
+// the record there for the preamble and runs on to the next line -- a separate
+// defect of every step into such a routine, breakpoint or not
+// (docs/KNOWN_UNKNOWNS.md), which this test does not pin.
+begin
+  var CallLine   := MarkerLine('CALL_LINE');
+  var OuterFirst := MarkerLine('OUTER_FIRST');
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary(Is64);
+    var Shape := Sample(Is64).InstructionsOfLine(CallLine);
+    Check((Length(Shape) > 0) and (Shape[0].Kind = zikCallDirect),
+      Binary.Caption + ': CALL_LINE does not start with a direct call: the fixture no longer builds the case');
+    var First: TZydisInstructionDetail;
+    Check(Is64 or (Sample(Is64).FirstInstructionOfRoutineAtLine(OuterFirst, First) and (First.Kind = zikCallDirect)),
+      Binary.Caption + ': Outer does not start with a call: the fixture no longer builds the x86 case');
+    var Reference: TPlace;
+    var Reached := ReferenceStepIntoFromTheCallLine(Binary, Reference);
+    Check(Reached and Reference.Routine.Contains('Outer') and Reference.AtLineStart and
+      ((not Is64) or (Reference.Line = OuterFirst)), Format('%s: the reference step into from CALL_LINE without a ' +
+      'breakpoint: %s, expected the start of a line of Outer (x64: line %d)', [Binary.Caption, Reference.Text,
+      OuterFirst]));
+    for var WithProbes in [False, True] do begin
+      var Caption := CaptionOf(Is64, WithProbes, 'step into from CALL_LINE');
+      var Places := StepsFromABreakpoint(Binary, CallLine, skInto, 1, WithProbes);
+      CheckPlaces(Self, Caption, Places, CallLine, [Reference.Line]);
+      var Landed := Default(TPlace);
+      if Length(Places) > 1 then
+        Landed := Places[1];
+      Check(Landed.Valid and Landed.Routine.Contains('Outer') and (Landed.Rva = Reference.Rva),
+        Format('%s: the step landed %s, the same step without a breakpoint %s', [Caption, Landed.Text,
+        Reference.Text]));
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.StepInto_FromABreakpointOnALineOfSeveralInstructions_LandsOnTheNextLine;
+// The re-arm single step lands inside MANY: still the same line, the step goes
+// on to AFTER_MANY. A control: it landed there before the fix as well.
+begin
+  var Many      := MarkerLine('MANY');
+  var AfterMany := MarkerLine('AFTER_MANY');
+  for var Is64 in [False, True] do begin
+    CheckLineShape(Is64, 'MANY', False);
+    for var WithProbes in [False, True] do
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step into from MANY'),
+        StepsFromABreakpoint(SampleBinary(Is64), Many, skInto, 1, WithProbes), Many, [AfterMany]);
+  end;
+  AssertNoProblems;
+end;
+
+{ 2. step over, step out }
+
+procedure TStepLandingTests.StepOver_FromABreakpointOnEachOfTheThreeLines_LandsOnTheNextLine;
+// A step over judged the re-arm single step already (HandleSmOverStep): the
+// controls of the three step-into tests.
+begin
+  var OneA      := MarkerLine('ONE_A');
+  var OneB      := MarkerLine('ONE_B');
+  var OneC      := MarkerLine('ONE_C');
+  var CallLine  := MarkerLine('CALL_LINE');
+  var AfterCall := MarkerLine('AFTER_CALL');
+  var Many      := MarkerLine('MANY');
+  var AfterMany := MarkerLine('AFTER_MANY');
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Binary := SampleBinary(Is64);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over from ONE_A'),
+        StepsFromABreakpoint(Binary, OneA, skOver, 2, WithProbes), OneA, [OneB, OneC]);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over from CALL_LINE'),
+        StepsFromABreakpoint(Binary, CallLine, skOver, 1, WithProbes), CallLine, [AfterCall]);
+      CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over from MANY'),
+        StepsFromABreakpoint(Binary, Many, skOver, 1, WithProbes), Many, [AfterMany]);
+    end;
+  AssertNoProblems;
+end;
+
+// The import thunk the call at CallVA goes to: `call rel32` there, `jmp
+// [memory]` (FF 25) at the target. Read as the program's code: a counting
+// probe that retargeted the call does not show.
+function ThunkCalledAt(Session: TDebugSession; CallVA: UInt64; out Thunk: UInt64): Boolean;
+begin
+  Thunk := 0;
+  var Call: array[0..4] of Byte;
+  if Session.Debugger.ReadCodeMemoryAt(CallVA, @Call[0], Length(Call)) <> Length(Call) then
+    Exit(False);
+  if Call[0] <> $E8 then
+    Exit(False);
+  var Rel: Int32;
+  Move(Call[1], Rel, SizeOf(Rel));
+  Thunk := UInt64(Int64(CallVA) + Length(Call) + Rel);
+  var Jump: array[0..1] of Byte;
+  if Session.Debugger.ReadCodeMemoryAt(Thunk, @Jump[0], Length(Jump)) <> Length(Jump) then
+    Exit(False);
+  Result := (Jump[0] = $FF) and (Jump[1] = $25);
+end;
+
+procedure TStepLandingTests.RunThunkScenario(Is64, WithProbes: Boolean);
+begin
+  var ThunkCall  := MarkerLine('THUNK_CALL');
+  var ThunkAfter := MarkerLine('THUNK_AFTER');
+  var Binary  := SampleBinary(Is64);
+  var Caption := CaptionOf(Is64, WithProbes, 'step over from the import thunk');
+  var Session := Launch(Binary, '', [], False);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    SetLineBreakpoints(Session, [ThunkCall]);
+    if not RunToNextStop(Session) then begin
+      Check(False, Caption + ': the breakpoint on THUNK_CALL did not stop: ' + HowItEnded);
+      Exit;
+    end;
+    var Thunk: UInt64;
+    if not ThunkCalledAt(Session, Here(Session, Is64).IP, Thunk) then begin
+      Check(False, Caption + ': THUNK_CALL does not start with a call of an import thunk: the fixture no longer ' +
+        'builds the case');
+      Exit;
+    end;
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    var Bp := Session.SetAddressBreakpoint(Thunk, '', '', '');
+    Session.Pump;
+    var AtThunk := Default(TPlace);
+    if RunToNextStop(Session) then
+      AtThunk := Here(Session, Is64);
+    Check(AtThunk.Valid and (AtThunk.Reason = srBreakpoint) and (AtThunk.IP = Thunk),
+      Format('%s: %s, expected the breakpoint on the thunk at $%x', [Caption, AtThunk.Text, Thunk]));
+    if not AtThunk.Valid then
+      Exit;
+    var Landed := Default(TPlace);
+    if StepAndWait(Session, skOver) then
+      Landed := Here(Session, Is64);
+    Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = ThunkAfter) and Landed.AtLineStart and
+      Landed.Routine.Contains('CallThroughAThunk'), Format('%s: %s, expected a step stop at the start of line %d ' +
+      'in CallThroughAThunk', [Caption, Landed.Text, ThunkAfter]));
+    Session.RemoveAddressBreakpoint(Bp.Id);
+    Session.Pump;
+    Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller;
+// A step over on an import thunk runs to the caller's return address: it
+// never single-steps. The re-arm single step of the breakpoint on the thunk
+// was judged as a range step with the function and stack pointer of no step
+// at all, and the step stopped one instruction later, in the system DLL.
+begin
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do
+      RunThunkScenario(Is64, WithProbes);
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.StepOut_FromABreakpoint_LandsInTheCaller;
+// A step out lands on its one-shot at the return address; the re-arm single
+// step decides nothing. A control.
+begin
+  var OneA       := MarkerLine('ONE_A');
+  var CallsLines := MarkerLine('SCENARIO_CALL_LINES');
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do begin
+      var Caption := CaptionOf(Is64, WithProbes, 'step out from ONE_A');
+      var Places := StepsFromABreakpoint(SampleBinary(Is64), OneA, skOut, 1, WithProbes);
+      CheckPlaces(Self, Caption, Places, OneA, [CallsLines]);
+      Check((Length(Places) > 1) and Places[1].Routine.Contains('Scenarios'),
+        Format('%s: the step out did not land in Scenarios (%s)', [Caption, Describe(Places)]));
+    end;
+  AssertNoProblems;
+end;
+
+{ 3. a first instruction that faults }
+
+procedure TStepLandingTests.RunFaultScenario(Is64, WithProbes: Boolean);
+begin
+  var FaultLine := MarkerLine(FAULT_MARKER[Is64]);
+  var Binary    := SampleBinary(Is64);
+  var Caption   := CaptionOf(Is64, WithProbes, 'from the faulting line');
+  var Session   := Launch(Binary, '', [efAccessViolation], False);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    SetLineBreakpoints(Session, [FaultLine]);
+    // Two passes: a step into from the first, a step over from the second.
+    for var Kind in [skInto, skOver] do begin
+      var AtBp := Default(TPlace);
+      if RunToNextStop(Session) then
+        AtBp := Here(Session, Is64);
+      Check(AtBp.Valid and (AtBp.Reason = srBreakpoint) and (AtBp.Line = FaultLine),
+        Format('%s: %s, expected the breakpoint on line %d', [Caption, AtBp.Text, FaultLine]));
+      if not AtBp.Valid then
+        Exit;
+      var Landed := Default(TPlace);
+      if StepAndWait(Session, Kind) then
+        Landed := Here(Session, Is64);
+      Check(Landed.Valid and (Landed.Reason = srException) and (Landed.IP = AtBp.IP),
+        Format('%s: step %d: %s, expected the access violation at $%x', [Caption, Ord(Kind), Landed.Text, AtBp.IP]));
+    end;
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    Session.Pump;
+    Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.Steps_FromABreakpointOnALineWhoseFirstInstructionFaults_StopOnTheFault;
+// The instruction under the breakpoint raises: the dispatch discards the trap
+// flag, the single step never comes, and the re-arm is completed at the
+// exception. With access violations shown, the step stops on it; the program's
+// handler runs on the continue, and the breakpoint, planted again, stops the
+// second pass.
+begin
+  for var Is64 in [False, True] do
+    for var WithProbes in [False, True] do
+      RunFaultScenario(Is64, WithProbes);
+  AssertNoProblems;
+end;
+
+{ 4. a loop }
+
+procedure TStepLandingTests.RunLoopScenario(Is64, WithProbes: Boolean);
+begin
+  var LoopOne  := MarkerLine('LOOP_ONE');
+  var LoopNext := MarkerLine('LOOP_NEXT');
+  var Binary   := SampleBinary(Is64);
+  var Caption  := CaptionOf(Is64, WithProbes, 'step into in the loop');
+  var Session  := Launch(Binary, '', [], False);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    SetLineBreakpoints(Session, [LoopOne]);
+    for var Pass := 1 to LOOP_PASSES do begin
+      var Places: TArray<TPlace> := nil;
+      if RunToNextStop(Session) then
+        Places := [Here(Session, Is64)];
+      if (Length(Places) > 0) and StepAndWait(Session, skInto) then
+        Places := Places + [Here(Session, Is64)];
+      CheckPlaces(Self, Format('%s, pass %d', [Caption, Pass]), Places, LoopOne, [LoopNext]);
+      if Length(Places) < 2 then
+        Exit;
+    end;
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    Session.Pump;
+    Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.StepInto_FromABreakpointInsideALoop_LandsOnTheNextLineOnEveryPass;
+// LOOP_ONE is one instruction and LOOP_NEXT several. Passed over, the re-arm
+// landing at the start of LOOP_NEXT was not judged, and the step stopped one
+// instruction into LOOP_NEXT: the right line, from the middle of it. Every pass
+// stops again, so the byte went back after each judged landing.
+begin
+  for var Is64 in [False, True] do begin
+    CheckLineShape(Is64, 'LOOP_ONE', True);
+    for var WithProbes in [False, True] do
+      RunLoopScenario(Is64, WithProbes);
+  end;
+  AssertNoProblems;
+end;
+
+{ 5. threads }
+
+type
+  TThreadStepOutcome = (tsoLanded, tsoCutShort, tsoWrong);
+
+// One step into on the stopped thread: it lands on that thread at the start of
+// Line, or another thread's hit on the breakpoint (on SpinOne) comes in first
+// and is that thread's breakpoint stop. Anything else is a problem.
+function StepIntoAmongThreads(Test: TStepLandingTests; Session: TDebugSession; Is64: Boolean;
+  const Caption: string; SpinOne, Line: Integer): TThreadStepOutcome;
+begin
+  var From := Here(Session, Is64);
+  var Landed := Default(TPlace);
+  if StepAndWait(Session, skInto) then
+    Landed := Here(Session, Is64);
+  if (Landed.Reason = srBreakpoint) and (Landed.Tid <> From.Tid) and (Landed.Line = SpinOne) then
+    Exit(tsoCutShort);
+  if Landed.Valid and (Landed.Reason = srStep) and (Landed.Tid = From.Tid) and (Landed.Line = Line) and
+     Landed.AtLineStart then
+    Exit(tsoLanded);
+  Test.Check(False, Format('%s: from line %d on thread %d: %s, expected a step stop at the start of line %d on ' +
+    'that thread', [Caption, From.Line, From.Tid, Landed.Text, Line]));
+  Result := tsoWrong;
+end;
+
+// THREAD_ROUNDS rounds, each from a breakpoint stop on SPIN_ONE of whichever
+// thread stopped: a step into from the breakpoint, which lands at the start of
+// SPIN_NEXT, then a step into from there, several instructions long, which
+// lands at the start of SPIN_CALL. Either step can be cut short by another
+// thread's hit on the breakpoint (queued behind the stop, or made while the
+// threads run during the step), which stops on that thread instead; the next
+// round steps that thread, while the first still owes its re-arm or carries
+// the trap flag of its step. Returns the rounds cut short; Completed counts the
+// rounds whose two steps landed.
+function TStepLandingTests.RunThreadScenario(Is64, WithProbes: Boolean; out Completed: Integer): Integer;
+begin
+  Result    := 0;
+  Completed := 0;
+  var SpinOne  := MarkerLine('SPIN_ONE');
+  var SpinNext := MarkerLine('SPIN_NEXT');
+  var SpinCall := MarkerLine('SPIN_CALL');
+  var Binary   := SampleBinary(Is64);
+  var Caption  := CaptionOf(Is64, WithProbes, 'steps with other threads running');
+  var Session  := Launch(Binary, '-threads', [], True);
+  try
+    if WithProbes then
+      ArmCountingOnEveryLine(Session, Binary);
+    SetLineBreakpoints(Session, [SpinOne]);
+    var Stopped := RunToNextStop(Session);
+    for var Round := 1 to THREAD_ROUNDS do begin
+      var AtBp := Here(Session, Is64);
+      var RoundCaption := Format('%s, round %d', [Caption, Round]);
+      Check(Stopped and (AtBp.Reason = srBreakpoint) and (AtBp.Line = SpinOne), Format('%s: %s, expected the ' +
+        'breakpoint on line %d (%s)', [RoundCaption, AtBp.Text, SpinOne, HowItEnded]));
+      if not AtBp.Valid then
+        Exit;
+      var Outcome := StepIntoAmongThreads(Self, Session, Is64, RoundCaption, SpinOne, SpinNext);
+      if Outcome = tsoLanded then
+        Outcome := StepIntoAmongThreads(Self, Session, Is64, RoundCaption, SpinOne, SpinCall);
+      case Outcome of
+        tsoCutShort: Inc(Result);
+        tsoWrong:    Exit;
+      else
+        Inc(Completed);
+        Stopped := RunToNextStop(Session);
+      end;
+    end;
+    Session.SetBreakpoints(SAMPLE_SOURCE, nil);
+    Session.Pump;
+    Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.StepInto_FromABreakpointOtherThreadsRunThrough_LandsOnTheSteppedThread;
+// Three threads in a tight loop through one breakpoint, step isolation off, so
+// that every thread runs during every step. A step into from the breakpoint,
+// and the step after it, land on the thread that was stepped, at the start of
+// the next line; another thread's hit that comes in first is that thread's
+// breakpoint stop. When the next round steps that thread, the first one still
+// owes the breakpoint its re-arm, or carries the trap flag of the step that was
+// cut short, and its single step arrives while the new step is in flight: it
+// decides nothing (StepTargetHitByOtherThread, for every single step). Judged
+// as the step's landing, it stopped on the wrong thread. The program checks
+// that every thread ran each line once per pass.
+//
+// Honest about its nature: a hit that comes in during a step is a race. With
+// three threads in a loop of a few instructions it cut short most rounds of
+// every run measured; the test asks for at least one round cut short and one
+// whose two steps landed.
+begin
+  var CutShort  := 0;
+  var Completed := 0;
+  for var Is64 in [False, True] do begin
+    CheckLineShape(Is64, 'SPIN_ONE', True);
+    CheckLineShape(Is64, 'SPIN_NEXT', False);
+    for var WithProbes in [False, True] do begin
+      var Landed: Integer;
+      Inc(CutShort, RunThreadScenario(Is64, WithProbes, Landed));
+      Inc(Completed, Landed);
+    end;
+  end;
+  Check(CutShort > 0, 'no hit of another thread came in during a step in any round: the test exercised nothing');
+  Check(Completed > 0, 'every round was cut short by another thread''s hit: no landing was checked');
+  AssertNoProblems;
+end;
+
+initialization
+  GWatch := TSessionWatch.Create;
+  TDUnitX.RegisterTestFixture(TStepLandingTests);
+
+finalization
+  GSample[False].Free;
+  GSample[True].Free;
+  GWatch.Free;
+
+end.

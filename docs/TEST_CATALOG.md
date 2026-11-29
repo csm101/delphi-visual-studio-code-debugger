@@ -4161,6 +4161,82 @@ hooks table of the architecture section).
       synthetic call runs; the sampler's `PcMapper` (no sampler is wired to a
       session yet); the call form refused under hardware shadow stacks.
 
+## AQ. The landing of a step that starts on a breakpoint
+
+`DebuggerTests\StepLandingTests.pas` (fixture `TStepLandingTests`),
+protocol-free: every test drives `TDebugSession`. Fixture
+`DebuggerTests\TestTarget\StepLandingSample.dpr` (both bitnesses; `-threads`
+for the thread scenario), which checks what it computed and exits with 3 when
+an instruction ran twice or not at all. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Persistent breakpoint re-arming": the
+breakpoint's re-arm single step runs the first instruction of the step, and
+its landing is judged like any other single step's. Every scenario runs on
+both bitnesses, plain and with a counting probe on every line of the
+executable, and every landing is checked at the START of a line record, not
+only on its line. The shape each scenario needs (a line of one instruction, a
+line of several, a line that starts with a direct call, x86 `Outer` starting
+with a call) is checked from the file first. The breakpoint stays set while
+the steps run.
+
+Negative controls, run by reverting each piece: the whole engine change (the
+unfixed `WinDebuggerBase.pas`): the tests marked (1) fail; the old trampoline
+rule put back on top of the fix: the probed legs of the one-instruction, call
+line (x86) and loop tests fail, and `Steps_AcrossCountingSites_...` too (x64
+172 174 against 172 173 174); the
+step-over-by-return-address guard removed: (3) fails; the other-thread guard
+kept on the re-arm path only: (4) fails, 3 runs of 3.
+
+- [x] **One instruction, step into** (1)
+      (`StepInto_FromABreakpointOnALineOfOneInstruction_LandsOnTheNextLine`):
+      from `ONE_A`, two steps land on `ONE_B` and `ONE_C`. Unfixed: `ONE_C`
+      and `MANY`, the next line skipped.
+- [x] **A line that starts with a call, step into** (1)
+      (`StepInto_FromABreakpointOnALineThatStartsWithACall_LandsOnTheCalleesFirstLine`):
+      from `CALL_LINE` (`call Outer`) the step lands where the same step into
+      lands without a breakpoint on the line (reached by a step over): in
+      `Outer`, at the same address; x64 on `OUTER_FIRST`. Unfixed, x86: in
+      `Inner`, one call level too deep. The x86 reference itself is
+      `OUTER_SECOND` (a routine without a frame loses its first statement,
+      `KNOWN_UNKNOWNS.md`); the test does not pin it.
+- [x] **Several instructions, step into**
+      (`StepInto_FromABreakpointOnALineOfSeveralInstructions_LandsOnTheNextLine`):
+      from `MANY` to `AFTER_MANY`. A control: it landed there unfixed too.
+- [x] **The same three, step over**
+      (`StepOver_FromABreakpointOnEachOfTheThreeLines_LandsOnTheNextLine`):
+      `ONE_B` then `ONE_C`, `AFTER_CALL`, `AFTER_MANY`. Controls.
+- [x] **Step over from a breakpoint on an import thunk** (1) (3)
+      (`StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller`): the thunk
+      found from the call at `THUNK_CALL` (`E8` to `FF 25`), an address
+      breakpoint on it; the step over (by return address) lands at the start
+      of `THUNK_AFTER` in `CallThroughAThunk`. Unfixed: one instruction later,
+      in `kernel32!GetCurrentThreadId`.
+- [x] **Step out from a breakpoint** (`StepOut_FromABreakpoint_LandsInTheCaller`):
+      from `ONE_A`, in `Scenarios` on the line after the call. A control.
+- [x] **A first instruction that faults**
+      (`Steps_FromABreakpointOnALineWhoseFirstInstructionFaults_StopOnTheFault`):
+      access violations shown; a step into from the first pass and a step over
+      from the second each stop on the exception at the breakpoint's address,
+      the breakpoint stops the second pass, the program ends with 0.
+- [x] **A loop** (1) (`StepInto_FromABreakpointInsideALoop_LandsOnTheNextLineOnEveryPass`):
+      three passes, each a breakpoint stop on `LOOP_ONE` and a step into that
+      lands at the start of `LOOP_NEXT`. Unfixed: one instruction into
+      `LOOP_NEXT` plain, on the line after it with probes.
+- [x] **Threads** (1) (4)
+      (`StepInto_FromABreakpointOtherThreadsRunThrough_LandsOnTheSteppedThread`):
+      three threads in a tight loop through the breakpoint, step isolation
+      off; twelve rounds per binary and probes setting, each a step into from
+      the breakpoint (to `SPIN_NEXT`) and one more (to `SPIN_CALL`) on the
+      stopped thread. Each lands on that thread at the start of its line, or
+      is cut short by another thread's breakpoint stop on `SPIN_ONE`; the next
+      round then steps that thread while the first still owes its re-arm or
+      carries its trap flag. A race by nature: most rounds of every run
+      measured were cut short; the test asks for at least one cut short and
+      one landed. Without the guard on every single step: stops on the wrong
+      thread.
+- [ ] Not tested: a step from a breakpoint on a `rep` instruction, and a step
+      over whose callee meets a breakpoint that does not stop (both open,
+      `KNOWN_UNKNOWNS.md`).
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

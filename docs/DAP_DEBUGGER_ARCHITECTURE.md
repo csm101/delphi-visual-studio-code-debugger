@@ -2566,21 +2566,27 @@ head has pushed). It takes the table's lock: any thread may ask.
 ### Stepping
 
 A single step that lands in a trampoline while a step owns the thread is
-stepped on until it leaves (`StepOnThroughTrampoline`, in both the main
-single-step path and the re-arm branch): at the continuation, at a branch
-target of the copy, or at the callee of a retargeted call with the original
-return address on the stack. No step logic sees a trampoline address.
+stepped on until it leaves (`StepOnThroughTrampoline`, in the single-step
+path, which a breakpoint's re-arm single step now goes through as well): at
+the continuation, at a branch target of the copy, or at the callee of a
+retargeted call with the original return address on the stack. No step logic
+sees a trampoline address.
 
-One rule had to be added to keep the released engine's behaviour: the re-arm
-branch does not judge where a breakpoint's re-arm single step lands -- a step
-into simply goes on stepping. When that step ran a patch (a breakpoint on a
-site), the program's instruction runs a few steps later, in the trampoline;
-the first place the program itself could stand at after it (a copied
-instruction's first byte past the site's, or the program's code) is treated
-as that unjudged landing (`LandingOfARearmThroughATrampoline`). Judged, a step
-into from a breakpoint on a one-instruction line stopped on the next line,
-where the plain engine stops on the line after (measured: the steps test
-fails both ways without the rule).
+A breakpoint on a site saved the patch's first byte, so its re-arm single step
+runs the patch and lands in the trampoline; the program's instruction runs a
+few steps later, in the copy. No rule is needed for that: the re-arm landing is
+judged like any other single step's ("Persistent breakpoint re-arming"), and
+stepping on through the copy is what judging it would do -- a copied
+instruction past the site's stands for an address inside the span, and a span
+has no line start strictly inside it, so a step into or a range step over keeps
+stepping there. The first address of the program the thread reaches is judged
+exactly as the plain engine judges the landing of the same instruction: the
+callee of a retargeted call, or the address after the span. Until the re-arm
+landing was judged, a rule (`LandingOfARearmThroughATrampoline`) left that
+first program address unjudged to reproduce the old defect; it did not even
+manage that when the next line carried a probe too (a step into from a
+one-instruction loop line skipped the next line with probes and stopped in the
+middle of it without), and it is gone.
 
 Instruction-granularity steps are refused while any counting site is
 installed (`StepInstruction`), with the reason.
@@ -2606,7 +2612,7 @@ held a `$CC` (a thread at the end of a span owes nothing).
 |---|---|---|
 | fault redirect | `Equivalence_...`, `FaultRedirect_PayloadsThatFault_...` | off: x64 dies with `$C0000005` at the displaced read and at every payload fault; x86 dies at the payload faults and computes the same at the displaced read (no fault sent back) -- increment 1's measurement again |
 | step on through a trampoline | `Steps_AcrossCountingSites_...` | off: steps land in trampolines and run free ("no stop"), both bitnesses |
-| the re-arm landing rule | `Steps_AcrossCountingSites_...` | off: x64 step into from the jump site stops on the next line (173) where the plain engine stops on the line after (174) |
+| no rule for a re-arm through a trampoline (the old `LandingOfARearmThroughATrampoline` removed) | `Steps_AcrossCountingSites_...`, every `StepLandingTests` scenario with probes | the old rule put back on top of the judged re-arm landing: probed steps land one line further than plain ones -- x64 `Nested` 172 174 instead of 172 173 174; `StepLandingSample` one-instruction line 78 instead of 77 and loop line 144 instead of 143 (both bitnesses), x86 call line in `Inner` instead of `Outer` |
 | stack-walk seed mapping | `ThreadInsideAPayload_...` | off: frame 0 is the trampoline address, the frames differ (x64: none named) |
 | breakpoint inside a span takes the site away | `Breakpoint_InsideASpan_...` | off: the `$CC` lands in the jump's rel32; x64 dies with `$C000001D`, x86 computes a wrong sum (exit code 3) |
 | a memory write takes the site away | `MemoryWrite_OverASpan_...` | off: the site stays, the program dies (x64 exit 1, x86 `$C0000005`) |
@@ -4260,6 +4266,16 @@ step breakpoint or the step's target one-shot reached by another thread is
 stepped off and re-armed (`StepTargetHitByOtherThread` →
 `RearmStepBpAfterForeignHit`), and a persistent user breakpoint at the step's
 target hit by another thread is that thread's breakpoint, not the step landing.
+No single step of another thread decides the step either: the single-step case
+drops every single step whose thread is not `FStepTid` right after re-planting
+whatever that thread owed, before any step mode looks at it. Two kinds arrive:
+the re-arm of a breakpoint the thread ran through (a logpoint, a false
+condition), and the trap flag of a step of the thread's own that another
+thread's breakpoint stop cut short, whose next single step comes in during the
+next step of another thread. The second used to be judged as the step's
+landing and ended it on the wrong thread
+(`StepInto_FromABreakpointOtherThreadsRunThrough_LandsOnTheSteppedThread`,
+3 runs of 3 with the guard on the re-arm path only).
 Found 2026-09-06 as `F10` on `Application.Initialize;` hanging forever (the
 callee waits on a worker the step froze; Pause could not break in because the
 break-in thread was frozen as well); the freeze had behaved this way since the
@@ -4301,13 +4317,22 @@ Three modes plus a none state:
     an INT3 into an arbitrary byte.
 
   The per-step decision lives in one place (`HandleSmOverStep`), called from the
-  single-step handler **and** from the persistent-BP re-arm path. The latter
-  matters: when the step starts on a line that carries a user BP, the re-arm
-  consumes the step that executed the line's `call` and lands at the callee
-  **entry** — `HandleSmOverStep` must evaluate there (where `[RSP]` is still the
-  return address); one more blind step would be past the callee's prologue push
-  and read a corrupted `[RSP]`, planting the resume BP on a stack address and
-  running free. When a resume BP fires, the return address is re-checked for a
+  single-step handler for every single step of the stepping thread, a
+  persistent breakpoint's re-arm single step included. That matters: when the
+  step starts on a line that carries a user BP, the re-arm runs the line's
+  `call` and lands at the callee **entry** — `HandleSmOverStep` must evaluate
+  there (where `[RSP]` is still the return address); one more blind step would
+  be past the callee's prologue push and read a corrupted `[RSP]`, planting the
+  resume BP on a stack address and running free. A step over BY RETURN ADDRESS
+  (the fallback below, `FStepOverVA <> 0`) never single-steps: a single step
+  then is the re-arm of the breakpoint the step started on, and it continues
+  without judging. Handed to `HandleSmOverStep`, it was judged with the
+  function and stack pointer of an earlier step and the step stopped one
+  instruction into the system DLL
+  (`StepOver_FromABreakpointOnAnImportThunk_LandsInTheCaller`). Still open: the
+  re-arm of a breakpoint that does not stop, met by the stepping thread inside
+  a stepped-over callee, reaches `HandleSmOverStep` during the run to the resume
+  breakpoint (`KNOWN_UNKNOWNS.md`). When a resume BP fires, the return address is re-checked for a
   new line first: a line that is a single parameterless call (`Foo;`) returns
   straight onto the next line's `call`, and stepping that instruction blindly
   would step over it too, chaining through the whole block.
@@ -4331,11 +4356,11 @@ Three modes plus a none state:
 
   `FStepBpVAs` tracks the transient one-shot BPs (resume + raise-catch);
   `ClearStepBps` drops them on the landing, on a user BP that pre-empts the step,
-  or on an exception. The pending re-arm path re-enables TF for
-  `smOver` as well as `smInto` — otherwise stepping off a line that carried a
-  persistent BP would consume the trap-step and run free. Fallback when the
-  function range is unavailable (import thunk, publics not yet parsed): the
-  caller's return address, else `smInto` single-step.
+  or on an exception. A re-arm single step is judged like any other, so the
+  step goes on (trap flag set again) or lands exactly as after any single step
+  — stepping off a line that carried a persistent BP never runs free. Fallback
+  when the function range is unavailable (import thunk, publics not yet
+  parsed): the caller's return address, else `smInto` single-step.
 - `smInto`: enable TF, walk single-step events until the source
   location changes or a 10000-step safety cap fires. The "from"
   source location is captured before the first step.
@@ -6389,9 +6414,27 @@ Both halves work on the ADDRESS: every record there is suspended and every
 record there is planted again ("One byte, several records", under
 "Breakpoints").
 
-When the user requested `stepInto` while a reactivation is pending,
-the rearm consumes the trap step, so we re-enable TF before resuming
-so the actual step still fires.
+**The re-arm single step is the first single step of the step.** When the
+thread is resumed by a step from a breakpoint (or meets one that does not stop
+while single-stepping), the single step that re-plants the byte has also run
+the instruction under it. After re-planting, the branch drops only a
+`StepOffOnly` trap (the step-off of a transient step breakpoint that fired for
+another thread, which decides nothing); everything else falls through to the
+ordinary single-step judgement, with the same address and the same rules: the
+other-thread guard, the trampoline step-through, then the step mode -- an
+instruction step reports it, a step into stops on a new source line or enters
+the callee by the step-into rules (body start, sourceless pivot), a range step
+over goes through `HandleSmOverStep`, and a step whose landing is a one-shot
+(step out, step over by return address, an instruction step over a call)
+continues. It used to be passed over -- a step into set the trap flag again and
+judged only the NEXT single step -- so a step into from a breakpoint on a line
+of one instruction skipped the next line (or stopped one instruction into it,
+when it was longer: the right line from the wrong address), and on x86 a step
+into from a line that starts with a call came out one call level too deep: the
+callee's first instruction, a call in a routine without a frame, ran unjudged
+(`StepLandingTests.pas`, `TEST_CATALOG.md` section AQ). An instruction that
+raises sends no single step at all; the re-arm is completed at the exception,
+as below.
 
 **The pending re-arm is per THREAD** (`FPendingRearms: thread id -> address`).
 A thread executes one instruction between two of its traps, so it owes at most

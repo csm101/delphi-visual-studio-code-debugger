@@ -780,6 +780,13 @@ absurdly.
   another thread is stepped off and re-armed (`StepTargetHitByOtherThread` +
   `RearmStepBpAfterForeignHit`), so a released step still lands on its own
   thread. Keep both guards whenever other threads may run.
+- **A single step of another thread never decides a step.** Not only a
+  re-arm: a thread whose step was cut short by another thread's breakpoint
+  stop keeps its trap flag, and its next single step arrives during the next
+  step of another thread. Judged, it ended that step on the wrong thread
+  (`StepInto_FromABreakpointOtherThreadsRunThrough_...`, 3 runs of 3 without
+  the guard). The single-step case drops every single step whose thread is not
+  `FStepTid`, right after the re-arm, before any step mode looks at it.
 - **The `PerThreadStep_*` / `StepOver_CpuBoundCallee_*` tests prove that
   other threads hold still across a step; the `StepOver_*Wait*` tests prove a
   release.** Fixtures: `RunStepWaitFixture` (`--run-step-wait`, `-forever`,
@@ -1038,15 +1045,35 @@ absurdly.
 - **An evaluation runs the program's code, side effects included.**
   Evaluating `Fib(6)` in `CountingSample` called `Tick` and changed the digest
   the test compared. Evaluate a routine that changes nothing (`Twice`).
-- **The re-arm branch does not judge where a breakpoint's re-arm single step
-  lands: a step into just goes on.** So a step into from a breakpoint on a
-  one-instruction line skips the next line, and on x86 a step into from a
-  breakpoint on a line that starts with a call lands one call level too deep
-  (the callee's first instruction, a call in a routine without locals, is not
-  judged). Anything that puts instructions between the breakpoint and the
-  program's next instruction (a counting probe's trampoline) must reproduce
-  that or its steps differ from the plain engine's
-  (`LandingOfARearmThroughATrampoline`). The defect itself is not fixed.
+- **A breakpoint's re-arm single step is the first instruction of the step:
+  judge its landing.** The single step that puts the byte back also runs the
+  instruction under it, so for a step that starts on a breakpoint it IS the
+  step's first single step. It used to be passed over -- a step into simply set
+  the trap flag again -- and a step into from a line of one instruction skipped
+  the next line (or, before a longer line, stopped one instruction into it, on
+  the right line from the wrong address), while on x86 a step into from a line
+  that starts with a call came out one call level too deep (the callee's first
+  instruction, a call in a routine without a frame, ran unjudged). The re-arm
+  branch now only re-plants and drops a `StepOffOnly` trap; everything else
+  goes through the ordinary single-step judgement. A step mode that never
+  single-steps -- a step out, a step over by return address, an instruction
+  step over a call -- continues instead: its landing is its one-shot
+  (`StepLandingTests.pas`). A step over by return address used to hand that
+  single step to `HandleSmOverStep`, which judged it with the function and
+  stack pointer of an earlier step and stopped one instruction into the system
+  DLL.
+- **Check a landing's ADDRESS, not only its line.** The old re-arm defect
+  reported the right line from the middle of it whenever a line of one
+  instruction was followed by a longer one, and a test that compared lines
+  passed on it. `StepLandingTests` checks that every landing is at the start
+  of a line record.
+- **A counting probe's trampoline needs no rule of its own for a step.**
+  Stepping on through it is what judging its addresses would do: a copied
+  instruction past the site's stands for an address inside the span, and a
+  span has no line start strictly inside it. The rule that used to leave the
+  first landing after a trampoline unjudged (`LandingOfARearmThroughATrampoline`)
+  existed only to reproduce the old defect; kept on top of the fix, a probed
+  step lands one line further than the plain one.
 - **A statement behind a `raise` in the same routine is not compiled.** The
   compiler knows a `raise` does not return and says so only with a hint about
   an unused assignment (H2077). A fixture that has to notice a `raise` that

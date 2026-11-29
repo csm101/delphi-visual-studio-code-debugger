@@ -2009,15 +2009,52 @@ of these is fixed.
   whether such a row should be skipped instead is open. An unchecked build
   (the DevTools) wraps silently.
 
-## Step into from a breakpoint does not judge where the re-arm step lands — OPEN
+## A routine whose first statement is at its entry loses that statement — OPEN
 
-Found 2026-11-29 (profiler plan, increment 10); a defect of the released
-engine, recorded in `TRAPS.md`, not fixed because fixing it changes
-behaviour without probes. When a step into starts on an address that holds a
-breakpoint, the re-arm single step executes the first instruction, and where
-it lands is not judged as a step landing: from a line of one instruction the
-step skips the next line; on x86, from a line that starts with a call, it
-lands one call level too deep.
+Found 2026-11-29 while building `StepLandingSample`; measured, not fixed. A
+routine without a frame (x86: no locals and no stack parameters; x64: a leaf
+without a prologue) has the line record of its FIRST STATEMENT at its entry,
+and the engine takes the record at a routine's entry for the `begin` line, the
+preamble: `BreakpointBodyRva` moves a breakpoint set there to the next line
+record, and `FunctionBodyStartVA` runs a step into the routine on to it. So a
+breakpoint on the first statement stops on the second (`GA := 1;` in a
+frameless `OneInstructionLines` stopped on `GB := 2;`, both bitnesses), and a
+step into the routine skips its first statement (x86 `Outer`: lands on its
+second line; x64 frameless `Inner`: lands on its `end`). The debug info says
+where the preamble ends (the TD32 procedure record's debug start); the line
+table alone cannot tell a `begin` record from a first statement.
+
+## A step over runs into a breakpoint that does not stop — OPEN
+
+Found 2026-11-29; measured, not fixed. A step over whose callee meets a
+breakpoint that does not stop (a logpoint, a false condition) on the stepping
+thread: the breakpoint's re-arm single step reaches `HandleSmOverStep` while
+the step is running to its resume breakpoint, and is judged as a range step
+from inside the callee -- [RSP] taken for a return address, a resume breakpoint
+planted there. Measured: x64, step over `Outer;` with a logpoint in `Inner`
+(which `Outer` calls) stopped inside `Outer` instead of on the next line; x86
+landed right by chance. Not judging that single step is the obvious fix, but
+not enough: when the resume address itself carries a user breakpoint,
+`PlantStepBp` plants nothing, and only that breakpoint's hit can end the step.
+
+## A breakpoint on a `rep` instruction stops once per iteration — OPEN
+
+Found 2026-11-29; measured, not fixed. The re-arm single step of a breakpoint
+on a `rep`-prefixed instruction retires ONE iteration and leaves the thread on
+the same address (`TRAPS.md`, "A `rep`-prefixed instruction traps ONCE PER
+ITERATION"); the byte is planted again under it, and the thread hits it again.
+Measured on `InstructionStepSample`'s `rep movsb` over 64 KB: six continues,
+six breakpoint stops at the same address, both bitnesses. A step from such a
+breakpoint stops on it again as a breakpoint.
+
+## Other threads run through a breakpoint while its byte is away — OPEN
+
+Measured 2026-11-29, not fixed. The byte of a breakpoint is taken away for one
+thread and one instruction, and every other thread runs during that
+instruction. With two threads hitting a breakpoint in a tight loop (a false
+condition each time), the byte is away for most of the time the process runs,
+and a third thread passed it eight times out of eight without a stop. The
+usual remedy is to suspend the other threads for the re-arm single step.
 
 ## Profiler and code coverage — what the plan still assumes
 

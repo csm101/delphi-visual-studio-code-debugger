@@ -479,12 +479,6 @@ type
     // Whether the call form may be used in this process: 0 not asked yet, 1
     // yes, 2 no (hardware shadow stacks are on).
     FCallFormAllowed:    Integer;
-    // A breakpoint's re-arm single step that ran a counting patch: the thread
-    // and the site. The landing of that step -- the program's first place
-    // after the site's instruction -- is treated as the re-arm branch treats a
-    // landing without probes (see StepOnThroughTrampoline). 0 = none.
-    FRearmThroughTid:    DWORD;
-    FRearmThroughSite:   UInt64;
     // Modules loaded and unloaded while a synthetic call ran, in order: handled
     // in full (session included) at the next turn of the main loop.
     FModuleEventsSeenInCall: TList<TModuleEventSeenInCall>;
@@ -550,10 +544,7 @@ type
     function  RedirectTrampolineFault(const Ev: TDebugEvent): Boolean;
     // A single step that landed in a trampoline while a step owns the thread:
     // stepped on, nothing else; True when the event was continued.
-    function  StepOnThroughTrampoline(const Ev: TDebugEvent; FromRearm: Boolean = False): Boolean;
-    // The landing owed to a re-arm that ran a counting patch: True when the
-    // event was continued as the re-arm branch continues a step into.
-    function  LandingOfARearmThroughATrampoline(const Ev: TDebugEvent): Boolean;
+    function  StepOnThroughTrampoline(const Ev: TDebugEvent): Boolean;
     // A breakpoint event: True when it was a probe's and has been dealt with
     // completely (recorded or recognised as late, thread rewound and resumed).
     function  ConsumeCodePatchTrap(const Ev: TDebugEvent): Boolean;
@@ -6590,7 +6581,6 @@ begin
   // point -- every stop path (breakpoint / step / exception / pause / entry)
   // funnels through here.
   ThawStepFrozenThreads;
-  FRearmThroughTid := 0;
   SF := '';
   SL := 0;
   if FDebugInfo.RvaToSourceLine(VAToRva(VA), Loc) then begin
@@ -7722,56 +7712,38 @@ begin
           ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
           Exit;
         end;
-        // The step in flight belongs to ANOTHER thread: this trap was only the
-        // re-arm of a breakpoint this thread ran through (a logpoint, a false
-        // condition) while that step's isolation was off or released. Driving
-        // the step machinery with it compared this thread's stack pointer with
-        // the stepper's and ended the step on the wrong thread, or planted its
-        // resume breakpoint at whatever this thread's stack top held.
-        if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
-          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Exit;
-        end;
-        // A breakpoint on a counting site saved the patch's first byte, so
-        // this single step ran the patch and stands in its trampoline: a step
-        // in flight goes on through it before it decides anything.
-        if StepOnThroughTrampoline(Ev, True) then
-          Exit;
-        // The rearm consumed our trap-step. For smOver, that step may have been
-        // the `call` that entered a callee -- evaluate NOW, at the callee entry,
-        // where [RSP] is still the return address (one more step would be past
-        // the prologue push and read a corrupted [RSP]). smInto just keeps
-        // single-stepping; without re-arming TF it would run free.
-        if FStepMode = smOver then begin
-          HandleSmOverStep(Ev.dwThreadId, CurrentRIP(Ev.dwThreadId));
-          Exit;
-        end;
-        // Instruction granularity: the re-arm's trap-step IS the one instruction
-        // we asked for, so a trap-flag plan is complete here. A run-to-one-shot
-        // plan (a `call` / `rep` / step-out) must NOT re-arm the trap flag: the
-        // step it just consumed executed the call, and the rest of the plan is
-        // the one-shot breakpoint already planted at the resume address.
-        if FStepMode = smInstr then begin
-          if FInstrStepTrapFlag and (Ev.dwThreadId = FInstrStepTid) then begin
-            var LandedAt := CurrentRIP(Ev.dwThreadId);
-            EndInstructionStep;
-            ReportStopped(srStep, LandedAt);
-            Exit;
-          end;
-          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-          Exit;
-        end;
-        if FStepMode = smInto then
-          SetTrapFlag(Ev.dwThreadId, True);
+        // Otherwise this single step re-armed the breakpoint AND ran the first
+        // instruction of what the thread is doing: a continue, or the step in
+        // flight, which started on that address (or met a breakpoint that does
+        // not stop on its way). Its landing is judged below exactly as the
+        // landing of any other single step in that mode. It used to be passed
+        // over -- a step into simply set the trap flag again -- so a step into
+        // from a breakpoint on a line of one instruction skipped the next line,
+        // and on x86 a step into from a line that starts with a call came out
+        // one call level too deep (the callee's first instruction, a call in a
+        // routine without locals, ran unjudged).
+      end;
+
+      // The step in flight belongs to ANOTHER thread, and nothing this thread
+      // does decides it: the trap is the re-arm of a breakpoint this thread ran
+      // through (a logpoint, a false condition) while the step's isolation was
+      // off or released, or the trap flag of a step of its own that another
+      // thread's breakpoint stop cut short, whose next single step arrives
+      // during a later step of another thread. Driving the step machinery with
+      // it compared this thread's position and stack pointer with the
+      // stepper's: the step ended on the wrong thread, or planted its resume
+      // breakpoint at whatever this thread's stack top held. The trap flag was
+      // cleared above; the thread runs on.
+      if StepTargetHitByOtherThread(Ev.dwThreadId) then begin
         ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
 
       // A step that landed in the trampoline of a counting probe goes on
       // through it: the step decides nothing on addresses the program does
-      // not have.
-      if (FRearmThroughTid = Ev.dwThreadId) and LandingOfARearmThroughATrampoline(Ev) then
-        Exit;
+      // not have. A breakpoint on a counting site saved the patch's first byte,
+      // so its re-arm single step lands in there too, and the first address of
+      // the program it reaches is judged like the plain engine's landing.
       if StepOnThroughTrampoline(Ev) then
         Exit;
 
@@ -7888,6 +7860,21 @@ begin
       end;
 
       if FStepMode = smOver then begin
+        // A step over by return address (an import thunk, a routine without a
+        // function range) never single-steps: its landing is the one-shot at
+        // FStepOverVA. A single step here is the re-arm of the breakpoint the
+        // step started on, and judging it as a range step -- with the function
+        // and stack pointer of an earlier step -- ended the step after one
+        // instruction, or planted a resume breakpoint at whatever the stack
+        // top held.
+        if FStepOverVA <> 0 then begin
+          ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+          Exit;
+        end;
+        // A range step. The single step may have been the `call` that entered
+        // a callee (the re-arm of a breakpoint on a line that starts with
+        // one): judged NOW, at the callee entry, where [RSP] is still the
+        // return address -- one more step would be past the prologue push.
         HandleSmOverStep(Ev.dwThreadId, ExcAddr);
         Exit;
       end;
@@ -11373,17 +11360,17 @@ end;
 // address on its stack), and the step's own logic sees only the program's
 // addresses.
 //
-// FromRearm: the step is a breakpoint's re-arm single step (the breakpoint is
-// on the site and saved the patch's first byte, so the step ran the patch).
-// Without probes that step runs the site's instruction and the re-arm branch
-// does not judge where it lands: a step into simply goes on. With the patch
-// the program's instruction runs a few steps later, in the trampoline, and the
-// first place the program itself could stand at after it -- a copied
-// instruction's first byte past the site, or the program's code -- is that
-// landing; it is treated the same way (LandingOfARearmThroughATrampoline).
-// Judged instead, a step into from a breakpoint on a one-instruction line
-// stopped on the next line where the plain engine stops on the line after.
-function TWinDebugger.StepOnThroughTrampoline(const Ev: TDebugEvent; FromRearm: Boolean): Boolean;
+// A breakpoint's re-arm single step lands here as well when the breakpoint is
+// on a site (it saved the patch's first byte, so the step ran the patch). It
+// needs no rule of its own: the step's landing is judged like any other, and
+// stepping on through the copy is what judging it would do. A copied
+// instruction past the site's stands for an address inside the span, and a
+// span has no line start strictly inside it (CountingProbeForms.pas), so that
+// address is on the site's line: a step into or a range step over keeps
+// stepping there. The first address of the program the thread reaches is
+// judged as the plain engine judges the landing of the same instruction (the
+// callee of a retargeted call, the address after the span).
+function TWinDebugger.StepOnThroughTrampoline(const Ev: TDebugEvent): Boolean;
 begin
   Result := False;
   if (not FCounting.Active) or (FStepMode = smNone) then
@@ -11396,40 +11383,7 @@ begin
   var SiteVA: UInt64;
   if not FCounting.InTrampoline(UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress), SiteVA) then
     Exit;
-  if FromRearm then begin
-    FRearmThroughTid  := Ev.dwThreadId;
-    FRearmThroughSite := SiteVA;
-  end;
   FCounting.CountStepThrough;
-  SetTrapFlag(Ev.dwThreadId, True);
-  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
-  Result := True;
-end;
-
-function TWinDebugger.LandingOfARearmThroughATrampoline(const Ev: TDebugEvent): Boolean;
-begin
-  Result := False;
-  var Pc := UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress);
-  var SiteVA: UInt64;
-  if FCounting.InTrampoline(Pc, SiteVA) then begin
-    // Still in the trampoline. Not yet past the site's instruction (the head,
-    // the copy's first byte), or at no place of the program (the
-    // continuation, inside an expanded branch): stepped on.
-    var Original: UInt64;
-    var Adjust: Integer;
-    var AtStart: Boolean;
-    FCounting.MapAddress(Pc, Original, Adjust, AtStart);
-    if (not AtStart) or (Original = FRearmThroughSite) then
-      Exit;
-    // A copied instruction past the site's: the landing, inside the
-    // trampoline. Nothing is judged in there anyway.
-    FRearmThroughTid := 0;
-    Exit;
-  end;
-  // The landing, in the program's code: as the re-arm branch continues it.
-  FRearmThroughTid := 0;
-  if FStepMode <> smInto then
-    Exit;
   SetTrapFlag(Ev.dwThreadId, True);
   ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
   Result := True;

@@ -1873,8 +1873,11 @@ silent:
   x86 the counter is 64 bits, each half incremented atomically.
 - Pools of 256 KB per module region, never freed while the process lives;
   every copy is checked by the relocator's checker before anything is written.
-- Stepping needs a rule the plan does not have: where the re-arm single step
-  of a breakpoint lands inside a trampoline.
+- Stepping first needed a rule of its own for the re-arm single step of a
+  breakpoint landing inside a trampoline. It went once the plain engine judged
+  that landing like any other (a defect of the released engine, fixed
+  2026-11-29): a probed step now lands where the same step without probes
+  does.
 - Arming refuses a span that holds a one-shot `$CC`: one-shot and counting
   probes on the same bytes are not mixed. A withdrawn site is never
   reinstalled (increment 11's pause and clear must decide).
@@ -1898,8 +1901,6 @@ these, to be fixed at the start of increment 11:
   not the program's;
 - the fault redirect swallows a fault that happens only once
   (`STATUS_GUARD_PAGE_VIOLATION` on a guard page the program set itself);
-- the re-arm landing marker can be left set when a step is abandoned at a
-  thread exit or an unload;
 - `TCountingPatchTable.Overlay` changes state without its lock (a reader off
   the pump thread would race install and unload);
 - `ArmOneShotProbes` has no counting guard (only the one-request-per-module

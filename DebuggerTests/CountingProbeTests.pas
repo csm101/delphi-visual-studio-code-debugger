@@ -962,16 +962,11 @@ procedure TCountingProbeTests.Steps_AcrossCountingSites_LandWhereTheyLandWithout
 // A single step that lands in a trampoline is stepped on until it leaves:
 // step over and step into from the first statement of Nested -- jumps on its
 // plain lines, retargeted calls on the calls of its nested routine and of
-// Tick -- land on the same lines as without probes.
-//
-// Not from a breakpoint on a line that STARTS with a call: there the released
-// engine does not judge the landing of the breakpoint's re-arm single step
-// (the callee's first instruction) and goes on stepping, which on x86, where
-// a routine without locals starts with its first call, lands one call level
-// too deep. A retargeted call puts the trampoline between the two, and the
-// landing is judged: the probed step lands in the callee, the plain one in
-// the callee's callee. A defect of the released engine, reported, not fixed
-// here (it would change the engine without counting probes).
+// Tick -- land on the same lines as without probes. The first step starts on
+// the breakpoint, a jump site: its re-arm single step runs the patch, and its
+// landing is judged like the plain engine's. The other shapes a step from a
+// breakpoint takes (a line of one instruction, a line that starts with a
+// call, a loop, threads), with and without probes: StepLandingTests.pas.
 begin
   for var Is64 in [False, True] do begin
     var Binary := SampleBinary(Is64);

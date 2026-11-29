@@ -830,8 +830,11 @@ instruction relocator that counting probes will need (0 failures over 251
 million relocated copies of both large images, checked by the decoder).
 Increment 10 is done except its `$CC`-entered form: counting probes (retargeted
 call, jump with trampoline, call form on x64) install, count, step, fault and
-detach correctly on both bitnesses; not reachable from MCP yet. Suite on the
-branch: 1740 found / 1736 pass / 0 fail / 4 ignored. Next: increment 11,
+detach correctly on both bitnesses; not reachable from MCP yet. Step into from
+a breakpoint now lands where it should (a released-engine defect: it skipped
+a one-instruction line, and on x86 went one call level too deep); so do step
+over through an import thunk and a step cut short by another thread's
+breakpoint. Suite on the branch: 1749 found / 1745 pass / 0 fail / 4 ignored. Next: increment 11,
 starting with the `$CC`-entered form, then hit counts in coverage. The release with coverage stage 1 and the debugger fixes (0.10.0)
 waits until the owner has used the branch on real projects; there is no
 deadline (owner, 2026-11-28).
