@@ -1253,7 +1253,8 @@ routine exits on x86 are an open problem.
 entries in `DevTools\README.md` carry the command lines. Same machine as
 increment 0. **One Windows build only, and an Insider one (26300)**: the
 loader's and the unwinder's behaviour are the operating system's, so these
-results want repeating on a released Windows 10 and 11 before a release.
+results want repeating on a released Windows 11 before a release. Windows 10
+is not verified and is not a release requirement (owner, 2026-11-29).
 
 **Patches** (108 variant rows over both bitnesses, two identical runs; 70
 confirm the plan, none refutes it, 20 had no stated expectation, 18 could not
