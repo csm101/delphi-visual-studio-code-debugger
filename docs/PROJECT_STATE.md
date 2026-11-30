@@ -856,8 +856,8 @@ callers, callees, threads; CPU and wall samples; per-line samples), 76 tools.
 Increment 14 is done: routine-level timing (calls, total and self time,
 exception leaves, call paths) by a runtime DLL loaded into the target,
 `profile_timings`, 77 tools. Suite on the branch: 1810 found / 1806 pass / 0 fail / 4 ignored. Next:
-increment 15, line-level time, and the limits of increment 14 (the x86
-return thunk visible in call stacks). The release with coverage and the debugger fixes (0.10.0) waits
+increment 15, line-level time, on Win64 first (owner, 2026-11-30: Win32-only
+work, such as the x86 return thunk visible in call stacks, comes after). The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline
 (owner, 2026-11-28).
 

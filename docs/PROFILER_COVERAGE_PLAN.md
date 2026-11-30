@@ -2206,6 +2206,11 @@ replaced by the cost of the local walk, to be measured at the end of increment
    by the debugger without the loader knowing. Open until increment 1 has
    reported; needed by increment 14. **Decided 2026-11-28: a DLL loaded by the
    Windows loader.**
+9. **Win64 first.** **Decided 2026-11-30:** for profiling and coverage the
+   difference between Win32 and Win64 matters little in practice, so what
+   remains (increment 15 and the limits of increment 14) is finished on Win64
+   first; Win32-only work (the return thunk in x86 call stacks, x86 line
+   timing) comes after. Nothing already built for Win32 is removed.
 8. **The default scope** is the source root of the session. A project whose
    units live in several trees then needs `include` every time, unless the
    default is widened to the project's own search paths as DDK reports them.
