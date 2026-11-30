@@ -356,6 +356,21 @@ the processor stops on the stub (twice: search, unwind), then on `stub + 5` of a
 `finally` an exception passes through, on the `on` block, and on `stub + 5` of a
 bare `except`.
 
+### An x86 return address replaced: the dispatch does not read it
+
+Measured 2026-11-30 with routine timing (`DebuggerTests\TimingProfilerTests.pas`,
+fixture `TimingSample -calls`, 32-bit): the timing runtime replaces the return
+address of a routine whose exit takes no patch with the address of its own
+thunk, at the routine's entry. `Raiser` (raises), `WithFinally`
+(`try..finally` with an `Exit` in the try) and `Outer` run that way; an
+exception raised in `Raiser` passes `PassThrough` and reaches the `except` of
+`Catcher` 25 times in 25, and the program computes what it computes undebugged.
+The x86 dispatch walks the `fs:[0]` chain and calls the handler stubs; nothing
+in it reads a return address. Frames the exception unwound keep the thunk's
+address in their (dead) slot; the runtime closes them as exception leaves at
+the thread's next event. What does read return addresses -- a program's own
+stack tracer, the debugger's x86 walker and step out -- sees the thunk.
+
 ## x64 — what the system unwinder reads at a return address
 
 Measured 2026-11-27 with `DevTools\PatchFeasibilityProbe` on Windows 11 build

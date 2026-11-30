@@ -37,20 +37,23 @@ const
 function ProfileOptionProp(Attach: Boolean): TPropSpec;
 begin
   var Desc := 'Arm a collection with the start, so the first instruction is measured (the call still ' +
-    'stops at entry): {"mode":"coverage"} or {"mode":"sampling"} plus optional fields as in profile_start.';
+    'stops at entry): {"mode":"coverage"|"sampling"|"timing"} plus optional fields as in profile_start.';
   if Attach then
-    Desc := 'Arm a collection at the attach: {"mode":"coverage"} or {"mode":"sampling"} plus optional fields as ' +
-      'in profile_start. Coverage with killOnDetach false also needs acceptBreakpointBytesLeftBehind: true.';
+    Desc := 'Arm a collection at the attach: {"mode":"coverage"|"sampling"|"timing"} plus optional fields as ' +
+      'in profile_start. Coverage or timing with killOnDetach false also needs ' +
+      'acceptBreakpointBytesLeftBehind: true.';
   Result := Prop('profile', 'object', Desc);
 end;
 
 procedure AddProfilerTools(Tools: TJSONArray);
 begin
   Tools.Add(MakeTool('profile_start',
-    'Start a collection on the live debug session: coverage (how often each source line runs) or sampling ' +
-    '(where the threads spend their time) from now on (to measure from the first instruction, pass profile ' +
-    'to the launch tool, or use profile_run). One collection at a time. Returns its status as JSON.',
-    [Prop('mode', 'string', '"coverage" (default) or "sampling". Sampling takes name, startPaused, intervalMs.'),
+    'Start a collection on the live debug session: coverage (how often each source line runs), sampling ' +
+    '(where the threads spend their time) or timing (calls and time per routine; the debuggee must be ' +
+    'stopped) from now on (to measure from the first instruction, pass profile to the launch tool, or use ' +
+    'profile_run). One collection at a time. Returns its status as JSON.',
+    [Prop('mode', 'string', '"coverage" (default), "sampling" or "timing". Sampling takes name, startPaused, ' +
+       'intervalMs; timing name, startPaused, include, exclude.'),
      Prop('intervalMs', 'integer', 'Sampling: milliseconds between samples. Default 1.'),
      ArrayProp('include', 'What to measure, as kind:pattern entries with * and ?: unit:, file:, class:, ' +
        'routine:, module: (no kind = unit). Default: every source file under the session''s sourceRoot; ' +
@@ -217,7 +220,8 @@ begin
      Prop('filter', 'string', 'As in profile_hotspots.')]));
 
   Tools.Add(MakeTool('profile_tree',
-    'Sampling: the call tree, one root per thread (text); nodeId lists a node''s children, largest first.',
+    'Sampling or timing: the call tree, one root per thread (text); nodeId lists a node''s children, largest ' +
+    'first.',
     [Prop('sessionId', 'string', AS_IN_REPORT),
      Prop('nodeId', 'integer', 'Node to expand. Default: the thread roots.'),
      Prop('top', 'integer', 'Rows. Default 30; 0 = all.')]));
@@ -237,6 +241,14 @@ begin
   Tools.Add(MakeTool('profile_threads',
     'Sampling: every thread sampled, with its samples, CPU samples and busiest routine (text).',
     [Prop('sessionId', 'string', AS_IN_REPORT)]));
+
+  // Timing sessions.
+  Tools.Add(MakeTool('profile_timings',
+    'Timing: per routine, calls, total and self time, avg / min / max per call and exits by exception (text).',
+    [Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('top', 'integer', 'Rows. Default 30; 0 = all.'),
+     Prop('sort', 'string', 'total (default) | self | calls | avg | max.'),
+     Prop('filter', 'string', 'As in profile_hotspots.')]));
 end;
 
 end.

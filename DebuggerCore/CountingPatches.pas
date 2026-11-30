@@ -57,7 +57,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, System.Generics.Defaults, System.SyncObjs,
-  Disassembler, InsnRelocator, CodePatchMap, CountingProbeForms;
+  Disassembler, InsnRelocator, CodePatchMap, CountingProbeForms, TimingProbeForms;
 
 const
   /// <summary>Code bytes of one pool.</summary>
@@ -165,6 +165,9 @@ type
       Pending:   TBytes;
       PendingLen: Integer;
       FlushedTo: Integer;
+      // Timing: the two slots the payloads call through (the entry and the exit
+      // stub), in the data half; 0 until the first timing site of the pool.
+      TimingSlots: UInt64;
     end;
 
     TSite = class
@@ -193,6 +196,12 @@ type
       // Withdrawn with the collection (not for a fault, a breakpoint in the
       // span or a write over it): a later request may install it again.
       Reusable:   Boolean;
+      // A timing site (an entry or an exit of a timed routine): no counter,
+      // its payload calls the timing runtime with TimingId.
+      Timing:     Boolean;
+      TimingExit: Boolean;
+      TimingId:   Cardinal;
+      TimingPayloadAt: Word;      // offset of the payload in the trampoline
       Positions:  TArray<TPos>;
     end;
 
@@ -261,6 +270,9 @@ type
     function  FlushPools: Boolean;
     function  BuildSite(Module: TModule; const Plan: TCountingFormChoice; const Live: TCountingLiveState;
       out Refusal: TCountingSiteRefusal): TSite;
+    function  TimingSlotsOf(Pool: TPool; EnterHandler, LeaveHandler: UInt64): Boolean;
+    function  BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest; EnterHandler,
+      LeaveHandler: UInt64; const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
     function  CheckLive(Module: TModule; const Plan: TCountingFormChoice; const Live: TCountingLiveState;
       const Prog: TBytes): TCountingSiteRefusal;
     procedure WriteSites(const Pending: TArray<TPendingWrite>; const Live: TCountingLiveState;
@@ -306,12 +318,39 @@ type
     /// sites installed: nothing done.</returns>
     function Install(const Key: string; Base, Size: UInt64; Is64: Boolean; const Plans: TArray<TCountingFormChoice>;
       const Live: TCountingLiveState; out Outcome: TCountingArmOutcome): Boolean;
+    /// <summary>Installs the entry and exit sites of timed routines
+    /// (TimingProbeForms.pas): the same pools, checks, writes and address map
+    /// as a counting site; the payload calls the timing runtime instead of
+    /// counting.</summary>
+    /// <remarks>The process must be stopped or its threads held. A site
+    /// withdrawn with an earlier collection comes back in place when its bytes
+    /// are still the program's.</remarks>
+    /// <param name="Key">Result key of the module.</param>
+    /// <param name="Base">Load address.</param>
+    /// <param name="Size">Size of its image.</param>
+    /// <param name="Is64">True for 64-bit code.</param>
+    /// <param name="Requests">The sites.</param>
+    /// <param name="EnterHandler">The runtime's entry stub.</param>
+    /// <param name="LeaveHandler">The runtime's exit stub.</param>
+    /// <param name="Live">The live state.</param>
+    /// <param name="Outcome">What was done.</param>
+    /// <returns>False when the module is held under another key or size with
+    /// sites installed: nothing done.</returns>
+    function InstallTiming(const Key: string; Base, Size: UInt64; Is64: Boolean;
+      const Requests: TArray<TTimingSiteRequest>; EnterHandler, LeaveHandler: UInt64;
+      const Live: TCountingLiveState; out Outcome: TCountingArmOutcome): Boolean;
     /// <summary>Takes installed sites away, comparing every span before it is
     /// given back. Threads standing inside a span are moved to its site.</summary>
     /// <param name="Base">Load address of one module; 0 for all.</param>
     /// <param name="Live">The live state.</param>
     /// <returns>What was done.</returns>
-    function Withdraw(Base: UInt64; const Live: TCountingLiveState): TCountingDisarmOutcome;
+    function Withdraw(Base: UInt64; const Live: TCountingLiveState): TCountingDisarmOutcome; overload;
+    /// <summary>The same, for the sites of one kind: counting sites (False) or
+    /// timing sites (True).</summary>
+    function Withdraw(Base: UInt64; const Live: TCountingLiveState; TimingSites: Boolean): TCountingDisarmOutcome;
+      overload;
+    /// <summary>Timing sites installed now.</summary>
+    function TimingInstalledCount: Integer;
     /// <summary>Takes ONE site away.</summary>
     /// <param name="SiteVA">The site.</param>
     /// <param name="Live">The live state.</param>
@@ -387,7 +426,7 @@ type
     procedure ReadAllCounters;
     /// <summary>The sites of a module.</summary>
     /// <param name="Base">Load address.</param>
-    function Sites(Base: UInt64): TArray<TCountingSiteInfo>;
+    function Sites(Base: UInt64; IncludeTiming: Boolean = False): TArray<TCountingSiteInfo>;
     /// <summary>The module at an address is gone: its counts are kept, its
     /// sites dropped without writing. Its trampolines stay allocated.</summary>
     /// <param name="Base">Load address.</param>
@@ -1037,6 +1076,346 @@ begin
   Inc(FTrampBytes, Relocation.CopyLength);
 end;
 
+{ timing sites }
+
+const
+  // push imm32; call [slot]: the payload of a timing site (11 bytes on both
+  // bitnesses; on x64 the slot is RIP-relative, on x86 absolute).
+  TIMING_PAYLOAD_LEN = 11;
+
+// The pool's two slots, the entry and the exit stub's addresses, written once.
+function TCountingPatchTable.TimingSlotsOf(Pool: TPool; EnterHandler, LeaveHandler: UInt64): Boolean;
+begin
+  if Pool.TimingSlots <> 0 then
+    Exit(True);
+  if Pool.DataUsed + 16 > COUNTING_POOL_DATA then
+    Exit(False);
+  var Slots := Pool.Base + COUNTING_POOL_CODE + UInt64(Pool.DataUsed);
+  var Bytes: array[0..15] of Byte;
+  FillChar(Bytes, SizeOf(Bytes), 0);
+  if Pool.Is64 then begin
+    Move(EnterHandler, Bytes[0], 8);
+    Move(LeaveHandler, Bytes[8], 8);
+  end else begin
+    var Enter32 := Cardinal(EnterHandler);
+    var Leave32 := Cardinal(LeaveHandler);
+    Move(Enter32, Bytes[0], 4);
+    Move(Leave32, Bytes[8], 4);
+  end;
+  if not FMemory.Code.Write(Slots, @Bytes[0], SizeOf(Bytes)) then
+    Exit(False);
+  Inc(Pool.DataUsed, 16);
+  Pool.TimingSlots := Slots;
+  Result := True;
+end;
+
+// An entry site: [call-form head] | push id; call [enter] | the displaced run
+// re-based | jmp S + n. An exit site: [call-form head] | the epilogue before
+// the ret, re-based | push id; call [leave] | ret. The exit's payload runs with
+// the stack pointer the ret will run with: the one the routine was entered with.
+function TCountingPatchTable.BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest; EnterHandler,
+  LeaveHandler: UInt64; const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
+var
+  Body: TBytes;
+
+  procedure AddPos(var List: TArray<TPos>; Offset, Delta, Adjust: Integer; AtStart: Boolean = False);
+  begin
+    var P := Default(TPos);
+    P.Offset  := Word(Offset);
+    P.Delta   := Delta;
+    P.Adjust  := Byte(Adjust);
+    P.AtStart := AtStart;
+    List := List + [P];
+  end;
+
+  procedure PutPayload(At: Integer; T, Slot: UInt64; Id: Cardinal);
+  begin
+    Body[At] := $68;                                          // push imm32
+    PutU32(Body, At + 1, Id);
+    Body[At + 5] := $FF;                                      // call [slot]
+    Body[At + 6] := $15;
+    if Module.Is64 then begin
+      var Disp: Cardinal;
+      Rel32(True, T + UInt64(At) + TIMING_PAYLOAD_LEN, Slot, Disp);
+      PutU32(Body, At + 7, Disp);
+    end else
+      PutU32(Body, At + 7, Cardinal(Slot));
+  end;
+
+begin
+  Result := nil;
+  Refusal := csrNone;
+  var S := Module.Base + Request.SiteRva;
+  var N := Request.SpanLength;
+  if (N < RELOC_PATCH_LENGTH) or (N > COUNTING_MAX_SPAN) or
+     (UInt64(Request.SiteRva) + UInt64(N) > Module.Size) or not (Request.Form in [cfJump, cfCallForm]) then begin
+    Refusal := csrBadSite;
+    Exit;
+  end;
+  if (Request.Form = cfCallForm) and ((not Module.Is64) or not Live.AllowCallForm) then begin
+    Refusal := csrNoForm;
+    Exit;
+  end;
+  var Prog: TBytes;
+  SetLength(Prog, N);
+  if not Live.ProgramRead(S, @Prog[0], N) then begin
+    Refusal := csrUnreadable;
+    Exit;
+  end;
+  var Plan := Default(TCountingFormChoice);
+  Plan.LineRva    := Request.SiteRva;
+  Plan.SiteRva    := Request.SiteRva;
+  Plan.Form       := Request.Form;
+  Plan.SpanLength := N;
+  Refusal := CheckLive(Module, Plan, Live, Prog);
+  if Refusal <> csrNone then
+    Exit;
+  var Mode := dmmLegacy32;
+  if Module.Is64 then
+    Mode := dmmLong64;
+  var Relocation := PrepareRelocation(Mode, S, @Prog[0], N, Default(TRelocOptions));
+  var IsExit := Request.Kind = tskExit;
+  // An exit span ends with its ret (C3, or C2 iw): nothing runs off its end.
+  // An entry span runs on to the routine.
+  var Shape := Relocation.Ok and (Relocation.HasContinuation <> IsExit) and (Length(Relocation.Instructions) > 0);
+  var RetAt := 0;
+  if Shape and IsExit then begin
+    var Last := Relocation.Instructions[High(Relocation.Instructions)];
+    Shape := (Last.SourceOffset + Last.SourceLength = N) and (Prog[Last.SourceOffset] in [$C3, $C2]) and
+      (Last.CopyLength = Last.SourceLength);
+    RetAt := Last.CopyOffset;
+  end;
+  if not Shape then begin
+    Refusal := csrNotRelocatable;
+    Exit;
+  end;
+  var HeadLen := 0;
+  if Request.Form = cfCallForm then
+    HeadLen := CALLFORM_PROLOGUE_LEN;
+  // Where the copy starts in the trampoline: an entry's payload is in front of it.
+  var CopyAt := HeadLen;
+  if not IsExit then
+    Inc(CopyAt, TIMING_PAYLOAD_LEN);
+  var Total := HeadLen + TIMING_PAYLOAD_LEN + Relocation.CopyLength;
+  var SiteJumpEnd := S + RELOC_PATCH_LENGTH;
+  var Pool := PoolFor(Module, CopyAt, Total, Relocation, SiteJumpEnd);
+  if (Pool = nil) or not TimingSlotsOf(Pool, EnterHandler, LeaveHandler) then begin
+    Refusal := csrNoMemoryInReach;
+    Exit;
+  end;
+  var T := Pool.Base + UInt64(Pool.CodeUsed);
+  var Copy: TBytes;
+  var Why: string;
+  if not Relocation.Emit(T + UInt64(CopyAt), Copy, Why) then begin
+    Refusal := csrNoMemoryInReach;
+    Exit;
+  end;
+  var Checker := TRelocationChecker.Prepare(Relocation);
+  var Problem: string;
+  if not Checker.Check(T + UInt64(CopyAt), Copy, Problem) then begin
+    Refusal := csrCheckFailed;
+    Exit;
+  end;
+  SetLength(Body, Total);
+  var Positions: TArray<TPos> := nil;
+  var Ptr := PtrBytes(Module.Is64);
+  if Request.Form = cfCallForm then begin
+    var Next := T + CALLFORM_PROLOGUE_LEN;
+    Body[0] := $C7; Body[1] := $04; Body[2] := $24;          // mov dword ptr [rsp], lo
+    PutU32(Body, 3, Cardinal(Next and $FFFFFFFF));
+    Body[7] := $C7; Body[8] := $44; Body[9] := $24; Body[10] := $04;   // mov dword ptr [rsp+4], hi
+    PutU32(Body, 11, Cardinal(Next shr 32));
+    Body[15] := $C3;                                          // ret
+    AddPos(Positions, 0, 0, Ptr);
+    AddPos(Positions, 7, 0, Ptr);
+    AddPos(Positions, 15, 0, Ptr);
+  end;
+  var Slot := Pool.TimingSlots;
+  var PayloadOffset := 0;
+  if IsExit then begin
+    // The epilogue before the ret, the payload, the ret.
+    Move(Copy[0], Body[HeadLen], RetAt);
+    var PayloadAt := HeadLen + RetAt;
+    PutPayload(PayloadAt, T, Slot + 8, Request.Id);
+    PayloadOffset := PayloadAt;
+    Move(Copy[RetAt], Body[PayloadAt + TIMING_PAYLOAD_LEN], Relocation.CopyLength - RetAt);
+    var RetDelta := Integer(Relocation.Instructions[High(Relocation.Instructions)].SourceOffset);
+    for var P in Relocation.Positions do
+      if P.CopyOffset < RetAt then begin
+        var Delta := Int64(P.Address) - Int64(S);
+        AddPos(Positions, HeadLen + P.CopyOffset, Integer(Delta), P.StackAdjust, P.AtInstructionStart);
+      end;
+    AddPos(Positions, PayloadAt, RetDelta, 0);
+    AddPos(Positions, PayloadAt + 5, RetDelta, Ptr);
+    AddPos(Positions, PayloadAt + TIMING_PAYLOAD_LEN, RetDelta, 0, True);
+  end else begin
+    PutPayload(HeadLen, T, Slot, Request.Id);
+    PayloadOffset := HeadLen;
+    Move(Copy[0], Body[CopyAt], Relocation.CopyLength);
+    AddPos(Positions, HeadLen, 0, 0);
+    AddPos(Positions, HeadLen + 5, 0, Ptr);
+    for var P in Relocation.Positions do begin
+      var Delta := Int64(P.Address) - Int64(S);
+      if (Delta < Low(Integer)) or (Delta > High(Integer)) then
+        Delta := 0;
+      AddPos(Positions, CopyAt + P.CopyOffset, Integer(Delta), P.StackAdjust, P.AtInstructionStart);
+    end;
+  end;
+
+  var Needed := Pool.PendingLen + Total;
+  if Needed > Length(Pool.Pending) then
+    SetLength(Pool.Pending, Max(Needed, 2 * Length(Pool.Pending)));
+  Move(Body[0], Pool.Pending[Pool.PendingLen], Total);
+  Inc(Pool.PendingLen, Total);
+  Inc(Pool.CodeUsed, Total);
+
+  Result := TSite.Create;
+  Result.LineRva    := Request.SiteRva;
+  Result.SiteRva    := Request.SiteRva;
+  Result.Form       := Request.Form;
+  Result.State      := cssInstalled;
+  Result.Span       := Byte(N);
+  Result.Written    := RELOC_PATCH_LENGTH;
+  Move(Prog[0], Result.Saved[0], N);
+  Result.Trampoline := T;
+  Result.TrampLen   := Word(Total);
+  Result.CopyOffset := Word(CopyAt);
+  Result.Counter    := 0;
+  Result.Timing     := True;
+  Result.TimingExit := IsExit;
+  Result.TimingId   := Request.Id;
+  Result.TimingPayloadAt := Word(PayloadOffset);
+  if Request.Form = cfJump then
+    Result.Patch[0] := $E9
+  else
+    Result.Patch[0] := $E8;
+  var Disp: Cardinal;
+  Rel32(Module.Is64, SiteJumpEnd, T, Disp);
+  Move(Disp, Result.Patch[1], 4);
+  Result.Positions := Positions;
+  Inc(FTrampBytes, Total);
+end;
+
+function TCountingPatchTable.InstallTiming(const Key: string; Base, Size: UInt64; Is64: Boolean;
+  const Requests: TArray<TTimingSiteRequest>; EnterHandler, LeaveHandler: UInt64;
+  const Live: TCountingLiveState; out Outcome: TCountingArmOutcome): Boolean;
+begin
+  Outcome := Default(TCountingArmOutcome);
+  var Clock := TStopwatch.StartNew;
+  var Module := ModuleAt(Base);
+  if (Module <> nil) and ((Module.Key <> Key) or (Module.Size <> Size)) then begin
+    for var Site in Module.Sites do
+      if Site.State = cssInstalled then
+        Exit(False);
+    DropModule(Module);
+    Module := nil;
+  end;
+  if Module = nil then begin
+    Module := TModule.Create;
+    Module.Key  := Key;
+    Module.Base := Base;
+    Module.Size := Size;
+    Module.Is64 := Is64;
+    FLock.Enter;
+    try
+      FModules.Add(Module);
+    finally
+      FLock.Leave;
+    end;
+  end;
+  var LiveSorted := Live;
+  LiveSorted.Breakpoints := Copy(Live.Breakpoints);
+  TArray.Sort<TCodePatchForeignByte>(LiveSorted.Breakpoints, TComparer<TCodePatchForeignByte>.Construct(
+    function(const A, B: TCodePatchForeignByte): Integer
+    begin
+      if A.VA < B.VA then
+        Exit(-1);
+      if A.VA > B.VA then
+        Exit(1);
+      Result := 0;
+    end));
+  var Sorted := Copy(Requests);
+  TArray.Sort<TTimingSiteRequest>(Sorted, TComparer<TTimingSiteRequest>.Construct(
+    function(const A, B: TTimingSiteRequest): Integer
+    begin
+      Result := CompareValue(Int64(A.SiteRva), Int64(B.SiteRva));
+    end));
+  var Pending: TArray<TPendingWrite> := nil;
+  var Fresh: TArray<TSite> := nil;
+  var LastSiteEnd: UInt64 := 0;
+  for var Request in Sorted do begin
+    if Request.Form = cfNone then
+      Continue;
+    Inc(Outcome.Requested);
+    var Orig: Byte;
+    var Existing := FindSite(Module, Request.SiteRva);
+    if (Existing <> nil) and Existing.Timing and Existing.Reusable and (Existing.State = cssWithdrawn) and
+       (Existing.Form = Request.Form) and (Existing.Span = Request.SpanLength) and
+       (Existing.TimingExit = (Request.Kind = tskExit)) and (UInt64(Request.SiteRva) >= LastSiteEnd) then begin
+      // The routine may have another id in this collection: the payload says it.
+      if Existing.TimingId <> Request.Id then begin
+        var NewId := Request.Id;
+        if not FMemory.Code.Write(Existing.Trampoline + Existing.TimingPayloadAt + 1, @NewId, 4) then begin
+          Inc(Outcome.Refused[csrWriteFailed]);
+          Continue;
+        end;
+        Existing.TimingId := NewId;
+      end;
+      var Again := Reinstall(Module, Existing, LiveSorted);
+      if Again <> csrNone then begin
+        Inc(Outcome.Refused[Again]);
+        Continue;
+      end;
+      LastSiteEnd := UInt64(Request.SiteRva) + Existing.Span;
+      var Item: TPendingWrite;
+      Item.Site   := Existing;
+      Item.Module := Module;
+      Item.UnderBreakpoint := BreakpointAt(LiveSorted.Breakpoints, Base + Request.SiteRva, Orig);
+      Pending := Pending + [Item];
+      Continue;
+    end;
+    if (UInt64(Request.SiteRva) < LastSiteEnd) or OverlapsASite(Module, Request.SiteRva, Request.SpanLength) then begin
+      Inc(Outcome.Refused[csrBadSite]);
+      Continue;
+    end;
+    var Refusal: TCountingSiteRefusal;
+    var Site := BuildTimingSite(Module, Request, EnterHandler, LeaveHandler, LiveSorted, Refusal);
+    if Site = nil then begin
+      Inc(Outcome.Refused[Refusal]);
+      Continue;
+    end;
+    LastSiteEnd := UInt64(Request.SiteRva) + Site.Span;
+    var Item: TPendingWrite;
+    Item.Site   := Site;
+    Item.Module := Module;
+    Item.UnderBreakpoint := BreakpointAt(LiveSorted.Breakpoints, Base + Request.SiteRva, Orig);
+    Pending := Pending + [Item];
+    Fresh := Fresh + [Site];
+  end;
+  for var Pool in FPools do
+    Inc(Outcome.TrampolineBytes, Pool.PendingLen);
+  if not FlushPools then begin
+    for var Site in Fresh do
+      Site.Free;
+    Inc(Outcome.Refused[csrWriteFailed], Length(Pending));
+    Outcome.Milliseconds := Clock.Elapsed.TotalMilliseconds;
+    Exit(True);
+  end;
+  WriteSites(Pending, LiveSorted, Outcome);
+  RegisterSites(Module, Fresh);
+  Outcome.Milliseconds := Clock.Elapsed.TotalMilliseconds;
+  Result := True;
+end;
+
+function TCountingPatchTable.TimingInstalledCount: Integer;
+begin
+  Result := 0;
+  for var Module in FModules do
+    for var Site in Module.Sites do
+      if Site.Timing and (Site.State = cssInstalled) then
+        Inc(Result);
+end;
+
 // The site bytes, in runs of nearby sites inside one region: one read and one
 // write each. Every span is compared again just before it is written.
 procedure TCountingPatchTable.WriteSites(const Pending: TArray<TPendingWrite>; const Live: TCountingLiveState;
@@ -1229,7 +1608,9 @@ begin
     // its own trampoline and counter, when the program's bytes there are
     // still the ones it saved.
     var Existing := FindSite(Module, Plan.SiteRva);
-    if (Existing <> nil) and Existing.Reusable and (Existing.State = cssWithdrawn) and
+    // A timing site withdrawn with its collection is not a counting site: its
+    // trampoline calls the timing runtime.
+    if (Existing <> nil) and (not Existing.Timing) and Existing.Reusable and (Existing.State = cssWithdrawn) and
        (Existing.Form = Plan.Form) and (Existing.Span = Plan.SpanLength) and (UInt64(Plan.SiteRva) >= LastSiteEnd) then begin
       var Again := Reinstall(Module, Existing, LiveSorted);
       if Again <> csrNone then begin
@@ -1399,6 +1780,32 @@ begin
       Inc(Outcome.UnderBreakpoint);
     end;
     Withdrawn(Site);
+  end;
+end;
+
+function TCountingPatchTable.Withdraw(Base: UInt64; const Live: TCountingLiveState; TimingSites: Boolean):
+  TCountingDisarmOutcome;
+begin
+  Result := Default(TCountingDisarmOutcome);
+  var LiveSorted := Live;
+  LiveSorted.Breakpoints := Copy(Live.Breakpoints);
+  TArray.Sort<TCodePatchForeignByte>(LiveSorted.Breakpoints, TComparer<TCodePatchForeignByte>.Construct(
+    function(const A, B: TCodePatchForeignByte): Integer
+    begin
+      if A.VA < B.VA then
+        Exit(-1);
+      if A.VA > B.VA then
+        Exit(1);
+      Result := 0;
+    end));
+  for var Module in FModules do begin
+    if (Base <> 0) and (Module.Base <> Base) then
+      Continue;
+    var Which: TArray<TSite> := nil;
+    for var Site in Module.BySite do
+      if Site.Timing = TimingSites then
+        Which := Which + [Site];
+    RestoreSites(Module, Which, LiveSorted, True, Result);
   end;
 end;
 
@@ -1757,6 +2164,8 @@ begin
     FKeptInexact.Add(Module.Key, Inexact);
   end;
   for var Site in Module.Sites do begin
+    if Site.Timing then
+      Continue;
     var Count := Recorded(Site);
     if Count = 0 then
       Continue;
@@ -1921,6 +2330,8 @@ begin
         Continue;
       ReadCounters(Module);
       for var Site in Module.Sites do begin
+        if Site.Timing then
+          Continue;
         var Old: UInt64 := 0;
         Sum.TryGetValue(Site.LineRva, Old);
         Sum.AddOrSetValue(Site.LineRva, Old + Recorded(Site));
@@ -1942,15 +2353,18 @@ begin
   end;
 end;
 
-function TCountingPatchTable.Sites(Base: UInt64): TArray<TCountingSiteInfo>;
+function TCountingPatchTable.Sites(Base: UInt64; IncludeTiming: Boolean): TArray<TCountingSiteInfo>;
 begin
   Result := nil;
   var Module := ModuleAt(Base);
   if Module = nil then
     Exit;
   SetLength(Result, Length(Module.BySite));
-  for var I := 0 to High(Module.BySite) do begin
-    var Site := Module.BySite[I];
+  var I := 0;
+  for var Site in Module.BySite do begin
+    // Timing sites are no line's probe.
+    if Site.Timing and not IncludeTiming then
+      Continue;
     Result[I] := Default(TCountingSiteInfo);
     Result[I].LineRva := Site.LineRva;
     Result[I].SiteRva := Site.SiteRva;
@@ -1963,7 +2377,9 @@ begin
     Result[I].CopyOffset := Site.CopyOffset;
     Result[I].Counter := Site.Counter;
     Result[I].InPlace := (Site.Form = cfEntered) and (Site.Trampoline = 0);
+    Inc(I);
   end;
+  SetLength(Result, I);
 end;
 
 { mappings that go }

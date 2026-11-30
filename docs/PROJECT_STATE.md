@@ -853,8 +853,11 @@ single step still on its way was forgotten by the hold's owner check): fixed,
 0 failures in 3 600 attempts under load against 5 in 360 before. Increment 13
 is done: a sampling profiler over MCP (`profile_hotspots`, `profile_tree`,
 callers, callees, threads; CPU and wall samples; per-line samples), 76 tools.
-Suite on the branch: 1795 found / 1791 pass / 0 fail / 4 ignored. Next:
-increment 14, routine-level timing with a runtime DLL in the target. The release with coverage and the debugger fixes (0.10.0) waits
+Increment 14 is done: routine-level timing (calls, total and self time,
+exception leaves, call paths) by a runtime DLL loaded into the target,
+`profile_timings`, 77 tools. Suite on the branch: 1810 found / 1806 pass / 0 fail / 4 ignored. Next:
+increment 15, line-level time, and the limits of increment 14 (the x86
+return thunk visible in call stacks). The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline
 (owner, 2026-11-28).
 

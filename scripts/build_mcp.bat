@@ -18,4 +18,9 @@ rem              MCP_LIVE_FINDINGS_TODO.md).
 dcc64 %JCL_FLAGS% DelphiDebuggerMcp.dpr
 set RESULT=%ERRORLEVEL%
 popd
+if not "%RESULT%"=="0" exit /b %RESULT%
+rem The timing runtime goes beside the server: the engine looks for it there
+rem first (DebuggerCore\TimingProfiler.pas), and the release takes it from there.
+call "%~dp0..\ProfilerRuntime\build.bat" "%~dp0..\MCPDebugger\Win64\Debug"
+set RESULT=%ERRORLEVEL%
 exit /b %RESULT%

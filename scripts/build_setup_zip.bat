@@ -64,6 +64,9 @@ rem ride along, or Setup.exe has two to choose from.
 if exist "%DIST%\mca-software.delphi-debugger-%VER%.vsix" copy /Y "%DIST%\mca-software.delphi-debugger-%VER%.vsix" "%STAGE%\" >nul
 
 rem MCP server exe + its registration script (Setup.exe installs + registers them).
+rem The timing runtime goes beside the server that loads it into a program.
+copy /Y "%REPO%\MCPDebugger\Win64\Debug\DelphiProfRt64.dll" "%STAGE%\DelphiProfRt64.dll" >nul
+copy /Y "%REPO%\MCPDebugger\Win64\Debug\DelphiProfRt32.dll" "%STAGE%\DelphiProfRt32.dll" >nul
 copy /Y "%REPO%\MCPDebugger\Win64\Debug\DelphiDebuggerMcp.exe" "%STAGE%\DelphiDebuggerMcp.exe" >nul
 if errorlevel 1 (
   echo ERROR: could not copy MCP server exe.

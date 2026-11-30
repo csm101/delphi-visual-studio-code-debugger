@@ -47,7 +47,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, System.SyncObjs,
-  DebugInfoTypes, DebugTarget, CodeMap, Disassembler, RoutineAnalysis, CountingProbeForms;
+  DebugInfoTypes, DebugTarget, CodeMap, Disassembler, RoutineAnalysis, CountingProbeForms, TimingProbeForms;
 
 type
   /// <summary>One loaded module, as the owner of the analysis describes it.</summary>
@@ -285,6 +285,18 @@ type
     function CountingProbePlans(ModuleBase: UInt64; const Wanted: TArray<Cardinal>; WholeModule: Boolean;
       const Options: TCountingFormOptions; out Plans: TArray<TCountingFormChoice>;
       out Tally: TConfirmedLineTally; out WhyNot: string): Boolean;
+    /// <summary>How each of some routines of a module is timed
+    /// (<c>TimingProbeForms.ChooseTimingSites</c>): its entry site and its exit
+    /// sites, or why it is not timed.</summary>
+    /// <param name="ModuleBase">Load address of the module.</param>
+    /// <param name="Routines">Indexes into the module's code map
+    /// (<c>TryGetCodeMap</c>), as the caller selected them.</param>
+    /// <param name="Options">What the choice may use.</param>
+    /// <param name="Plans">One per routine asked for, in the same order.</param>
+    /// <param name="WhyNot">When the result is False: why not now.</param>
+    /// <returns>False when the module cannot be analysed now.</returns>
+    function TimingPlans(ModuleBase: UInt64; const Routines: TArray<Integer>; const Options: TTimingSiteOptions;
+      out Plans: TArray<TTimingRoutinePlan>; out WhyNot: string): Boolean;
     /// <summary>Whether the analysis of a module was built without its second
     /// routine provider because that one was still indexing, and still is.</summary>
     /// <remarks>Cheap: builds nothing. Once it answers False, the next
@@ -1240,6 +1252,54 @@ begin
   try
     FPathResolver := Value;
     FModules.Clear;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TLiveCodeAnalysis.TimingPlans(ModuleBase: UInt64; const Routines: TArray<Integer>;
+  const Options: TTimingSiteOptions; out Plans: TArray<TTimingRoutinePlan>; out WhyNot: string): Boolean;
+begin
+  Plans := nil;
+  WhyNot := '';
+  FLock.Enter;
+  try
+    var State := StateFor(ModuleBase);
+    if (State = nil) or (State.Base <> ModuleBase) then begin
+      WhyNot := 'no module with a readable image is loaded at that address';
+      Exit(False);
+    end;
+    if not EnsureWholeMap(State) then begin
+      WhyNot := 'its debug information cannot supply line records together with routine ranges';
+      Exit(False);
+    end;
+    if not State.Analyzer.Available then begin
+      WhyNot := 'the decoder is not available: ' + State.Analyzer.StatusText;
+      Exit(False);
+    end;
+    var Mode := dmmLegacy32;
+    if State.Is64 then
+      Mode := dmmLong64;
+    var Found := TList<TTimingRoutinePlan>.Create;
+    try
+      for var R in Routines do begin
+        if (R < 0) or (R > High(State.Map.Routines)) then
+          Continue;
+        var Analysis := State.Analyzer.Analyze(R);
+        var Code: TBytes := nil;
+        if Analysis.EndRva > Analysis.StartRva then begin
+          SetLength(Code, Analysis.EndRva - Analysis.StartRva);
+          if FReader(State.Base + Analysis.StartRva, @Code[0], Length(Code)) <> NativeUInt(Length(Code)) then
+            Code := nil;
+        end;
+        Found.Add(ChooseTimingSites(Mode, Analysis, Code, State.Base + Analysis.StartRva,
+          State.Map.Routines[R].FromSecondProvider, Options));
+      end;
+      Plans := Found.ToArray;
+    finally
+      Found.Free;
+    end;
+    Result := True;
   finally
     FLock.Leave;
   end;

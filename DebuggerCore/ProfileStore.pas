@@ -65,6 +65,9 @@ const
   /// <summary><c>session.mode</c> of a sampling collection, as the reference
   /// profiler spells it.</summary>
   PROFILE_MODE_SAMPLING = 'Sampling';
+  /// <summary><c>session.mode</c> of a routine timing collection, as the
+  /// reference profiler spells its instrumenting mode.</summary>
+  PROFILE_MODE_INSTRUMENTING = 'Instrumenting';
   /// <summary>How long a writer waits for another process's write lock.</summary>
   PROFILE_STORE_BUSY_TIMEOUT_MS = 60000;
   /// <summary>Routine name given to line records outside every routine range
@@ -473,6 +476,32 @@ type
     DurationMs: Double;
   end;
 
+  /// <summary>One row of <c>timing_stat</c>: a routine, every call path of
+  /// every thread together. Times in nanoseconds.</summary>
+  TStoreTimingStat = record
+    MethodId: Int64;
+    Calls, TotalNs, SelfNs, MinNs, MaxNs, ExceptionLeaves: Int64;
+  end;
+
+  /// <summary>One row of <c>timing_tree</c>: one call path of one thread. A
+  /// thread's root has no parent and method -1.</summary>
+  TStoreTimingTreeNode = record
+    Id, ParentId, MethodId, ThreadId: Int64;
+    Depth: Integer;
+    Calls, TotalNs, SelfNs: Int64;
+  end;
+
+  /// <summary>Everything a timing collection has recorded, as written to the
+  /// store: it replaces what an earlier write of the session left in the
+  /// timing tables.</summary>
+  TStoreTimingResult = record
+    Threads: TArray<TStoreThreadRow>;
+    Stats:   TArray<TStoreTimingStat>;
+    Tree:    TArray<TStoreTimingTreeNode>;
+    /// <summary><c>session.duration_ms</c>.</summary>
+    DurationMs: Double;
+  end;
+
   /// <summary>The results store of one session.</summary>
   TProfileStore = class
   private type
@@ -618,6 +647,11 @@ type
     /// <c>sample_line</c>) and its sample totals, in one transaction.</summary>
     /// <param name="Results">What the collection has recorded so far.</param>
     procedure WriteSamplingResult(const Results: TStoreSamplingResult);
+    /// <summary>Replaces the timing results of the session (threads,
+    /// <c>timing_stat</c>, <c>timing_tree</c>) and its duration, in one
+    /// transaction.</summary>
+    /// <param name="Results">What the collection has recorded so far.</param>
+    procedure WriteTimingResult(const Results: TStoreTimingResult);
     /// <summary>Writes hits of a module.</summary>
     /// <remarks>Idempotent within a run: the collector passes everything it has
     /// recorded so far (a one-shot fires once per run; a counter's value is
@@ -1625,6 +1659,93 @@ begin
     try
       Update.BindInt64(':total', Results.TotalSamples);
       Update.BindInt64(':stack', Results.SamplesWithStack);
+      Update.BindDouble(':duration', Results.DurationMs);
+      Update.Execute;
+    finally
+      Update.Free;
+    end;
+    FDb.Commit;
+  except
+    FDb.Rollback;
+    raise;
+  end;
+end;
+
+procedure TProfileStore.WriteTimingResult(const Results: TStoreTimingResult);
+
+  procedure WriteThreads;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO thread (id, os_tid, name, samples, first_ms, last_ms) VALUES (:id, ' +
+      ':tid, :name, :samples, :first, :last)');
+    try
+      for var Row in Results.Threads do begin
+        Insert.BindInt64(':id', Row.Id);
+        Insert.BindInt64(':tid', Row.OsTid);
+        Insert.BindTextOrNull(':name', Row.Name);
+        Insert.BindInt64(':samples', Row.Samples);
+        Insert.BindDouble(':first', Row.FirstMs);
+        Insert.BindDouble(':last', Row.LastMs);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteStats;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO timing_stat (method_id, calls, total_ns, self_ns, min_ns, max_ns, ' +
+      'exception_leaves) VALUES (:m, :c, :t, :s, :mi, :ma, :x)');
+    try
+      for var Row in Results.Stats do begin
+        Insert.BindInt64(':m', Row.MethodId);
+        Insert.BindInt64(':c', Row.Calls);
+        Insert.BindInt64(':t', Row.TotalNs);
+        Insert.BindInt64(':s', Row.SelfNs);
+        Insert.BindInt64(':mi', Row.MinNs);
+        Insert.BindInt64(':ma', Row.MaxNs);
+        Insert.BindInt64(':x', Row.ExceptionLeaves);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteTree;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO timing_tree (id, parent_id, method_id, thread_id, depth, calls, ' +
+      'total_ns, self_ns) VALUES (:id, :p, :m, :t, :d, :c, :tot, :s)');
+    try
+      for var Row in Results.Tree do begin
+        Insert.BindInt64(':id', Row.Id);
+        if Row.ParentId = 0 then
+          Insert.BindNull(':p')
+        else
+          Insert.BindInt64(':p', Row.ParentId);
+        Insert.BindInt64(':m', Row.MethodId);
+        Insert.BindInt64(':t', Row.ThreadId);
+        Insert.BindInt64(':d', Row.Depth);
+        Insert.BindInt64(':c', Row.Calls);
+        Insert.BindInt64(':tot', Row.TotalNs);
+        Insert.BindInt64(':s', Row.SelfNs);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+begin
+  RequireWritable;
+  FDb.BeginImmediate;
+  try
+    FDb.Execute('DELETE FROM thread; DELETE FROM timing_stat; DELETE FROM timing_tree');
+    WriteThreads;
+    WriteStats;
+    WriteTree;
+    var Update := FDb.Prepare('UPDATE session SET duration_ms = :duration');
+    try
       Update.BindDouble(':duration', Results.DurationMs);
       Update.Execute;
     finally

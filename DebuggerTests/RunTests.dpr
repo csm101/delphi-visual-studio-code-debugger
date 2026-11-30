@@ -105,6 +105,9 @@ uses
   SamplingProfiler in '..\DebuggerCore\SamplingProfiler.pas',
   SamplingReport  in '..\DebuggerCore\SamplingReport.pas',
   SamplingTests   in 'SamplingTests.pas',
+  TimingRuntimeTests in 'TimingRuntimeTests.pas',
+  TimingProfilerTests in 'TimingProfilerTests.pas',
+  ProfRtCore in '..\ProfilerRuntime\ProfRtCore.pas',
   StepDetachTests in 'StepDetachTests.pas',
   X86CallStackTests in 'X86CallStackTests.pas',
   CheckExceptionTrace in 'CheckExceptionTrace.pas';

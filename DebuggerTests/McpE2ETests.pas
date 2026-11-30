@@ -508,6 +508,18 @@ type
     [Test] procedure ProfileRun_Sampling_EveryQueryToolAnswersFromTheSession;
   end;
 
+  // Routine timing through the MCP server (docs/PROFILER_COVERAGE_PLAN.md,
+  // increment 14); the engine side is in TimingProfilerTests.pas.
+  [TestFixture]
+  TMcpTimingTests = class(TMcpCoverageFixtureBase)
+  public
+    // profile_run with mode "timing" on TimingSample -calls, both bitnesses:
+    // profile_timings has the program's own call counts and the exception
+    // leaves, the tree expands, the report and the status describe the run,
+    // and a coverage or sampling tool asked about it says which tools read it.
+    [Test] procedure ProfileRun_Timing_TheTimingToolsAnswerFromTheSession;
+  end;
+
 implementation
 
 uses
@@ -5614,27 +5626,30 @@ end;
 
 procedure TMcpCoverageTests.ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow;
 const
-  COVERAGE_TOOLS: array[0..25] of string = ('profile_start', 'profile_stop', 'profile_status', 'profile_sessions',
+  COVERAGE_TOOLS: array[0..26] of string = ('profile_start', 'profile_stop', 'profile_status', 'profile_sessions',
     'coverage_summary', 'coverage_uncovered', 'profile_annotate_source', 'profile_report',
     // increment 8: the collection lifecycle
     'profile_run', 'profile_wait', 'profile_pause', 'profile_resume', 'profile_clear', 'profile_snapshot',
     'profile_archive', 'profile_archives', 'profile_rename_session', 'profile_delete_session',
     'coverage_reference', 'coverage_diff',
     // increment 13: sampling
-    'profile_hotspots', 'profile_flat', 'profile_tree', 'profile_callers', 'profile_callees', 'profile_threads');
+    'profile_hotspots', 'profile_flat', 'profile_tree', 'profile_callers', 'profile_callees', 'profile_threads',
+    // increment 14: routine timing
+    'profile_timings');
   LAUNCHERS: array[0..5] of string = ('launch_debuggee', 'launch_project', 'launch_from_config',
     'attach_to_process', 'attach_to_project', 'attach_from_config');
-  // What the twenty-six tools and the six `profile` properties add to tools/list,
+  // What the twenty-seven tools and the six `profile` properties add to tools/list,
   // and what `instructions` adds to initialize, in characters of JSON: an agent
   // reads all of it at the start of every session, whether it profiles or not.
-  // Measured at 16247 and 2026 (increment 13: six sampling tools, mode and
-  // intervalMs on profile_start and profile_run, sampling in the instructions;
-  // increment 11: 13142 and 1776; increment 8: 12896 and 1688; increment 7,
+  // Measured at 16874 and 2129 (increment 14: profile_timings, mode "timing" in
+  // the descriptions and the instructions; increment 13: 16247 and 2026, six
+  // sampling tools, mode and intervalMs on profile_start and profile_run,
+  // sampling in the instructions; increment 11: 13142 and 1776; increment 8: 12896 and 1688; increment 7,
   // with eight tools: 6124 and 1250); the budgets leave room for a sentence,
   // not for a paragraph.
-  SCHEMA_BUDGET_CHARS       = 16800;
-  INSTRUCTIONS_BUDGET_CHARS = 2100;
-  TOOL_COUNT                = 76;
+  SCHEMA_BUDGET_CHARS       = 17400;
+  INSTRUCTIONS_BUDGET_CHARS = 2200;
+  TOOL_COUNT                = 77;
 begin
   var C := TMcpTestClient.Start(CovMcpExe);
   try
@@ -5645,7 +5660,7 @@ begin
                        'coverage_uncovered', 'profile_annotate_source', 'profile_report', 'profile_sessions',
                        '"mode":"coverage"', 'sourceRoot', 'profile_run', 'profile_wait', 'waitSeconds', 'appendTo',
                        'coverage_reference', 'not branch coverage', 'one waiting call at a time',
-                       'mode "sampling"', 'profile_hotspots', 'profile_tree'] do
+                       'mode "sampling"', 'profile_hotspots', 'profile_tree', 'mode "timing"', 'profile_timings'] do
         Check(Instructions.Contains(Word), 'initialize.instructions does not mention ' + Word);
       Check(Length(Instructions) <= INSTRUCTIONS_BUDGET_CHARS, Format('initialize.instructions has %d characters, ' +
         'budget %d', [Length(Instructions), INSTRUCTIONS_BUDGET_CHARS]));
@@ -9060,6 +9075,87 @@ begin
   AssertNoProblems;
 end;
 
+{ TMcpTimingTests }
+
+procedure TMcpTimingTests.ProfileRun_Timing_TheTimingToolsAnswerFromTheSession;
+const
+  LEAF_CALLS = 330;
+  CATCH_CALLS = 25;
+begin
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    for var Is64 in [False, True] do begin
+      var Caption := 'TimingSample ' + CovBits(Is64);
+      var Args := CovJson('{"mode":"timing","waitSeconds":60}');
+      Args.AddPair('program', CovFixture('TimingSample.exe', Is64));
+      Args.AddPair('sourceRoot', CovTargetDir);
+      Args.AddPair('args', '-calls');
+      var Run := CovToolJson(C, 'profile_run', Args);
+      var SessionId := '';
+      try
+        Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
+        Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
+        Check(Run.GetValue<Int64>('routinesTimed', 0) > 0, Caption + ': the run reports no timed routine: ' +
+          Run.ToJSON);
+        SessionId := Run.GetValue<string>('sessionId', '');
+      finally
+        Run.Free;
+      end;
+      if SessionId = '' then
+        Continue;
+
+      // calls is the second column, exc the eighth.
+      var Timings := CovTool(C, 'profile_timings', CovSessionArg(SessionId));
+      Check(Timings.Contains('mode=Instrumenting') and Timings.Contains('total_ms') and Timings.Contains('exc'),
+        Caption + ': the profile_timings header:' + sLineBreak + Timings);
+      Check(SampField(SampTableRow(Timings, 'TimingSample.Leaf'), 1) = LEAF_CALLS, Format('%s: Leaf is not called ' +
+        '%d times:%s%s', [Caption, LEAF_CALLS, sLineBreak, Timings]));
+      var Raiser := SampTableRow(Timings, 'TimingSample.Raiser');
+      Check((SampField(Raiser, 1) = CATCH_CALLS) and (SampField(Raiser, 7) = CATCH_CALLS), Format('%s: Raiser is ' +
+        'not called and left by an exception %d times:%s%s', [Caption, CATCH_CALLS, sLineBreak, Timings]));
+      var Filtered := CovJson('{"filter":"*Busy*","sort":"self"}');
+      Filtered.AddPair('sessionId', SessionId);
+      Check(CovTool(C, 'profile_timings', Filtered).Contains('(no routine to show'), Caption +
+        ': a filter that matches nothing');
+      var BadSort := CovJson('{"sort":"loudest"}');
+      BadSort.AddPair('sessionId', SessionId);
+      Check(CovToolError(C, 'profile_timings', BadSort).Contains('sort must be'), Caption + ': an unknown sort');
+
+      var Roots := CovTool(C, 'profile_tree', CovSessionArg(SessionId));
+      var RootRow := SampTableRow(Roots, ' +');
+      Check(Length(RootRow) > 0, Caption + ': profile_tree roots:' + sLineBreak + Roots);
+      if Length(RootRow) > 0 then begin
+        var Expand := CovSessionArg(SessionId);
+        Expand.AddPair('nodeId', TJSONNumber.Create(SampField(RootRow, 0)));
+        var Children := CovTool(C, 'profile_tree', Expand);
+        Check(Children.Contains('children of node') and Children.Contains('TimingSample.'), Caption +
+          ': profile_tree of a root:' + sLineBreak + Children);
+      end;
+
+      var Report := CovTool(C, 'profile_report', CovSessionArg(SessionId));
+      Check(Report.Contains('database=') and Report.Contains('TimingSample.Leaf') and Report.Contains('threads:'),
+        Caption + ': profile_report:' + sLineBreak + Report);
+
+      Check(CovToolError(C, 'coverage_summary', CovSessionArg(SessionId)).Contains('is a timing session'), Caption +
+        ': coverage_summary on a timing session');
+      Check(CovToolError(C, 'profile_hotspots', CovSessionArg(SessionId)).Contains('is a timing session'), Caption +
+        ': profile_hotspots on a timing session');
+      var Status := CovToolJson(C, 'profile_status', nil);
+      try
+        Check((Status.GetValue<string>('mode', '') = 'timing') and (Status.GetValue<string>('state', '') = 'ready')
+          and Status.GetValue<Boolean>('runtimeLoaded', False) and (Status.GetValue<Int64>('enters', 0) > 0),
+          Caption + ': profile_status after the run: ' + Status.ToJSON);
+      finally
+        Status.Free;
+      end;
+    end;
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TMcpE2ETests);
   TDUnitX.RegisterTestFixture(TMcpExceptionRulesTests);
@@ -9067,5 +9163,6 @@ initialization
   TDUnitX.RegisterTestFixture(TMcpAttachTests);
   TDUnitX.RegisterTestFixture(TMcpCollectionLifecycleTests);
   TDUnitX.RegisterTestFixture(TMcpSamplingTests);
+  TDUnitX.RegisterTestFixture(TMcpTimingTests);
 
 end.

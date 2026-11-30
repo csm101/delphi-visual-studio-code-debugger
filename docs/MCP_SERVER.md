@@ -122,7 +122,7 @@ To attach to processes owned by another user or elevated targets, run the client
 
 ## Tool surface
 
-76 tools. `initialize` also answers an `instructions` string
+77 tools. `initialize` also answers an `instructions` string
 (`McpProfilerTools.SERVER_INSTRUCTIONS`): the debugging workflow and the
 coverage workflows (a run, several programs into one session, the reference)
 in a paragraph, which a client hands to its model with the tool list, so the
@@ -1026,6 +1026,68 @@ trampoline is the probe's line.
 core at 1 ms; a single-threaded program 2 to 10 % slower than under the
 debugger alone, one whose threads contend for a lock more (eight workers on
 the memory manager: +24 %).
+
+### Routine timing: calls and time per routine
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 14; mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Routine timing". A runtime loaded into the
+program (`DelphiProfRt64.dll` / `DelphiProfRt32.dll`, beside the server) is
+called at the entry and at the exits of every routine in scope, and keeps per
+thread and per call path the calls and the time.
+
+**Arming.** The same tools with `mode: "timing"`: `profile` on a launch or
+attach tool, `profile_start`, `profile_run`. It takes `include`, `exclude`,
+`name`, `startPaused` and `acceptBreakpointBytesLeftBehind` (required in a
+process attached with `killOnDetach` false: the entry and exit patches stay
+if the debugger dies); `appendTo`, `reference`, `exactCounts` and `intervalMs`
+are refused by name. The runtime is loaded at a stop: a launch or attach
+armed with it loads it at its first stop (`profile_run` stops at the entry for
+that and goes on by itself); `profile_start` needs the debuggee stopped. The
+scope is coverage's: routines with a line in the source files under
+`sourceRoot`, or the `include` list. A session id ends in `-instrumenting`;
+`session.mode` is `Instrumenting`, as in the reference profiler.
+
+**What a number is.** Elapsed time between a routine's entry and its return,
+in the thread that ran it, from the processor's time stamp counter (the
+collection is refused on a processor whose counter is not invariant). `total`:
+the routine and its callees, each activation once (a recursive routine's inner
+levels are inside its outer ones). `self`: total minus the timed callees
+(untimed code -- the RTL, the system -- stays in self). `avg` = total / calls;
+`min` / `max`: one activation's total. `exc`: activations an exception unwound
+past the routine's exit. The probes' own cost (about 55 ns per call on x64,
+66 on x86) is in the figures.
+
+| tool | answers |
+|---|---|
+| `profile_timings` | `id calls total_ms self_ms avg_us min_us max_us exc  routine`; `sort` total (default), self, calls, avg, max; `top` (30), `filter` |
+| `profile_tree` | `node depth calls total_ms self_ms  routine`: one root per thread (its total the sum of its children's), `nodeId` expands a node |
+| `profile_report` | the fifteen routines with the most self time, the runs, the threads and their calls, the database's path |
+| `profile_status` | JSON: `runtimeLoaded`, `runtime`, `arenaKB`, `loadMs`, `routinesTimed`, `routinesNotTimed`, `returnAddressReplaced` (x86), `sites` (`jump`, `callForm`, `refused`), `threads`, `enters`, `calls`, `exceptionLeaves`, `nodes`, `notRecorded` (`noThreadSlot`, `noNode`, `tooDeep`, `reentries`, `exitsWithoutFrame`), `ticksPerUs`, `modules`; `waiting` while the runtime waits for a stop |
+
+`profile_annotate_source` refuses a timing session (time per line is
+increment 15); a coverage or sampling query tool asked about one says which
+tools read it. `profile_run` answers `routinesTimed` and `calls`.
+
+```text
+session=20261130-143321-TimingCost-instrumenting mode=Instrumenting state=ready routines=11 calls=737 duration=0.1 s
+times are elapsed (rdtsc), probe cost included; total = routine and its callees, each activation once (recursion not counted twice); self = total minus timed callees; avg = total / calls; min / max = one activation; exc = activations left by an exception
+how: the program ended; 3.400 ticks per ns; threads 1, nodes 21 of 524288; dropped: no thread 0, no node 0, too deep 0, re-entries 0, exits without a frame 0, lost returns 0
+   id     calls    total_ms     self_ms    avg_us    min_us    max_us   exc  routine   (ordered by total)
+   15         1       1.237       0.017    1237.0    1237.0    1237.0     0  TimingSample.RunCalls
+    9        25       1.172       0.003      46.9      34.8     107.1     0  TimingSample.Catcher
+    8        25       1.169       0.005      46.8      34.7     106.0    25  TimingSample.PassThrough
+    7        25       1.164       1.164      46.6      34.7     103.0    25  TimingSample.Raiser
+    4        50       0.036       0.019       0.7       0.6       7.2     0  TimingSample.Outer
+    1       330       0.009       0.009       0.0       0.0       2.3     0  TimingSample.Leaf
+```
+
+**What is not timed** (`routinesNotTimed`): a routine without a frame whose
+first instruction is followed by a call, a routine too short for two patches,
+on x64 a routine one of whose exits takes no patch, and the bodies of anonymous
+methods on x64. On x86 a routine whose exit takes no patch is timed through its
+return address (`returnAddressReplaced`): while the collection runs, the
+program's own stack traces and the debugger's call stack show the runtime's
+thunk in place of that routine's caller.
 
 No raw DAP identifiers cross the boundary: frames carry a semantic `index`,
 breakpoints a `file|line` id, variables a formatted value.

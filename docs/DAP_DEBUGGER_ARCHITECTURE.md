@@ -5908,6 +5908,230 @@ once.
 - **Node ids of `profile_tree`** hold until the next write of a running
   collection.
 
+## Routine timing
+
+`PROFILER_COVERAGE_PLAN.md`, increment 14: calls, total and self time per
+routine and per call path, measured by a runtime that lives in the target.
+
+| unit | what |
+|---|---|
+| `ProfilerRuntime\ProfRtCore.pas` | the runtime's logic (Pascal, no RTL service, no import, no heap): thread slots, shadow stacks, call-tree nodes, the clock |
+| `ProfilerRuntime\ProfRtStubs.pas` | the entry and exit stubs (asm, both bitnesses), the x86 return thunk, `ProfRtAttach`, the exports |
+| `ProfilerRuntime\DelphiProfRt64.dpr`, `DelphiProfRt32.dpr` | the two DLLs, built by `ProfilerRuntime\build.bat` (optimised, no debug information, no checks), shipped beside the MCP server |
+| `DebuggerCore\TimingArena.pas` | the layout of the memory the runtime and the debugger share; the same unit in both |
+| `DebuggerCore\TimingProbeForms.pas` | `ChooseTimingSites` (the entry and exit sites of a routine, from the routine analysis), `ITimingPatchTarget` (GUID `...7319`) |
+| `DebuggerCore\CountingPatches.pas` | `InstallTiming`, `BuildTimingSite`: timing sites are sites of the counting table |
+| `DebuggerCore\WinDebuggerBase.pas` | the load of the runtime, the arena, `ArmTimingSites` / `DisarmTimingSites`, the arena kept at the exit event |
+| `DebuggerCore\TimingProfiler.pas` | `TTimingProfiler`: one collection with `mode = "timing"`, owned by `TProfilerHost` |
+| `DebuggerCore\TimingReport.pas` | `profile_timings`, the timing tree and the report, read from the store |
+
+### The runtime in the target
+
+A Delphi DLL per bitness, loaded with `LoadLibraryExW(path, 0,
+DONT_RESOLVE_DLL_REFERENCES)`: the Windows loader maps and relocates it
+(decision 7), and its entry point -- the Delphi RTL's start-up, which sets the
+loading thread's locale and, on x86, `FNINIT`s its FPU -- never runs. So nothing
+in it may need the RTL initialised or an import bound: integer code, the
+compiler's atomic intrinsics, `rdtsc` and two TEB reads. Nothing in it
+allocates, locks or calls the system.
+
+**Delivery.** `ITimingPatchTarget.LoadTimingRuntime`, at a stop, with two calls
+the engine makes on the stopped thread through the synthetic-call machinery:
+`LoadLibraryExW` (on x86 a stdcall routine called through Delphi's register
+convention: three empty register arguments, then the three real ones in
+reverse order, which that convention pushes left to right), then the runtime's
+`ProfRtAttach(arena)`. Refused, with the reason, while the program runs, at a
+stop on an exception, inside another call, and while a thread owns the loader
+lock (`PEB.LoaderLock.OwningThread`, the 32-bit PEB on WOW64). Once per
+process; the module and the arena stay until the process ends -- after a stop
+of the collection, after a detach (threads may still be inside a trampoline, and
+on x86 frames may still return through the thunk). The DLL is looked for beside
+the program that hosts the engine, then in `DELPHI_PROFRT_DIR`, then in
+`ProfilerRuntime\Win64|Win32\Debug` of the repository the host was built in.
+
+**The moment.** A collection armed with a launch or an attach waits for the
+first stop: the entry stop of a launch, the attach stop. A launch that would
+not stop at the entry (`RunProfile`, a launch whose `StopAtEntry` is False)
+stops there all the same and goes on by itself (`TDebugSession.
+HandleTargetStopped`, `FContinueAfterEntry`): the stop is not reported. At the
+entry stop no `initialization` section has run, in the executable or in a
+static package. `profile_start` on a live session needs the program stopped.
+
+**The arena** (`TimingArena.pas`): allocated by the engine with
+`VirtualAllocEx` (commit, read-write: 60 MB on a 64-bit target, 15 MB on a
+32-bit one, untouched pages cost no memory), header filled by the engine, the
+address handed to the runtime once. The header carries what the engine changes
+while the program runs (`Paused`, `Epoch`) and the runtime's counters of what it
+could not record. One thread slot per thread (claimed with one `lock xadd`,
+published in a hash by thread id with one `lock cmpxchg`); a slot whose id comes
+back with another stack base belonged to a thread that has gone, and the new
+thread claims its own. Per slot a shadow stack (512 frames: entry stack pointer,
+start time, time in timed callees, node, flags, epoch, the x86 original return
+address). Nodes are call paths: (parent node, routine), one root per thread,
+found through a hash and claimed atomically; a node is only ever written by its
+own thread, so the figures need no lock.
+
+**An event.** A stub (`ProfRtEnterStub`, `ProfRtLeaveStub`) is reached from a
+trampoline with `push id; call [slot]`; it saves the flags and every register
+a callee may change (on x64 the XMM ones too), calls the logic and returns with
+`ret pointer-size`. The program's stack pointer at the site is the stub's plus
+two pointers.
+
+- **Entry** (`RtEnter`): the thread's slot; a thread already inside the runtime
+  records nothing (`Reentries`: a thread the debugger stopped in here and made
+  run code); frames whose entry stack pointer is not below the site's are gone
+  and closed as exception leaves; the node of (top frame's node, routine); the
+  frame pushed; its start time read last, so the bookkeeping is the caller's.
+- **Exit** (`RtLeave`): frames below the site's stack pointer were unwound by an
+  exception and are closed as exception leaves; the top frame closes only when
+  its entry stack pointer is the site's -- the payload of an exit site runs
+  just before the `ret`, with the stack pointer the routine was entered with --
+  otherwise the exit is not this frame's (`UnmatchedLeaves`).
+- **Closing a frame** adds its duration to the node (`calls`, `total`, `self` =
+  total minus timed callees, `min`, `max`, `exception_leaves`) and to the
+  parent frame's callee time; a frame opened while paused, or before the last
+  clear (its epoch), records nothing.
+
+The clock is `rdtsc`, read only with the slot's guard taken (so a thread
+stopped at the clock is a thread whose events drop). The collection refuses to
+start on a processor without an invariant time stamp counter (CPUID
+`80000007h`, EDX bit 8: assumption 13); ticks become nanoseconds at the rate the
+engine measures against `QueryPerformanceCounter` over the whole collection
+(over a 20 ms spin when the collection is younger than 0.2 s). `QueryPerformanceCounter`
+was not chosen for the runtime: a call into `ntdll` from inside a probe, and
+measured at 18.0 ns a read against 7.9 for `rdtsc` (`TimingCost -clock`,
+median of seven rounds of ten million; two reads per timed call).
+
+### Entry and exit sites
+
+`ChooseTimingSites`, from the routine analysis:
+
+| site | where | span | trampoline |
+|---|---|---|---|
+| entry | the routine's first byte | its first instructions, five bytes or more, no call, no branch out, no `ret` | `push id; call [enter]`, the displaced run, `jmp S + n` |
+| exit, x64 and x86 | each `ret` of the routine (role `rerRoutineExit`: not a funclet's, not a finally block's) | the shortest run that ENDS with the `ret` and makes five bytes: the epilogue, instructions that only fall through | the epilogue re-based, `push id; call [leave]`, the `ret` |
+
+The jump rule holds as for counting spans (complete routine, proven
+instructions, no barrier strictly inside, relocatable, rule 6 with the call form
+on x64), with one difference: a line start strictly inside a span is allowed
+(no line probe goes into a timed routine; a breakpoint planted there takes the
+site away first, as in every span). A routine whose entry and exit spans would
+overlap is too short. On x64 a routine is timed when its entry and every exit
+take a site; one exit without a site leaves it untimed (0.4 % of the routines
+of the large x64 image).
+
+**x86: the exits.** Measured with `DevTools\TimingSiteSurvey` (files only):
+
+| image | routines | entry takes a site | every exit takes a site | an exit does not | of those, never called directly |
+|---|---|---|---|---|---|
+| `Hydra2SingleEXE.exe` x86 | 398 810 | 97.7 % | 59.5 % | 38.1 % | 61.5 % |
+| `Hydra2SingleEXE.exe` x64 | 411 229 | 98.5 % | 98.2 % | 0.4 % | 49.8 % |
+| `TestTarget.exe` x86 | 422 | 99.5 % | 73.2 % | 26.3 % | 49.5 % |
+
+Exit sites on x86: 59.2 % of 404 568 exits (none: 76 358 too short, 84 346 a
+barrier inside -- the continuation of a `finally`, a branch target --, 4 183
+jumps out). Timing at the call sites cannot catch 61.5 % of the routines that
+need it (never called directly: virtual methods, events, method pointers) nor
+any of the 14.1 % of calls that are indirect; merged spans were measured at
+increment 0 to bring 45 % down to 40 % only. **Chosen: the return address is
+replaced at entry, for the routines that need it** (`TIMING_ID_REPLACE_RETURN`
+in the pushed id): the entry stub saves the routine's return address in the
+frame and writes the address of `ProfRtReturnThunk` over it; the routine's `ret`
+(`ret N` too) lands in the thunk, which asks `RtReturnThunk` for the original
+address -- the shallowest frame whose entry stack pointer is below the thunk's
+-- closes the frame (and deeper ones an exception left) and returns there with
+every register and the flags intact. The x86 exception dispatch reads the
+`fs:[0]` chain, never a return address: measured, Delphi exceptions unwind
+replaced frames and reach their handlers (`TimingSample -calls`, `Raiser`). The
+other routines keep their exit sites, so 59.5 % of the routines keep their
+return addresses for the program's own stack tracers and the debugger's walker.
+With the replacement, 97.7 % of the routines of the large x86 image are timed.
+
+### The collector
+
+`TTimingProfiler` (`TimingProfiler.pas`), the collector pattern of
+`TSamplingProfiler`: `TProfilerHost` owns it for a collection with `mode =
+"timing"`; it takes `include` / `exclude` / `name` / `startPaused` /
+`acceptBreakpointBytesLeftBehind`, and refuses `appendTo`, `reference`,
+`exactCounts`, `intervalMs` by name. One collection per debug session: timing,
+coverage and sampling never share one (the trampolines and the runtime would be
+in what the others measure).
+
+A module is considered when the runtime is in (every loaded module at that
+moment, later ones at their load event, a module whose debug information was
+still indexing at a later pump turn): its code map, the routines the scope
+selects (a routine is in scope when one of its line records is), their plans
+(`TLiveCodeAnalysis.TimingPlans`), the routines registered in the store
+(`RegisterSampledModule`, through each routine's first line record: the `method`
+rows sampling writes), an id per routine for the collection, and the sites
+(`ArmTimingSites`: the counting table's checks against the live process, writes
+in runs, threads held unless the process is stopped). The runtime module itself
+is never timed. A site withdrawn with a collection comes back for the next one
+in the same mapping, with the new id written into its trampoline.
+
+**Reading.** At every query (`OpenResults` -> `Snapshot`), at a pause and a
+clear, at the end. The engine copies the header, the threads and the nodes in
+use (`ReadTimingArena`); at the process's exit event it keeps that copy before
+the event is continued (`KeepTimingArena`): after it the memory is gone. Per
+node: `timing_tree` (one root per thread, method -1, its total the sum of its
+children; nodes a clear left behind count nothing); per routine, `timing_stat`:
+calls, self, min, max and exception leaves summed over its nodes, total over the
+nodes with no ancestor of the same routine (recursion counted once); `thread`
+rows (calls entered as `samples`). Each write replaces the last one.
+
+**Pause, clear, stop.** Pause writes `Paused` = 1: frames still open and close,
+nothing is recorded. Clear increments `Epoch`: what was recorded reads as zero
+(each node zeroes itself at its next update), and activations begun before are
+not recorded. Stop takes the sites away (`DisarmTimingSites`, threads held) and
+writes the results; the runtime stays.
+
+### Cost
+
+`DevTools\TimingCost` (DAP_LOG=0, Ryzen 9 5950X, median of 3):
+
+| | x64 | x86 |
+|---|---|---|
+| one timed call, entry and exit (`TimingSample -loop 20000000`, `Twice`) | 55 ns | 66 ns |
+| `PrebuildIdx -verify -j 1` (27 sidecars, 112 routines timed, 1.27 million calls) | 1 708 -> 2 215 ms (+30 %), every sidecar verified | -- |
+| `PrebuildIdx -verify -j 8` (58 threads) | 1 397 -> 1 781 ms (+27 %), every sidecar verified | -- |
+| loading the runtime (both calls in the target) | 0.6-0.8 ms | 0.9 ms |
+| arena | 60 MB committed | 15 MB |
+
+The per-call figure is the probes' own cost, in the times reported (no
+compensation): a routine that does nothing reads about 50 ns per call.
+
+Without a timing collection the breakpoint path costs the same
+(`BreakpointHitCost`, `ProfilerSample -spin 20000`, the engine of `HEAD` before
+and the changed one after, two rounds each): x64 127.0 / 162.0 µs before,
+153.7 / 156.4 after; x86 186.1 / 209.2 before, 201.5 / 177.0 after -- the
+spread of one build between rounds is larger than the difference.
+
+### Limits
+
+- A routine without a frame whose first instruction is followed by a call
+  (`sub rsp, N; call ...`) takes no entry site: the span would displace the call
+  (1.5 % of the routines of the large x64 image, 2.3 % of the x86 one). An
+  entry through the retargeted call is the remedy; not built.
+- On x64 the bodies of anonymous methods (functions only `.pdata` knows) are
+  not timed.
+- On x86, while a collection runs, a frame whose return address is replaced
+  shows the thunk to the program's own stack tracers and to the debugger's
+  stack walk and step out. The debugger does not map it back yet.
+- A thread stopped inside the runtime shows the runtime's frames and
+  registers; its walk is not mapped back to the site.
+- Elapsed time, probe cost included; per-thread, so a preempted routine counts
+  the time it waited.
+- Coverage and timing one after the other in one process: the spans of the
+  first collection's withdrawn sites stay reserved in the counting table, so
+  the second refuses a site that overlaps one (coverage falls back to a
+  one-shot there; timing leaves the routine untimed). A withdrawn timing site
+  is never reused as a counting site (`Install` checks `Timing`); guarded, no
+  test builds the sequence.
+- A thread slot is never given back: a program that creates more than 1 024
+  threads (256 on x86) in its life loses the events of the later ones
+  (`noThreadSlot`). Recursion deeper than 512 timed frames drops the deeper
+  entries (`tooDeep`).
+
 ## Frames versus the active frame
 
 A stop answers two questions that look like one, and conflating them cost a

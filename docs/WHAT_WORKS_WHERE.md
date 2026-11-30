@@ -40,6 +40,7 @@ Configurations:
 | `Win32_Bpl_BreakpointInPackage_FiresWithLocals` | D | fixture, every run |
 | `McpE2ETests.TMcpCoverageTests` (coverage through the MCP server: `ProfilerSample.exe`, `CoverageStartSample.exe`, `TestHost.exe` + `TestSubject.bpl`), `CoverageCollectorTests` | A, B, C, D | fixture, every run |
 | `SamplingTests`, `McpE2ETests.TMcpSamplingTests`, `StepDetachTests` (`SamplingSample.exe` + `SamplingPkg.bpl` loaded at run time) | A, B | fixture, every run |
+| `TimingRuntimeTests`, `TimingProfilerTests`, `McpE2ETests.TMcpTimingTests` (`TimingSample.exe`, the timing runtime `DelphiProfRt64.dll` / `DelphiProfRt32.dll`) | A, B | fixture, every run |
 | `McpE2ETests.TMcpAttachTests` (the attach stops), `McpE2ETests.TMcpCollectionLifecycleTests` (a run that outlasts its call, several programs in one session, the reference, pause / clear, archives, diff: `CoverageAccumA/B/App.exe`, `ProfilerSample.exe`) | A, B | fixture, every run |
 | Hydra2 (real ERP client, multi-BPL) — 64-bit run 2026-07-17, 32-bit run 2026-08-03 | C, D | live, one-off |
 | `AppContainer` (real 32-bit VCL application) | B | live, one-off |
@@ -102,6 +103,11 @@ same holds for B: `dcc32` builds the identical sources.
 | Sampling: threads and a package that come and go, the package's frames named (`LoadPackage` at run time) | yes | yes | — | — |
 | Sampling over counting probes: trampoline frames attributed to their sites | yes | yes | — | — |
 | Sampling through the MCP server (`profile_hotspots`, `profile_tree`, `profile_callers`, `profile_callees`, `profile_threads`, `profile_annotate_source`) | yes | yes | — | — |
+| Routine timing: calls equal to the program's own, exits by exception, recursion, a `try..finally` routine (`TimingSample.exe`) | yes | yes | — | — |
+| Routine timing: total and self in their ratio of work; a thread that comes and goes | yes | yes | — | — |
+| Routine timing: an evaluation on a thread stopped inside the runtime; a detach with the runtime loaded | yes | yes | — | — |
+| Routine timing through the MCP server (`profile_timings`, `profile_tree`, `profile_report`) | yes | yes | — | — |
+| Routine timing of a package loaded at run time | — | — | — | — |
 | A detach while a step over runs (the trap flag taken back) | yes | yes | — | — |
 
 Notes on the starred cells:

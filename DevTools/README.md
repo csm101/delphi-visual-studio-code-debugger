@@ -1802,6 +1802,46 @@ rem sampler's own figures (interval got, cost of a capture, sampler CPU)
 DevTools\Win64\Debug\SamplingCost.exe -run -n 3 DebuggerTests\TestTarget\Win32\Debug\SamplingSample.exe -spin 2000
 ```
 
+#### TimingSiteSurvey
+
+Where routine-level timing can be measured in a binary read as a file, never
+executed (`DebuggerCore\TimingProbeForms.pas`; `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Routine timing"): entry sites by form, exits by kind, exit sites by form and
+why the rest got none, routines timed by sites alone, routines whose entry fits
+and one exit does not (what replacing the return address adds), and how those
+are called (direct calls, never called directly, the share of indirect calls).
+`-routine <name>` prints the plan of every routine whose name contains it.
+
+```bat
+DevTools\Win64\Debug\TimingSiteSurvey.exe c:\Athens\hydra_2\Win32\Debug\Hydra2SingleEXE.exe -examples 6
+DevTools\Win64\Debug\TimingSiteSurvey.exe DebuggerTests\TestTarget\Win32\Debug\TimingSample.exe -routine Busy
+```
+
+2026-11-30: x86 large image 398 810 routines, entry 97.7 %, every exit 59.5 %,
+an exit without a site 38.1 % (61.5 % of those never called directly), exit
+sites 59.2 % of 404 568; x64 large image 411 229 routines, entry 98.5 %, every
+exit 98.2 %, exits 54.5 % jump + 44.1 % call form. 11-12 s each.
+
+#### TimingCost
+
+What routine timing costs and what it reports (`DebuggerCore\TimingProfiler.pas`).
+`-show`: one timed run, the collection's counters and the `profile_timings`
+table. `-run`: wall time undebugged / debugged / timed (median of `-n`), the
+exit codes, and ns per timed call over the debugged run. `-src` is the source
+root that decides the scope (a fixture's sources are one level above its
+executable), `-include` an entry of the include list. Set `DAP_LOG=0` first.
+
+```bat
+DevTools\Win64\Debug\TimingCost.exe -show -src DebuggerTests\TestTarget DebuggerTests\TestTarget\Win64\Debug\TimingSample.exe -calls
+DevTools\Win64\Debug\TimingCost.exe -run -n 3 -src DebuggerTests\TestTarget DebuggerTests\TestTarget\Win32\Debug\TimingSample.exe -loop 20000000
+rem PrebuildIdx built with TD32 (-V -VN -GD) into a folder of its own:
+DevTools\Win64\Debug\TimingCost.exe -run -n 3 -src . <PrebuildIdx.exe> DebuggerTests\TestTarget\Win64\Debug -verify -j 8
+```
+
+2026-11-30: 55 ns (x64) and 66 ns (x86) per timed call, entry and exit;
+`PrebuildIdx -verify` +30 % with one worker, +27 % with eight, every sidecar
+verified.
+
 #### SampleWalkCost
 
 ```bat

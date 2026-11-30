@@ -260,8 +260,12 @@ rem bitnesses, with its package, by its own script; separate target for the
 rem usual reason.
 call "%~dp0build_sampling_fixture.bat"
 set SAMPLING_ERR=%errorlevel%
+rem Routine-timing fixture and the timing runtime: build_timing_fixture.bat.
+call "%~dp0build_timing_fixture.bat"
+set TIMING_ERR=%errorlevel%
 if not "%TT_ERR%"=="0" exit /b %TT_ERR%
 if not "%SAMPLING_ERR%"=="0" exit /b %SAMPLING_ERR%
+if not "%TIMING_ERR%"=="0" exit /b %TIMING_ERR%
 if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
 if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
 if not "%FRAMELESS_ERR%"=="0" exit /b %FRAMELESS_ERR%

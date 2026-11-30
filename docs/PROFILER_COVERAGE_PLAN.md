@@ -1,6 +1,6 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-30): increments 0 to 13; each
+Decided 2026-11-26. Built so far (2026-11-30): increments 0 to 14; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1964,6 +1964,61 @@ What was built differently from the sections above:
 
 Not done: the "a stage 1 database still opens" test; counts of a package and
 of an attach-armed collection through MCP.
+
+## Verified in increment 14: routine-level timing
+
+2026-11-30. The runtime `ProfilerRuntime\` (`DelphiProfRt64.dll`,
+`DelphiProfRt32.dll`), `TimingArena.pas`, `TimingProbeForms.pas`,
+`TimingProfiler.pas`, `TimingReport.pas`; `mode: "timing"` and the tool
+`profile_timings` (77 tools). Tests in `TEST_CATALOG.md`, "AV"; DevTools
+`TimingSiteSurvey`, `TimingCost`. Mechanism and limits in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Routine timing".
+
+**The runtime.** `rdtsc`, refused on a processor without an invariant
+counter, converted to nanoseconds against QPC over the whole collection. No
+TLS: each thread claims a slot in a shared arena by its thread id (a reused
+id is recognised by its stack base). A shadow stack of 512 frames per thread;
+a frame closes only at an exit whose SP equals its entry SP; frames an
+exception unwound close as exception leaves at the thread's next entry or
+exit. Re-entry is dropped and counted. The runtime never allocates, locks or
+calls the OS; the debugger reads the arena (and copies it before continuing
+the process exit event, after which the memory is gone).
+
+**Delivery (decision 7).** `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`
+through a debugger-made call at a stop, never while any thread owns the loader
+lock (a Delphi DLL's start-up would change the loading thread's locale and,
+on x86, its FPU state). Launch, attach and an unattended run load it at the
+first stop.
+
+**Exits.** x64: every real `ret`, with the payload just before it (54.5 %
+jumps, 44.1 % call form); 98.2 % of the routines of the largest image fully
+timed. x86, the open problem: only 59.5 % of routines have a site at every
+exit, and timing at call sites cannot reach the 61.5 % of the rest never
+called directly. **Chosen: replace the return address at entry, only for
+routines with an exit that takes no site**, so 97.7 % of x86 routines are
+timed. x86 exception dispatch reads the `fs:[0]` chain, not return addresses
+(measured: exceptions through the thunk reach their handler 25 of 25 times).
+On x64 the plan's argument against it stands.
+
+**Cost.** 55 ns (x64) / 66 ns (x86) per timed call, included in the times.
+`PrebuildIdx -verify` with every routine timed: +30 % single-threaded, +27 %
+with 58 threads; its results still verify.
+
+What was built differently from the sections above:
+
+- Threads claim their own slot; the debugger needs no thread events, so
+  threads from before an attach or created during an evaluation work.
+- `LoadLibraryExW` with `DONT_RESOLVE_DLL_REFERENCES`, not `LoadLibraryW`.
+- Jumps that leave a routine are not probed: such a routine is untimed on
+  x64 and goes through the thunk on x86.
+- Timing never shares a collection with coverage or sampling.
+- `timing_tree` has no exception-leaves column; they are in `timing_stat`.
+
+Limits, for increment 15 or later: the x86 thunk shows in the debugger's x86
+call stack and step out, and in the program's own stack tracer, for the
+routines it times; a thread stopped inside the runtime shows the runtime's
+frames; frameless routines that call at once (`sub rsp,N; call`) get no entry
+site (1.5 % x64, 2.3 % x86); x64 anonymous-method bodies are not timed.
 
 ## Verified in increment 13: sampling
 

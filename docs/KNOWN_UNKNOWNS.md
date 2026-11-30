@@ -2101,12 +2101,6 @@ settles it. The numbers of each finished increment are in the plan under
   just not tested, and finding a machine to test it on is not a release
   requirement (owner, 2026-11-29).
 
-- **How does routine-level profiling catch the exit of a routine on x86?**
-  45 % of the exits of a large 32-bit image cannot take a cheap probe: the
-  epilogue is shorter than five bytes and what precedes it is a line start or
-  a `finally` continuation. A `$CC` there is a debug event per call. The
-  candidates are in the plan ("The runtime in the target"); none is chosen.
-  Needed by increment 14.
 - **What proves the entry of an anonymous method's body on x86 when there is
   no MAP?** TD32 has no procedure record for it and there is no `.pdata`. With
   a MAP the code map now takes its range from there (increment 4) and the

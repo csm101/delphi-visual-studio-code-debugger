@@ -22,6 +22,8 @@ uses
   CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
   CountingProbeForms,  // ICountingPatchTarget: the counting forms of a line probe
   CountingPatches,     // TCountingPatchTable: their sites and trampolines
+  TimingProbeForms,    // ITimingPatchTarget: the entry and exit sites of timed routines
+  TimingArena,         // the arena the timing runtime and the engine share
   SampleWalk,          // IStackSampleTarget: what a stack sampler needs from the engine
   SamplingSupport;     // ISamplingSupport: what a sampler on a thread of its own needs besides
 
@@ -243,7 +245,7 @@ type
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
     ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget,
-    ISamplingSupport)
+    ISamplingSupport, ITimingPatchTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -576,6 +578,15 @@ type
     // Inactive, and one comparison per event that consults it, until a
     // counting probe is installed.
     FCounting:           TCountingPatchTable;
+    // The timing runtime of the process (ITimingPatchTarget): loaded once,
+    // never unloaded while the process lives.
+    FTimingRuntime:      TTimingRuntimeState;
+    // The arena as it was at the process's exit event, read before the event is
+    // continued (the memory goes with it): the header and threads, and the nodes.
+    FTimingKept:         Boolean;
+    FTimingKeptHead:     TBytes;
+    FTimingKeptNodes:    TBytes;
+    FTimingKeptNodesAt:  UInt64;
     // Whether the call form may be used in this process: 0 not asked yet, 1
     // yes, 2 no (hardware shadow stacks are on).
     FCallFormAllowed:    Integer;
@@ -667,6 +678,8 @@ type
     function  CountingLiveState: TCountingLiveState;
     function  AllocNear(Pivot, Lo, Hi: UInt64; Size: NativeUInt; out Base: UInt64): Boolean;
     function  CallFormAllowed: Boolean;
+    function  LoaderLockOwner(out Owner: Cardinal): Boolean;
+    procedure KeepTimingArena;
     // Takes one counting site away, with the threads held when the process
     // runs; Why goes to the log.
     function  WithdrawCountingSite(SiteVA: UInt64; const Why: string): Boolean;
@@ -1634,6 +1647,25 @@ type
     function  MapPatchedAddress(VA: UInt64; out OriginalVA: UInt64; out StackAdjust: Integer): Boolean;
     /// <summary>ICountingPatchTarget: counters.</summary>
     function  CountingPatchStats: TCountingPatchStats;
+    // ITimingPatchTarget (TimingProbeForms.pas; see the interface for the
+    // contracts).
+    /// <summary>ITimingPatchTarget: loads the timing runtime and attaches it to
+    /// an arena.</summary>
+    function  LoadTimingRuntime(const DllPath: string; const Dims: TTimingArenaDims;
+                out State: TTimingRuntimeState; out Refusal: string): Boolean;
+    /// <summary>ITimingPatchTarget: the runtime of the process.</summary>
+    function  TimingRuntimeState: TTimingRuntimeState;
+    /// <summary>ITimingPatchTarget: installs timing sites in a module.</summary>
+    function  ArmTimingSites(const Request: TTimingArmRequest; out Outcome: TCountingArmOutcome;
+                out Refusal: string): Boolean;
+    /// <summary>ITimingPatchTarget: takes timing sites away (0: every module).</summary>
+    function  DisarmTimingSites(ModuleBase: UInt64): TCountingDisarmOutcome;
+    /// <summary>ITimingPatchTarget: reads bytes of the arena.</summary>
+    function  ReadTimingArena(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>ITimingPatchTarget: writes bytes of the arena.</summary>
+    function  WriteTimingArena(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>ITimingPatchTarget: True for a 64-bit target.</summary>
+    function  TimingTargetIs64Bit: Boolean;
     // IStackSampleTarget (SampleWalk.pas). All of it runs on the thread that
     // pumps the debug events; the handles it returns can be used elsewhere.
     /// <summary>IStackSampleTarget: the process handle, 0 without a live
@@ -1719,6 +1751,7 @@ uses
   System.Generics.Defaults,
   System.SyncObjs,        // TCriticalSection, for the wait-chain probe
   System.Math,            // Min, Max, for the search of memory near a module
+  System.Diagnostics,     // TStopwatch, for the load of the timing runtime
   DebugSessionTypes;      // DEFAULT_STEP_ISOLATION_RELEASE_MS
 
 // ---- Wait Chain Traversal (advapi32, Vista+) --------------------------------
@@ -8039,6 +8072,9 @@ begin
   // the values last read stay) and the trampolines forgotten with the process.
   FCounting.ProcessGone;
   FCallFormAllowed := 0;
+  // The timing arena too, while the memory is still there.
+  if FTimingRuntime.Loaded then
+    KeepTimingArena;
   FInt3Tombstones.Clear;
   FModuleEventsSeenInCall.Clear;
   ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
@@ -13076,7 +13112,7 @@ begin
   var Found := False;
   var Base, Size: UInt64;
   if ModuleRangeFor(SiteVA, Base, Size) then
-    for var Site in FCounting.Sites(Base) do
+    for var Site in FCounting.Sites(Base, True) do
       if Base + Site.SiteRva = SiteVA then begin
         Info := Site;
         Found := True;
@@ -13224,6 +13260,281 @@ end;
 function TWinDebugger.CountingPatchStats: TCountingPatchStats;
 begin
   Result := FCounting.Stats;
+end;
+
+{ ITimingPatchTarget }
+
+// The thread that holds the loader lock of the program's own loader (the
+// 32-bit one of a WOW64 process), 0 when nobody does. False when the lock
+// cannot be read.
+function TWinDebugger.LoaderLockOwner(out Owner: Cardinal): Boolean;
+type
+  TNtQueryInformationProcess = function(ProcessHandle: THandle; InformationClass: Cardinal;
+    Information: Pointer; InformationLength: Cardinal; ReturnLength: PCardinal): Integer; stdcall;
+const
+  PROCESS_BASIC_INFORMATION_CLASS = 0;
+  PROCESS_WOW64_INFORMATION_CLASS = 26;
+begin
+  Owner := 0;
+  Result := False;
+  var Query: TNtQueryInformationProcess := GetProcAddress(GetModuleHandle('ntdll.dll'), 'NtQueryInformationProcess');
+  if not Assigned(Query) then
+    Exit;
+  if TargetLayout.Is64Bit then begin
+    var Info: array[0..5] of UInt64;
+    FillChar(Info, SizeOf(Info), 0);
+    if Query(FProcess, PROCESS_BASIC_INFORMATION_CLASS, @Info[0], SizeOf(Info), nil) <> 0 then
+      Exit;
+    var Lock: UInt64 := 0;
+    var Thread: UInt64 := 0;
+    if (Info[1] = 0) or not ReadProcessMemoryAt(Info[1] + $110, @Lock, 8) or (Lock = 0) or
+       not ReadProcessMemoryAt(Lock + $10, @Thread, 8) then
+      Exit;
+    Owner := Cardinal(Thread);
+    Exit(True);
+  end;
+  var Peb32: NativeUInt := 0;
+  if (Query(FProcess, PROCESS_WOW64_INFORMATION_CLASS, @Peb32, SizeOf(Peb32), nil) <> 0) or (Peb32 = 0) then
+    Exit;
+  var Lock32: Cardinal := 0;
+  var Thread32: Cardinal := 0;
+  if not ReadProcessMemoryAt(UInt64(Peb32) + $A0, @Lock32, 4) or (Lock32 = 0) or
+     not ReadProcessMemoryAt(UInt64(Lock32) + $0C, @Thread32, 4) then
+    Exit;
+  Owner := Thread32;
+  Result := True;
+end;
+
+function TWinDebugger.LoadTimingRuntime(const DllPath: string; const Dims: TTimingArenaDims;
+  out State: TTimingRuntimeState; out Refusal: string): Boolean;
+const
+  DONT_RESOLVE_DLL_REFERENCES = 1;
+begin
+  State := FTimingRuntime;
+  Refusal := '';
+  if FTimingRuntime.Loaded then
+    Exit(True);
+  if (FProcess = 0) or FHasExited then
+    Refusal := 'there is no live process'
+  else if not FIsStopped then
+    Refusal := 'the program is running: the timing runtime is loaded into it at a stop'
+  else if FPendingContinueStatus <> DBG_CONTINUE then
+    Refusal := 'the program is stopped on an exception: continue it to a breakpoint or a pause first'
+  else if FInRemoteCall <> 0 then
+    Refusal := 'a call made in the program is in flight'
+  else if not FileExists(DllPath) then
+    Refusal := 'the timing runtime is missing: ' + DllPath;
+  if Refusal <> '' then
+    Exit(False);
+  var Owner: Cardinal;
+  if LoaderLockOwner(Owner) and (Owner <> 0) then begin
+    Refusal := Format('thread %d holds the loader lock (it is loading or unloading a module): stop the program ' +
+      'elsewhere and ask again', [Owner]);
+    Exit(False);
+  end;
+  var Clock := TStopwatch.StartNew;
+  var LoadVA: UInt64 := 0;
+  var Base: UInt64;
+  for var Name in ['kernel32.dll', 'kernelbase.dll'] do
+    if FDllBases.TryGetValue(Name, Base) and TryResolveExportedRoutine(Base, 'LoadLibraryExW', LoadVA) then
+      Break;
+  if LoadVA = 0 then begin
+    Refusal := 'LoadLibraryExW was not found in the program''s kernel32.dll or kernelbase.dll';
+    Exit(False);
+  end;
+  var PathBytes := TEncoding.Unicode.GetBytes(DllPath + #0);
+  var PathVA := UInt64(VirtualAllocEx(FProcess, nil, Length(PathBytes), MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE));
+  if (PathVA = 0) or not WriteMemoryAt(PathVA, @PathBytes[0], Length(PathBytes)) then begin
+    Refusal := 'memory for the runtime''s path could not be had in the program';
+    Exit(False);
+  end;
+  var IntResult, FloatResult: UInt64;
+  var Called: Boolean;
+  // LoadLibraryExW(path, 0, DONT_RESOLVE_DLL_REFERENCES): the loader maps and
+  // relocates the runtime and runs nothing of it. On x86 the call is stdcall
+  // and the synthetic call is Delphi's register convention: three empty
+  // register arguments, then the three real ones, which that convention
+  // pushes left to right -- so in reverse, to land in stdcall's order.
+  if TargetLayout.Is64Bit then
+    Called := RunMethodCall(LoadVA, [PathVA, 0, DONT_RESOLVE_DLL_REFERENCES],
+      [sakOrdinal, sakOrdinal, sakOrdinal], IntResult, FloatResult)
+  else
+    Called := RunMethodCall(LoadVA, [0, 0, 0, DONT_RESOLVE_DLL_REFERENCES, 0, PathVA],
+      [sakOrdinal, sakOrdinal, sakOrdinal, sakOrdinal, sakOrdinal, sakOrdinal], IntResult, FloatResult);
+  VirtualFreeEx(FProcess, Pointer(PathVA), 0, MEM_RELEASE);
+  if not TargetLayout.Is64Bit then
+    IntResult := IntResult and $FFFFFFFF;
+  if (not Called) or (IntResult = 0) then begin
+    Refusal := 'LoadLibraryExW of the timing runtime failed in the program';
+    if FLastSyntheticCallError <> '' then
+      Refusal := Refusal + ': ' + FLastSyntheticCallError;
+    Exit(False);
+  end;
+  var ModuleBase := IntResult;
+  var AttachVA: UInt64;
+  if not TryResolveExportedRoutine(ModuleBase, 'ProfRtAttach', AttachVA) then begin
+    Refusal := 'the loaded runtime exports no ProfRtAttach: ' + DllPath;
+    Exit(False);
+  end;
+  var HashSlots: Cardinal := 1;
+  while HashSlots < Dims.NodeCapacity * 2 do
+    HashSlots := HashSlots * 2;
+  var ThreadSlots: Cardinal := 1;
+  while ThreadSlots < Dims.MaxThreads * 4 do
+    ThreadSlots := ThreadSlots * 2;
+  var Size := TimingArenaSize(Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots);
+  var Arena := UInt64(VirtualAllocEx(FProcess, nil, NativeUInt(Size), MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE));
+  if Arena = 0 then begin
+    Refusal := Format('%d MB for the timing arena could not be had in the program', [Size div (1024 * 1024)]);
+    Exit(False);
+  end;
+  var Header: TTimingArenaHeader;
+  InitTimingArenaHeader(Header, Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots);
+  if not WriteMemoryAt(Arena, @Header, SizeOf(Header)) then begin
+    Refusal := 'the timing arena could not be written';
+    Exit(False);
+  end;
+  if (not RunMethodCall(AttachVA, [Arena], [sakOrdinal], IntResult, FloatResult)) or
+     ((IntResult and $FFFFFFFF) <> 1) or not ReadProcessMemoryAt(Arena, @Header, SizeOf(Header)) or
+     (Header.Attached <> 1) or (Header.EnterHandler = 0) or (Header.LeaveHandler = 0) then begin
+    Refusal := 'the timing runtime did not attach to its arena';
+    if FLastSyntheticCallError <> '' then
+      Refusal := Refusal + ': ' + FLastSyntheticCallError;
+    Exit(False);
+  end;
+  FTimingRuntime := Default(TTimingRuntimeState);
+  FTimingRuntime.Loaded       := True;
+  FTimingRuntime.DllPath      := DllPath;
+  FTimingRuntime.ModuleBase   := ModuleBase;
+  FTimingRuntime.Arena        := Arena;
+  FTimingRuntime.ArenaSize    := Size;
+  FTimingRuntime.Dims         := Dims;
+  FTimingRuntime.EnterHandler := Header.EnterHandler;
+  FTimingRuntime.LeaveHandler := Header.LeaveHandler;
+  FTimingRuntime.ReturnThunk  := Header.ReturnThunk;
+  FTimingRuntime.LoadMilliseconds := Clock.Elapsed.TotalMilliseconds;
+  TryResolveExportedRoutine(ModuleBase, 'ProfRtTicks', FTimingRuntime.TicksRoutine);
+  State := FTimingRuntime;
+  DapLog(Format('Timing runtime %s loaded at $%x, arena $%x (%d KB), enter $%x leave $%x thunk $%x, %.1f ms',
+    [DllPath, ModuleBase, Arena, Size div 1024, Header.EnterHandler, Header.LeaveHandler, Header.ReturnThunk,
+     FTimingRuntime.LoadMilliseconds]));
+  Result := True;
+end;
+
+function TWinDebugger.TimingRuntimeState: TTimingRuntimeState;
+begin
+  Result := FTimingRuntime;
+end;
+
+function TWinDebugger.ArmTimingSites(const Request: TTimingArmRequest; out Outcome: TCountingArmOutcome;
+  out Refusal: string): Boolean;
+begin
+  Outcome := Default(TCountingArmOutcome);
+  Refusal := '';
+  if (FProcess = 0) or FHasExited then begin
+    Refusal := 'there is no live process';
+    Exit(False);
+  end;
+  if not FTimingRuntime.Loaded then begin
+    Refusal := 'the timing runtime is not loaded';
+    Exit(False);
+  end;
+  if FAttached and (not FKillOnDetach) and not Request.AcceptBytesLeftBehindIfTheDebuggerDies then begin
+    Refusal := 'this process was attached to with killOnDetach false, so Windows lets it live if the ' +
+      'debugger dies, and a debugger that dies cannot take its patches back. A clean detach restores ' +
+      'every byte. Ask again accepting that risk explicitly, or attach with killOnDetach true';
+    Exit(False);
+  end;
+  var Base, Size: UInt64;
+  if (not ModuleRangeFor(Request.ModuleBase, Base, Size)) or (Base <> Request.ModuleBase) then begin
+    Refusal := Format('no module is mapped at $%x', [Request.ModuleBase]);
+    Exit(False);
+  end;
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    if not FCounting.InstallTiming(Request.ResultKey, Base, Size, TargetLayout.Is64Bit, Request.Sites,
+             FTimingRuntime.EnterHandler, FTimingRuntime.LeaveHandler, CountingLiveState, Outcome) then begin
+      Refusal := Format('the module at $%x carries probes under another result key', [Base]);
+      Exit(False);
+    end;
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('ArmTimingSites %s at $%x: %d asked, %d installed (%d jumps, %d call forms; %d under a ' +
+    'breakpoint), %d refused, %d trampoline bytes, %.1f ms', [Request.ResultKey, Base, Outcome.Requested,
+     Outcome.InstalledTotal, Outcome.Installed[cfJump], Outcome.Installed[cfCallForm], Outcome.UnderBreakpoint,
+     Outcome.RefusedTotal, Outcome.TrampolineBytes, Outcome.Milliseconds]));
+  Result := True;
+end;
+
+function TWinDebugger.DisarmTimingSites(ModuleBase: UInt64): TCountingDisarmOutcome;
+begin
+  Result := Default(TCountingDisarmOutcome);
+  if (FProcess = 0) or FHasExited or (FCounting.TimingInstalledCount = 0) then
+    Exit;
+  var Held: TArray<THandle> := nil;
+  if not FIsStopped then
+    Held := HoldEveryThread;
+  try
+    Result := FCounting.Withdraw(ModuleBase, CountingLiveState, True);
+  finally
+    ReleaseHeldThreads(Held);
+  end;
+  DapLog(Format('DisarmTimingSites $%x: %d restored, %d no longer ours, %d thread(s) moved', [ModuleBase,
+    Result.Restored, Result.Lost, Result.ThreadsMoved]));
+end;
+
+function TWinDebugger.ReadTimingArena(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+
+  function FromKept(const Kept: TBytes; At: UInt64): Boolean;
+  begin
+    Result := (Offset >= At) and (Offset + Size <= At + UInt64(Length(Kept)));
+    if Result and (Size > 0) then
+      Move(Kept[Offset - At], Buf^, Size);
+  end;
+
+begin
+  // After the exit event, what was kept of it.
+  if FHasExited and FTimingKept then
+    Exit(FromKept(FTimingKeptHead, 0) or FromKept(FTimingKeptNodes, FTimingKeptNodesAt));
+  Result := FTimingRuntime.Loaded and (FProcess <> 0) and (Offset + Size <= FTimingRuntime.ArenaSize) and
+    ReadProcessMemoryAt(FTimingRuntime.Arena + Offset, Buf, Size);
+end;
+
+function TWinDebugger.WriteTimingArena(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+begin
+  Result := FTimingRuntime.Loaded and (FProcess <> 0) and (not FHasExited) and
+    (Offset + Size <= FTimingRuntime.ArenaSize) and WriteMemoryAt(FTimingRuntime.Arena + Offset, Buf, Size);
+end;
+
+// At the exit event, before it is continued: the header and the threads, and
+// the nodes in use, copied out so that the collection can write its results
+// once the process memory is gone.
+procedure TWinDebugger.KeepTimingArena;
+begin
+  FTimingKept := False;
+  var Header: TTimingArenaHeader;
+  if not ReadTimingArena(0, @Header, SizeOf(Header)) then
+    Exit;
+  var HeadBytes := NativeUInt(Header.ShadowOffset);
+  var NodeBytes := NativeUInt(Min(Header.NodeCount, Header.NodeCapacity)) * SizeOf(TTimingNode);
+  if (HeadBytes > FTimingRuntime.ArenaSize) or (UInt64(Header.NodesOffset) + NodeBytes > FTimingRuntime.ArenaSize) then
+    Exit;
+  SetLength(FTimingKeptHead, HeadBytes);
+  SetLength(FTimingKeptNodes, NodeBytes);
+  if (HeadBytes > 0) and not ReadTimingArena(0, @FTimingKeptHead[0], HeadBytes) then
+    Exit;
+  if (NodeBytes > 0) and not ReadTimingArena(Header.NodesOffset, @FTimingKeptNodes[0], NodeBytes) then
+    Exit;
+  FTimingKeptNodesAt := Header.NodesOffset;
+  FTimingKept := True;
+end;
+
+function TWinDebugger.TimingTargetIs64Bit: Boolean;
+begin
+  Result := TargetLayout.Is64Bit;
 end;
 
 { IStackSampleTarget }

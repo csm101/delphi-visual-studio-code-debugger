@@ -40,7 +40,9 @@ const SERVER_EXE = 'DelphiDebuggerMcp.exe';
 // Files the server needs next to itself: the optional disassembly backend and
 // its licence. Both are looked for beside the exe (McpServer.pas), so the
 // stable copy must carry them too or disassembly reports UNAVAILABLE there.
-const COMPANION_FILES = ['Zydis.dll', 'Zydis-LICENSE.txt'];
+// The timing runtime (DelphiProfRt64.dll, DelphiProfRt32.dll) is loaded from beside
+// the exe into a program the server times by routine.
+const COMPANION_FILES = ['Zydis.dll', 'Zydis-LICENSE.txt', 'DelphiProfRt64.dll', 'DelphiProfRt32.dll'];
 const STABLE_DIR_NAME = 'DelphiWin64Debugger';
 const SERVER_NAME = 'delphi-debugger';
 // The name register-mcp.ps1 used before the rename; removed when found so two

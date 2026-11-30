@@ -4607,6 +4607,92 @@ Through the MCP server:
       `instrumenting` is the mode not built yet; a sampling collection refuses
       include; `intervalMs` out of 1..1000, or on a coverage collection.
 
+## AV. Routine timing: the runtime in the target (PROFILER_COVERAGE_PLAN.md increment 14)
+
+`DebuggerTests\TimingRuntimeTests.pas` (`TTimingRuntimeTests`: the runtime's logic,
+`ProfilerRuntime\ProfRtCore.pas`, compiled into the runner and driven in-process
+on an arena of the test's own, with made-up stack pointers),
+`DebuggerTests\TimingProfilerTests.pas` (`TTimingProfilerTests`: the DLL loaded
+into the fixture, through `TDebugSession` alone) and
+`DebuggerTests\McpE2ETests.pas` (`TMcpTimingTests`, through the MCP server).
+Fixture `TimingSample.dpr` (`build_timing_fixture.bat`, called by
+`build_target.bat`, which also builds the runtime), both bitnesses; its switches
+are listed at the top of the source. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Routine timing". Counts are exact and compared with the program's own (the
+fixture ends with exit code 3 when its counters are not its constants); times are
+ratios and orderings that hold under eight workers. Each rule of the runtime has
+its negative control INSIDE the in-process test (a seam of `RtSeamsForTests` takes
+it away and the same check must fail); the DLL itself never sets one.
+
+The runtime's rules (in-process):
+
+- [x] **Call paths** (`NestedCalls_MakeOneNodePerCallPath`): a routine called
+      twice from another is one node under the caller's with two calls; the
+      caller's total holds it, its self does not.
+- [x] **An inner `ret` does not close the frame** (`ARetWithAnotherStackPointer_DoesNotCloseTheFrame`:
+      an exit at another stack pointer than the frame's entry -- an x64
+      funclet's, an x86 finally block's -- leaves it open; its own exit closes
+      it once) [top frame closed at any exit: closed by the inner ret].
+- [x] **Exits by exception** (`FramesAnExceptionUnwound_AreClosedAsExceptionLeaves`:
+      frames below an exit's stack pointer, or at or above an entry's, are
+      closed as exception leaves by the next event) [no reconciliation: left
+      open, nothing counted].
+- [x] **Recursion** (`Recursion_EachLevelIsANodeUnderThePrevious`).
+- [x] **Re-entry dropped** (`ReentryFromInsideTheRuntime_IsDropped`: a thread
+      inside the runtime records nothing, the drops are counted) [no guard:
+      recorded].
+- [x] **The x86 return thunk** (`ReplacedReturnAddress_ComesBackThroughTheThunk`:
+      the slot holds the thunk; after a `ret N` the thunk gets the original
+      back, closes the frame and a deeper one an exception left).
+- [x] **Two threads** (`TwoThreads_HaveASlotAndARootEach`).
+- [x] **Pause and clear** (`PauseAndClear_RecordNothingOfWhatTheyExclude`).
+
+The DLL in the fixture (`TTimingProfilerTests`, both bitnesses):
+
+- [x] **Call counts and exception exits** (`CallCounts_EqualTheProgramsOwn_AndExceptionExitsAreCounted`,
+      `-calls`: `Outer` 50, `Middle` 50, the nested `NestedAdd` 150, `Leaf`
+      330, `Recurse` 60, `WithFinally` (string local, try..finally, `Exit` in
+      the try) 20, `Catcher` 25 with no exception leave, `PassThrough` and
+      `Raiser` 25 each, all 25 left by the exception. On x86 `Outer`,
+      `WithFinally` and `Raiser` are timed through the return thunk.)
+- [x] **Recursion counted once** (`Recursion_TotalCountsEachActivationOnce`:
+      six tree nodes of `Recurse`, its total below the sum of its nodes').
+- [x] **Total and self** (`BusyRoutines_TotalAndSelf_StandAsTheirWork`,
+      `-busy 200`: self of `BusyThree` / `BusyOne` in 2.1..3.9; `BusyOne`'s
+      self at least 95 % of its total; `BusyParent`'s total at least both,
+      its self under a quarter of it).
+- [x] **A thread that comes and goes** (`AThreadThatComesAndGoes_IsTimed_UnderARootOfItsOwn`,
+      `-thread`: `ThreadWork` 40 calls under another thread than `Outer`).
+- [x] **An evaluation on a thread stopped inside the runtime** (`EvaluationOnAThreadStoppedInsideTheRuntime_RecordsNothing`,
+      `-spin 3000`: an address breakpoint on the runtime's clock
+      (`ProfRtTicks`, read only with the guard taken) stops; `Twice(21)`
+      evaluates to 42; the runtime counts re-entries; the program ends with 0).
+- [x] **A detach with the runtime loaded** (`DetachWithTheRuntimeLoaded_TheProgramEndsNormally`,
+      `-spin 2500` attached with killOnDetach false and the acceptance: the
+      runtime loads at the attach stop, calls are timed, the debugger detaches,
+      the program ends with 0).
+
+Through the MCP server:
+
+- [x] **The timing tools** (`ProfileRun_Timing_TheTimingToolsAnswerFromTheSession`,
+      both bitnesses: `profile_run` with `mode: "timing"` ends with 0 and timed
+      routines; `profile_timings` has `Leaf` 330 calls and `Raiser` 25 calls, 25
+      exception leaves; a filter that matches nothing, an unknown sort refused;
+      `profile_tree` roots expand; `profile_report`; `profile_status`;
+      `coverage_summary` and `profile_hotspots` on the session say which tools
+      read it).
+- [x] **The tool list** (`ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow`):
+      77 tools, `profile_timings`, the instructions name `mode "timing"`;
+      16 874 characters for the profiler tools and the `profile` properties
+      (budget 17 400), 2 129 of instructions (budget 2 200).
+
+Not proven here: the stack walk of a thread stopped inside the runtime (not
+mapped back to the site); the debugger's call stack of an x86 frame whose return
+address is replaced (shows the thunk); a package loaded at run time while a
+timing collection runs (the code path is the one module loads take, untested
+with a package); a negative control for the exit-site SP rule in the live DLL
+(the seams exist only in-process).
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

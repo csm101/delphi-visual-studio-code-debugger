@@ -123,6 +123,10 @@ type
     // (0: none), and whether the program is left running then.
     FRunDeadline:    UInt64;
     FRunKeepRunning: Boolean;
+    // A run nobody attends that needs a stop before the program runs (routine
+    // timing loads its runtime at a stop): the entry stop is taken and the
+    // program continued at once, without reporting it.
+    FContinueAfterEntry: Boolean;
     // The profiler of this session (ProfilerHost.pas): one collection at a
     // time, on top of the line probes above. While none runs, every hook the
     // session gives it is one test of FProfiler.Active and nothing else.
@@ -1278,9 +1282,14 @@ begin
   // standard handles, which are the DAP / MCP protocol channel (see
   // TWinDebugger.LaunchWithCapturedStdio). A GUI program receives no standard
   // handles from us either way, so it keeps exactly what it has without a debugger.
+  // Routine timing loads its runtime into the program at a stop: a launch
+  // that would not stop at the entry stops there all the same, and goes on by
+  // itself (HandleTargetStopped).
+  FContinueAfterEntry := Opts.Profile.Requested and SameText(Opts.Profile.Mode.Trim, PROFILE_SPEC_TIMING) and
+    not Opts.StopAtEntry;
   var CaptureStdio := ReadPESubsystem(FExePath) = IMAGE_SUBSYSTEM_WINDOWS_CUI;
   try
-    FDebugger.Launch(CmdLine, Opts.StopAtEntry, CaptureStdio);
+    FDebugger.Launch(CmdLine, Opts.StopAtEntry or FContinueAfterEntry, CaptureStdio);
   except
     on E: Exception do begin
       FProfiler.LaunchFailed(E.Message);
@@ -2811,6 +2820,11 @@ begin
   FStopReason := Reason;
   if FProfiler.Active then
     FProfiler.StopReported;
+  if FContinueAfterEntry and (Reason = srEntry) then begin
+    FContinueAfterEntry := False;
+    ContinueExecution;
+    Exit;
+  end;
   // Only a breakpoint stop can carry one, and HandleBpHit assigns it (empty or
   // not) on every breakpoint it decides. Clearing here stops one leaking into the
   // next step or exception stop.

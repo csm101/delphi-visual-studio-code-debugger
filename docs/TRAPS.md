@@ -1444,6 +1444,25 @@ absurdly.
   from its file (`ProfileReference.CodeMapOfFile`). Cost a run of the package
   test on both bitnesses.
 
+## Routine timing
+
+- **After the exit event is continued, the process memory is gone.**
+  `HandleExitProcess` continues `EXIT_PROCESS_DEBUG_EVENT` BEFORE it tells the
+  session (`FOnExited`), so a collector that reads the target in
+  `ProcessExited` reads nothing: the first timing collection wrote "0 calls"
+  for a run that had made 737. Whatever must be read at the end is read in the
+  engine before the continue (`FCounting.ProcessGone`, `KeepTimingArena`) and
+  served from the copy afterwards.
+- **A module the debugger's own call loaded is the session's only after the
+  next turns of the loop.** Its load event is seen inside the call and
+  delivered later (`DeliverModuleEventsSeenInCalls`), so an address
+  breakpoint set in the timing runtime right after the stop that loaded it is
+  refused as "in no loaded module". Pump a few turns while stopped first.
+- **A DevTools probe's default source root is the executable's directory**, and
+  a fixture's sources are one level up: a timing collection there times
+  nothing (every routine out of scope) and the run looks like a runtime that
+  records nothing. Pass the source root (`TimingCost -src`).
+
 ## Already evaluated and rejected — do not re-walk
 
 - Container-aware `ParseUserTypeTable`; pointer-cursor sidecar decoder;

@@ -61,6 +61,9 @@ if errorlevel 1 (
   echo ERROR: could not copy DelphiDebuggerMcp.exe into install\.
   exit /b 1
 )
+rem The timing runtime goes beside the server that loads it into a program.
+copy /Y "%REPO_ROOT%MCPDebugger\Win64\Debug\DelphiProfRt64.dll" "%EXT_DIR%\DelphiProfRt64.dll" >nul
+copy /Y "%REPO_ROOT%MCPDebugger\Win64\Debug\DelphiProfRt32.dll" "%EXT_DIR%\DelphiProfRt32.dll" >nul
 
 rem The licence text must be inside the package (vsce refuses to package
 rem without one); the repository root is the single source of it.
@@ -81,6 +84,9 @@ if errorlevel 1 (
   echo ERROR: could not copy DelphiDebuggerMcp.exe into install\.
   exit /b 1
 )
+rem The timing runtime goes beside the server that loads it into a program.
+copy /Y "%REPO_ROOT%MCPDebugger\Win64\Debug\DelphiProfRt64.dll" "%EXT_DIR%\DelphiProfRt64.dll" >nul
+copy /Y "%REPO_ROOT%MCPDebugger\Win64\Debug\DelphiProfRt32.dll" "%EXT_DIR%\DelphiProfRt32.dll" >nul
 
 rem The licence text must be inside the package (vsce refuses to package
 rem without one); the repository root is the single source of it.

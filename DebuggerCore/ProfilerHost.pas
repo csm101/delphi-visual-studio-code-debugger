@@ -32,13 +32,15 @@ interface
 uses
   System.SysUtils,
   DebugSessionTypes, ProfileScope, ProfileStore, ProfileSessions, ProfileReference, CoverageCollector,
-  SamplingProfiler, SourceTreeIndex;
+  SamplingProfiler, TimingProfiler, SourceTreeIndex;
 
 const
   /// <summary>The <c>mode</c> of a coverage collection, as a front end spells it.</summary>
   PROFILE_SPEC_COVERAGE = 'coverage';
   /// <summary>The <c>mode</c> of a sampling collection, as a front end spells it.</summary>
   PROFILE_SPEC_SAMPLING = 'sampling';
+  /// <summary>The <c>mode</c> of a routine timing collection, as a front end spells it.</summary>
+  PROFILE_SPEC_TIMING = 'timing';
   /// <summary>Written into the schema tables of every session this build creates.</summary>
   PROFILER_TOOL_VERSION = 'DelphiWin64Debugger';
 
@@ -78,6 +80,10 @@ type
     IsSampling: Boolean;
     /// <summary>The counters of a sampling collection.</summary>
     Sampling: TSamplingStatus;
+    /// <summary>A timing collection: <c>Timing</c> holds its counters.</summary>
+    IsTiming: Boolean;
+    /// <summary>The counters of a timing collection.</summary>
+    Timing: TTimingStatus;
   end;
 
   /// <summary>A reference to read into a stored session: the built binaries
@@ -127,6 +133,7 @@ type
     FActive:     Boolean;
     FCollector:  TCoverageCollector;
     FSampler:    TSamplingProfiler;
+    FTimer:      TTimingProfiler;
     FSession:    TProfileSessionInfo;
     FMode:       string;
     FAtLaunch:   Boolean;
@@ -138,6 +145,7 @@ type
     procedure EndCollection(How: TCollectionEnd; ExitCode: Integer; const Detail: string);
     function  OpenSessionOfTheRun(const Spec: TProfileSpec; out Store: TProfileStore; out Error: string): Boolean;
     function  StartSampling(const Spec: TProfileSpec; AtLaunch: Boolean; out Error: string): Boolean;
+    function  StartTiming(const Spec: TProfileSpec; AtLaunch: Boolean; out Error: string): Boolean;
     function  HasFinished: Boolean;
     function  LiveState: TCollectionState;
     function  ReferenceIntoStore(Store: TProfileStore; const Binaries, Include, Exclude: TArray<string>;
@@ -320,6 +328,7 @@ begin
   FActive := False;
   FCollector.Free;   // ends a collection that is still going
   FSampler.Free;
+  FTimer.Free;
   if (FSources <> nil) and (FEnv.Analysis <> nil) then
     FEnv.Analysis.PathResolver := nil;
   FSources.Free;
@@ -377,14 +386,34 @@ begin
   Error := '';
   var Mode := Spec.Mode.Trim.ToLower;
   if Mode = 'instrumenting' then begin
-    Error := Format('profile mode "%s" is not available yet; this version collects "%s" and "%s".',
-      [Mode, PROFILE_SPEC_COVERAGE, PROFILE_SPEC_SAMPLING]);
+    Error := Format('profile mode "%s" is not available yet; this version collects "%s", "%s" and "%s" (time ' +
+      'per routine; time per line comes later).', [Mode, PROFILE_SPEC_COVERAGE, PROFILE_SPEC_SAMPLING,
+      PROFILE_SPEC_TIMING]);
     Exit(False);
   end;
-  if (Mode <> PROFILE_SPEC_COVERAGE) and (Mode <> PROFILE_SPEC_SAMPLING) then begin
-    Error := Format('unknown profile mode "%s"; use "%s" or "%s".', [Spec.Mode, PROFILE_SPEC_COVERAGE,
-      PROFILE_SPEC_SAMPLING]);
+  if (Mode <> PROFILE_SPEC_COVERAGE) and (Mode <> PROFILE_SPEC_SAMPLING) and (Mode <> PROFILE_SPEC_TIMING) then begin
+    Error := Format('unknown profile mode "%s"; use "%s", "%s" or "%s".', [Spec.Mode, PROFILE_SPEC_COVERAGE,
+      PROFILE_SPEC_SAMPLING, PROFILE_SPEC_TIMING]);
     Exit(False);
+  end;
+  if Mode = PROFILE_SPEC_TIMING then begin
+    var Refused := '';
+    if Spec.AppendTo.Trim <> '' then
+      Refused := 'appendTo (a timing session holds one run)'
+    else if Length(Spec.Reference) > 0 then
+      Refused := 'reference (a coverage field)'
+    else if Spec.ExactCounts then
+      Refused := 'exactCounts (a coverage field)'
+    else if Spec.IntervalMs <> 0 then
+      Refused := 'intervalMs (a sampling field)';
+    if Refused <> '' then begin
+      Error := 'A timing collection does not take ' + Refused + '.';
+      Exit(False);
+    end;
+    if not TTimingProfiler.TimeSourceUsable(Error) then begin
+      Error := 'routine timing is refused on this machine: ' + Error;
+      Exit(False);
+    end;
   end;
   if Mode = PROFILE_SPEC_SAMPLING then begin
     // A sampling collection samples every thread of the process; what a
@@ -408,7 +437,7 @@ begin
       Exit(False);
     end;
   end
-  else if Spec.IntervalMs <> 0 then begin
+  else if (Spec.IntervalMs <> 0) and (Mode <> PROFILE_SPEC_TIMING) then begin
     Error := 'intervalMs is a field of a sampling collection ("mode": "sampling").';
     Exit(False);
   end;
@@ -446,6 +475,14 @@ begin
     Exit;
   if (not Attached) or KillOnDetach or Spec.AcceptBreakpointBytesLeftBehind then
     Exit;
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_TIMING) then begin
+    Result := 'Routine timing is refused in a process attached to with killOnDetach false: the collection ' +
+      'patches the entry and the exits of every routine it times, Windows keeps that process alive if the ' +
+      'debugger dies, and a debugger that died cannot take its patches back (they keep calling the timing ' +
+      'runtime, which stays loaded). Pass acceptBreakpointBytesLeftBehind: true in the profile to collect anyway, ' +
+      'or attach with killOnDetach: true.';
+    Exit;
+  end;
   Result := 'Coverage is refused in a process attached to with killOnDetach false: the collection writes a ' +
     'breakpoint byte on every line it measures, Windows keeps that process alive if the debugger dies, and a ' +
     'debugger that died cannot take its bytes back -- the program would then stop at its next unexecuted ' +
@@ -472,6 +509,12 @@ begin
         Interval := SAMPLING_DEFAULT_INTERVAL_MS;
       Json.AddPair('intervalMs', TJSONNumber.Create(Interval));
       Json.AddPair('cycleThresholdUs', TJSONNumber.Create(SAMPLING_CYCLE_THRESHOLD_US));
+    end else if SameText(Spec.Mode.Trim, PROFILE_SPEC_TIMING) then begin
+      Json.AddPair('mode', PROFILE_SPEC_TIMING);
+      Json.AddPair('level', 'routine');
+      Json.AddPair('timeSource', 'rdtsc (invariant), converted with the rate measured over the collection');
+      Json.AddPair('include', TextArray(Spec.Include));
+      Json.AddPair('exclude', TextArray(Spec.Exclude));
     end else begin
       Json.AddPair('mode', PROFILE_SPEC_COVERAGE);
       Json.AddPair('stage', 'counting probes: how often each line ran; a one-shot ("1+") where no counting form ' +
@@ -521,6 +564,8 @@ begin
 
   if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then
     Exit(StartSampling(Spec, AtLaunch, Error));
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_TIMING) then
+    Exit(StartTiming(Spec, AtLaunch, Error));
 
   // The session of the run -- created, or an existing one this run is added
   // to -- with the reference read into it when the request names one. The
@@ -544,6 +589,7 @@ begin
   end;
   FreeAndNil(FCollector);
   FreeAndNil(FSampler);
+  FreeAndNil(FTimer);
   FMode := PROFILE_SPEC_COVERAGE;
 
   var Run := Default(TStoreRunInfo);
@@ -578,6 +624,7 @@ begin
   end;
   FreeAndNil(FCollector);
   FreeAndNil(FSampler);
+  FreeAndNil(FTimer);
   FMode := PROFILE_SPEC_SAMPLING;
   var Run := Default(TStoreRunInfo);
   Run.ProgramPath := FFacts.ProgramPath;
@@ -589,15 +636,53 @@ begin
   Result := True;
 end;
 
+// A routine timing collection: a session of its own, the scope as for
+// coverage, the collector, and the finished collection of this debug session
+// replaced only once that has worked.
+function TProfilerHost.StartTiming(const Spec: TProfileSpec; AtLaunch: Boolean; out Error: string): Boolean;
+begin
+  var PreviousSession := FSession;
+  var PreviousAtLaunch := FAtLaunch;
+  FAtLaunch := AtLaunch;
+  var Store: TProfileStore;
+  if not OpenSessionOfTheRun(Spec, Store, Error) then begin
+    FSession  := PreviousSession;
+    FAtLaunch := PreviousAtLaunch;
+    Exit(False);
+  end;
+  var Scope: TProfileScope;
+  if not TProfileScope.TryCreate(ScopeOptions(Spec, nil), Scope, Error) then begin
+    Store.Free;
+    FSession  := PreviousSession;
+    FAtLaunch := PreviousAtLaunch;
+    Exit(False);
+  end;
+  FreeAndNil(FCollector);
+  FreeAndNil(FSampler);
+  FreeAndNil(FTimer);
+  FMode := PROFILE_SPEC_TIMING;
+  var Run := Default(TStoreRunInfo);
+  Run.ProgramPath := FFacts.ProgramPath;
+  Run.Arguments   := FFacts.Arguments;
+  FTimer := TTimingProfiler.Create(FEnv, Scope, Store, Run, Spec.AcceptBreakpointBytesLeftBehind,
+    Spec.StartPaused);
+  if not FTimer.Start(AtLaunch, Error) then
+    Exit(False);
+  FActive := True;
+  Result := True;
+end;
+
 function TProfilerHost.HasFinished: Boolean;
 begin
-  Result := (FCollector <> nil) or (FSampler <> nil);
+  Result := (FCollector <> nil) or (FSampler <> nil) or (FTimer <> nil);
 end;
 
 function TProfilerHost.LiveState: TCollectionState;
 begin
   if FSampler <> nil then
     Exit(FSampler.State);
+  if FTimer <> nil then
+    Exit(FTimer.State);
   Result := FCollector.State;
 end;
 
@@ -610,6 +695,8 @@ begin
   var StoreMode := PROFILE_MODE_COVERAGE;
   if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then
     StoreMode := PROFILE_MODE_SAMPLING;
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_TIMING) then
+    StoreMode := PROFILE_MODE_INSTRUMENTING;
   try
     if Spec.AppendTo.Trim <> '' then begin
       var Existing: TProfileSessionInfo;
@@ -706,6 +793,8 @@ begin
   FActive := False;
   if FSampler <> nil then
     FSampler.Finish(How, ExitCode, Detail)
+  else if FTimer <> nil then
+    FTimer.Finish(How, ExitCode, Detail)
   else
     FCollector.Finish(How, ExitCode, Detail);
 end;
@@ -736,6 +825,8 @@ begin
     Exit(False);
   if FSampler <> nil then
     Exit(FSampler.Pause(Error));
+  if FTimer <> nil then
+    Exit(FTimer.Pause(Error));
   Result := FCollector.Pause(Error);
 end;
 
@@ -746,6 +837,8 @@ begin
     Exit(False);
   if FSampler <> nil then
     Exit(FSampler.Resume(Error));
+  if FTimer <> nil then
+    Exit(FTimer.Resume(Error));
   Result := FCollector.Resume(Error);
 end;
 
@@ -756,6 +849,8 @@ begin
     Exit(False);
   if FSampler <> nil then
     Exit(FSampler.Clear(Error));
+  if FTimer <> nil then
+    Exit(FTimer.Clear(Error));
   Result := FCollector.Clear(Error);
 end;
 
@@ -769,6 +864,8 @@ begin
   Error := '';
   if FSampler <> nil then
     NewlyRan := FSampler.Snapshot(True)
+  else if FTimer <> nil then
+    NewlyRan := FTimer.Snapshot(True)
   else
     NewlyRan := FCollector.Snapshot(True);
   Result := True;
@@ -789,6 +886,12 @@ begin
     Result.Sampling   := FSampler.SamplingStatus;
     Exit;
   end;
+  if FTimer <> nil then begin
+    Result.Collection := FTimer.Status;
+    Result.IsTiming   := True;
+    Result.Timing     := FTimer.TimingStatus;
+    Exit;
+  end;
   Result.Collection      := FCollector.Status;
 end;
 
@@ -798,6 +901,12 @@ begin
     Exit;
   if FSampler <> nil then begin
     FSampler.ModuleLoaded(ModuleName, Base);
+    Exit;
+  end;
+  if FTimer <> nil then begin
+    FTimer.ModuleLoaded(ModuleName, Base);
+    if not FTimer.IsLive then
+      FActive := False;
     Exit;
   end;
   FCollector.ModuleLoaded(ModuleName, Base);
@@ -822,6 +931,8 @@ procedure TProfilerHost.EngineGoing;
 begin
   if FActive and (FSampler <> nil) then
     FSampler.EngineGoing;
+  if FActive and (FTimer <> nil) then
+    FTimer.EngineGoing;
 end;
 
 procedure TProfilerHost.ModuleUnloaded(const ModuleName: string; Base: UInt64);
@@ -830,6 +941,8 @@ begin
     Exit;
   if FSampler <> nil then
     FSampler.ModuleUnloaded(ModuleName, Base)
+  else if FTimer <> nil then
+    FTimer.ModuleUnloaded(ModuleName, Base)
   else
     FCollector.ModuleUnloaded(ModuleName, Base);
 end;
@@ -840,6 +953,8 @@ begin
     Exit;
   if FSampler <> nil then
     FSampler.Tick
+  else if FTimer <> nil then
+    FTimer.Tick
   else
     FCollector.Tick;
 end;
@@ -850,6 +965,11 @@ begin
     Exit;
   if FSampler <> nil then
     FSampler.StopReported
+  else if FTimer <> nil then begin
+    FTimer.StopReported;
+    if not FTimer.IsLive then
+      FActive := False;
+  end
   else
     FCollector.StopReported;
 end;
@@ -945,6 +1065,8 @@ begin
   if IsTheLiveSession(Info) then begin
     if FSampler <> nil then
       FSampler.Snapshot
+    else if FTimer <> nil then
+      FTimer.Snapshot
     else
       FCollector.Snapshot;
   end;
@@ -1067,6 +1189,8 @@ begin
   if IsTheLiveSession(Info) then begin
     if FSampler <> nil then
       FSampler.Snapshot
+    else if FTimer <> nil then
+      FTimer.Snapshot
     else
       FCollector.Snapshot;
   end;
@@ -1132,6 +1256,7 @@ begin
     if HasFinished and SameText(Info.Id, FSession.Id) then begin
       FreeAndNil(FCollector);
       FreeAndNil(FSampler);
+      FreeAndNil(FTimer);
     end;
     Result := True;
   except

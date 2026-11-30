@@ -235,6 +235,26 @@ begin
     TFile.Copy(Lic, TPath.Combine(DestDir, 'Zydis-LICENSE.txt'), True);
 end;
 
+// ---------------------------- Timing runtime ---------------------------------
+// The DLLs the MCP server loads into a program it times by routine
+// (DebuggerCoreTimingProfiler.pas looks for them beside its own exe first):
+// beside the server they go, from beside the installer (portable zip) or from
+// the build output. Missing is a note, not a failure: timing then reports
+// the runtime missing, everything else works.
+procedure CopyTimingRuntime(const DestDir: string);
+begin
+  for var Name in ['DelphiProfRt64.dll', 'DelphiProfRt32.dll'] do begin
+    var Source := TPath.Combine(ExeDir, Name);
+    if not TFile.Exists(Source) then
+      Source := TPath.Combine(RepoRoot, 'MCPDebuggerWin64Debug' + Name);
+    if not TFile.Exists(Source) then begin
+      Writeln('NOTE: ' + Name + ' not found; routine timing will report its runtime missing in this install.');
+      Continue;
+    end;
+    TFile.Copy(Source, TPath.Combine(DestDir, Name), True);
+  end;
+end;
+
 // ------------------------------- MCP server ---------------------------------
 // The MCP server is a standalone stdio exe registered with Claude Code / VS Code
 // by ABSOLUTE path, so it is copied to a stable per-user location (surviving
@@ -309,6 +329,7 @@ begin
   CopyOverExecutable(McpSourceExe, Dest);
   Writeln('Installed MCP server: ' + Dest);
   CopyZydisIfAvailable(McpInstallDir);
+  CopyTimingRuntime(McpInstallDir);
 
   var Script := RegisterScriptPath;
   if not TFile.Exists(Script) then begin
@@ -788,7 +809,8 @@ end;
 // the server, its companions, and copies a refresh parked as *.oldN.
 function IsMcpInstallFile(const FileName: string): Boolean;
 begin
-  for var Name in ['DelphiDebuggerMcp.exe', 'Zydis.dll', 'Zydis-LICENSE.txt'] do
+  for var Name in ['DelphiDebuggerMcp.exe', 'Zydis.dll', 'Zydis-LICENSE.txt', 'DelphiProfRt64.dll',
+                   'DelphiProfRt32.dll'] do
     if SameText(FileName, Name) then
       Exit(True);
   Result := TRegEx.IsMatch(FileName, '\.old\d+$', [roIgnoreCase]);

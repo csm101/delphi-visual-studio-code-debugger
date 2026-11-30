@@ -5,7 +5,7 @@ real debugger built on the Windows Debug API, written in Delphi.
 
 **Two front ends, one engine.** A **Debug Adapter Protocol** server makes it a
 first-class debugger inside VS Code. An **MCP server** hands the same engine to
-an **AI agent**: 76 tools to set breakpoints, step, read locals, evaluate
+an **AI agent**: 77 tools to set breakpoints, step, read locals, evaluate
 expressions and measure which lines ran, so an agent can run your program and
 read what it actually does instead of inferring it from the source. Neither is an afterthought of the
 other; they are two clients of the same `DebuggerCore`.
@@ -37,7 +37,7 @@ The repository contains **three programs** that share one debugger engine:
 |---|---|---|
 | **Debug adapter** | A **Debug Adapter Protocol (DAP)** server. This is the debugger itself: breakpoints, stepping, call stacks, variables, expression evaluation. Any DAP client can drive it. | `VisualStudioCodeDelphiDebugger\` |
 | **VS Code extension** | The client that makes it usable in the editor: the `delphi` debug type (alias `delphi-win64`), the process picker for attaching, status-bar progress, and an editor for the exception rules. | `install\mca-software.delphi-debugger\` |
-| **MCP server** | The same engine exposed to an **AI agent** over the Model Context Protocol — 76 tools (`set_breakpoint`, `step_into`, `get_locals`, `evaluate_expression`, `get_call_stack`, `read_memory`, …). It lets an agent run a program, stop it, and read its actual state instead of guessing from the source. | `MCPDebugger\` |
+| **MCP server** | The same engine exposed to an **AI agent** over the Model Context Protocol — 77 tools (`set_breakpoint`, `step_into`, `get_locals`, `evaluate_expression`, `get_call_stack`, `read_memory`, …). It lets an agent run a program, stop it, and read its actual state instead of guessing from the source. | `MCPDebugger\` |
 
 The rest of the tree:
 
@@ -950,7 +950,7 @@ registrations that point at that exe; `-Unregister` alone removes the names
 whatever they point at. `install\Install.exe` offers the Claude Code
 registration at the end of an install.
 
-The 76 tools cover the debugging cycle, line coverage and sampling:
+The 77 tools cover the debugging cycle, line coverage, sampling and routine timing:
 
 | Group | Tools |
 |---|---|
@@ -963,6 +963,7 @@ The 76 tools cover the debugging cycle, line coverage and sampling:
 | Output | `get_debuggee_output`, `get_debugger_output` |
 | Coverage | `profile_run`, `profile_wait` (launch a program and collect until it ends; the call answers within `waitSeconds`), `profile_start`, `profile_stop`, `profile_pause`, `profile_resume`, `profile_clear`, `profile_snapshot`, `profile_status`; `coverage_reference` (the built binaries of the project under test fix the total, so code no test links counts as not run); `coverage_summary`, `coverage_uncovered`, `coverage_diff`, `profile_annotate_source`, `profile_report`; `profile_sessions`, `profile_archive`, `profile_archives`, `profile_rename_session`, `profile_delete_session`. Every launch / attach tool also takes `profile` (`{"mode":"coverage"}`), which arms the collection before the first instruction, and `appendTo` adds the run of another program to an existing session. Which lines ran, per unit, file, class or routine, kept in a database per session (`docs/MCP_SERVER.md`, "Coverage") |
 | Sampling | The same lifecycle tools with `mode: "sampling"` (`intervalMs`, default 1 ms); `profile_hotspots`, `profile_flat`, `profile_tree`, `profile_callers`, `profile_callees`, `profile_threads`, and per-line samples in `profile_annotate_source`. Where the threads spend their time, per routine and per line, with CPU samples told apart from waiting (`docs/MCP_SERVER.md`, "Sampling") |
+| Routine timing | The same lifecycle tools with `mode: "timing"`; `profile_timings`, and `profile_tree` / `profile_report` on a timing session. Calls, total and self time, min / max per call and exits by exception per routine and per call path, measured by a runtime the debugger loads into the program (`docs/MCP_SERVER.md`, "Routine timing") |
 
 The launch tools stop at the program's entry point and the attach tools stop
 the running program where it is: either way the first answer is a stop, with
@@ -1007,7 +1008,7 @@ symbol resolution reaches both.
 |---|---|
 | `DebuggerCore\` | The debugger proper: Windows debug loop, symbol readers (`.rsm`, TD32, `.map`, `.dcp`, JCL), expression evaluator, exception rules |
 | `VisualStudioCodeDelphiDebugger\` | DAP server: reads DAP from stdin, drives the engine |
-| `MCPDebugger\` | MCP server: the same engine as 76 tools an agent can call |
+| `MCPDebugger\` | MCP server: the same engine as 77 tools an agent can call |
 | `install\mca-software.delphi-debugger\` | VS Code extension: registers the `delphi` debug type (alias `delphi-win64`), the attach picker and the exception-rules editor, and bundles the adapter and the MCP server |
 | `Debugme.dpr` | A small program used as a debug target while developing the debugger |
 

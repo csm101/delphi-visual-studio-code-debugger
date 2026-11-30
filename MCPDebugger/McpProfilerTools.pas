@@ -57,7 +57,8 @@ const
     'probe fits, which exactCounts: true counts too at a debug event per pass. It is line coverage, not ' +
     'branch coverage. Where the time goes: the same tools with mode "sampling" (one collection at a time), then ' +
     'profile_hotspots -> profile_tree / profile_callers -> profile_annotate_source; counts are samples, *_cpu ' +
-    'only ticks in which the thread ran. The debugger stays usable while a collection runs.';
+    'only ticks in which the thread ran. Calls and time per routine: mode "timing" (it starts at a stop), then ' +
+    'profile_timings -> profile_tree. The debugger stays usable while a collection runs.';
 
   /// <summary>Default of <c>waitSeconds</c>: how long profile_run and
   /// profile_wait hold their answer.</summary>
@@ -136,13 +137,13 @@ function RunStateToJson(Session: TDebugSession; StopSnapshot: TJSONObject): TJSO
 implementation
 
 uses
-  ProfilerHost, CoverageCollector, CoverageReport, SamplingReport, ProfileStore, ProfileSessions, ProfileReference,
-  CountingProbeForms, McpJson, DdkTarget;
+  ProfilerHost, CoverageCollector, CoverageReport, SamplingReport, TimingReport, TimingProfiler, ProfileStore,
+  ProfileSessions, ProfileReference, CountingProbeForms, McpJson, DdkTarget;
 
 {$SCOPEDENUMS ON}
 type
   // The kind of session a query tool reads.
-  TQueryWants = (Any, Coverage, Sampling);
+  TQueryWants = (Any, Coverage, Sampling, Timing, Tree);
 {$SCOPEDENUMS OFF}
 
 const
@@ -162,6 +163,7 @@ const
   DEFAULT_FLAT_ROWS    = 50;
   DEFAULT_TREE_ROWS    = 30;
   DEFAULT_EDGE_ROWS    = 30;
+  DEFAULT_TIMING_ROWS  = 30;
   // What profile_run takes beside the fields of the collection.
   RUN_ARGUMENTS: array[0..19] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
     'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
@@ -389,6 +391,13 @@ begin
     Json.AddPair('cpuSamples', TJSONNumber.Create(Status.Sampling.RanSamples));
     Exit;
   end;
+  if Status.IsTiming then begin
+    Json.AddPair('routinesTimed', TJSONNumber.Create(Status.Timing.RoutinesTimed));
+    Json.AddPair('calls', TJSONNumber.Create(Status.Timing.Leaves));
+    if Status.Timing.Waiting <> '' then
+      Json.AddPair('waiting', Status.Timing.Waiting);
+    Exit;
+  end;
   Json.AddPair('probes', TJSONNumber.Create(Collection.Probes));
   Json.AddPair('hits', TJSONNumber.Create(Collection.Hits));
   if Collection.HasTotals then
@@ -419,6 +428,59 @@ begin
   Json.AddPair('stops', TJSONNumber.Create(Status.Collection.Stops));
 end;
 
+// The counters of a timing collection: the runtime, the sites, what the runtime
+// could not record.
+procedure AddTimingFacts(Json: TJSONObject; const Status: TProfilerStatus);
+begin
+  var T := Status.Timing;
+  Json.AddPair('scope', Status.Collection.ScopeBasis);
+  Json.AddPair('database', Status.Session.DatabasePath);
+  Json.AddPair('runtimeLoaded', TJSONBool.Create(T.RuntimeLoaded));
+  if T.RuntimeLoaded then begin
+    Json.AddPair('runtime', T.RuntimePath);
+    Json.AddPair('arenaKB', TJSONNumber.Create(T.ArenaBytes div 1024));
+    Json.AddPair('loadMs', Rounded(T.LoadMs));
+  end;
+  Json.AddPair('routinesNotTimed', TJSONNumber.Create(T.RoutinesNotTimed));
+  if T.ReturnReplaced > 0 then
+    Json.AddPair('returnAddressReplaced', TJSONNumber.Create(T.ReturnReplaced));
+  var Forms := TJSONObject.Create;
+  Forms.AddPair('jump', TJSONNumber.Create(T.Forms[cfJump]));
+  Forms.AddPair('callForm', TJSONNumber.Create(T.Forms[cfCallForm]));
+  Forms.AddPair('refused', TJSONNumber.Create(T.SitesRefused));
+  Json.AddPair('sites', Forms);
+  Json.AddPair('threads', TJSONNumber.Create(T.Threads));
+  Json.AddPair('enters', TJSONNumber.Create(T.Enters));
+  Json.AddPair('exceptionLeaves', TJSONNumber.Create(T.ExceptionLeaves));
+  Json.AddPair('nodes', TJSONNumber.Create(T.Nodes));
+  var Dropped := TJSONObject.Create;
+  Dropped.AddPair('noThreadSlot', TJSONNumber.Create(T.DroppedNoThread));
+  Dropped.AddPair('noNode', TJSONNumber.Create(T.DroppedNoNode));
+  Dropped.AddPair('tooDeep', TJSONNumber.Create(T.DroppedDepth));
+  Dropped.AddPair('reentries', TJSONNumber.Create(T.Reentries));
+  Dropped.AddPair('exitsWithoutFrame', TJSONNumber.Create(T.UnmatchedLeaves));
+  Json.AddPair('notRecorded', Dropped);
+  if T.TicksPerUs > 0 then
+    Json.AddPair('ticksPerUs', Rounded(T.TicksPerUs));
+  Json.AddPair('stops', TJSONNumber.Create(Status.Collection.Stops));
+  var Modules := TJSONArray.Create;
+  for var Module in Status.Collection.Modules do begin
+    if (Module.Probes = 0) and not (Module.State in [TCollectedModuleState.Waiting,
+         TCollectedModuleState.Refused]) then
+      Continue;
+    var Item := TJSONObject.Create;
+    Item.AddPair('name', Module.Name);
+    Item.AddPair('state', TCoverageCollector.ModuleStateName(Module.State));
+    Item.AddPair('routinesInScope', TJSONNumber.Create(Module.RecordsInScope));
+    Item.AddPair('routinesTimed', TJSONNumber.Create(Module.Probes));
+    Item.AddPair('ms', Rounded(Module.Milliseconds));
+    if Module.Note <> '' then
+      Item.AddPair('note', Module.Note);
+    Modules.Add(Item);
+  end;
+  Json.AddPair('modules', Modules);
+end;
+
 function StatusToJson(Session: TDebugSession): TJSONObject;
 begin
   Result := TJSONObject.Create;
@@ -437,6 +499,10 @@ begin
   Result.AddPair('armedAtLaunch', TJSONBool.Create(Status.StartedAtLaunch));
   if Status.IsSampling then begin
     AddSamplingFacts(Result, Status);
+    Exit;
+  end;
+  if Status.IsTiming then begin
+    AddTimingFacts(Result, Status);
     Exit;
   end;
   Result.AddPair('exactCounts', TJSONBool.Create(Collection.ExactCounts));
@@ -514,12 +580,14 @@ begin
     Next := 'coverage_summary, coverage_uncovered and profile_report read the results';
     if Status.IsSampling then
       Next := 'profile_hotspots, profile_tree and profile_report read the results';
+    if Status.IsTiming then
+      Next := 'profile_timings, profile_tree and profile_report read the results';
   end;
   Result.AddPair('run', Run);
   Result.AddPair('debuggee', McpJson.StateName(Session.State));
   if Status.HasCollection then begin
     AddCollectionFacts(Result, Session, Status);
-    if not Status.IsSampling then
+    if not (Status.IsSampling or Status.IsTiming) then
       Result.AddPair('pending', TJSONNumber.Create(Status.Collection.Pending));
   end;
   if (Run = 'stopped') and (StopSnapshot <> nil) then
@@ -648,12 +716,22 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
       Exit(ErrorReply(Error));
     try
       var Sampled := IsSamplingSession(Store);
+      var Timed := IsTimingSession(Store);
       if (Wants = TQueryWants.Coverage) and Sampled then
         Exit(ErrorReply(Format('Session %s is a sampling session: profile_hotspots, profile_tree, profile_threads ' +
           'and profile_report read it.', [Info.Id])));
+      if (Wants in [TQueryWants.Coverage, TQueryWants.Sampling]) and Timed then
+        Exit(ErrorReply(Format('Session %s is a timing session: profile_timings, profile_tree and profile_report ' +
+          'read it.', [Info.Id])));
       if (Wants = TQueryWants.Sampling) and not Sampled then
         Exit(ErrorReply(Format('Session %s is a %s session, not a sampling one (profile_run with mode "sampling" ' +
           'makes one): coverage_summary and profile_report read it.', [Info.Id, Info.Mode])));
+      if (Wants = TQueryWants.Timing) and not Timed then
+        Exit(ErrorReply(Format('Session %s is a %s session, not a timing one (profile_run with mode "timing" ' +
+          'makes one).', [Info.Id, Info.Mode])));
+      if (Wants = TQueryWants.Tree) and not (Sampled or Timed) then
+        Exit(ErrorReply(Format('Session %s is a %s session: profile_tree reads sampling and timing sessions.',
+          [Info.Id, Info.Mode])));
       Result := TextReply(Render(Store, Info, Session.Profiler.SessionState(Info, Store)));
     finally
       Store.Free;
@@ -900,6 +978,9 @@ begin
       Exit(Query(TQueryWants.Any,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
+          if IsTimingSession(Store) then
+            raise ECoverageReportError.Create('A timing session holds time per routine, not per line (line-level ' +
+              'time is not available yet): profile_timings and profile_tree read it.');
           if IsSamplingSession(Store) then
             Result := SamplingAnnotateText(Store, Info, State, Options)
           else
@@ -913,9 +994,26 @@ begin
         begin
           if IsSamplingSession(Store) then
             Result := SamplingReportText(Store, Info, State)
+          else if IsTimingSession(Store) then
+            Result := TimingReportText(Store, Info, State)
           else
             Result := ProfileReportText(Store, Info, State);
         end));
+
+    if Name = 'profile_timings' then begin
+      var Options := Default(TTimingTableOptions);
+      if not TryParseTimingSort(ArgStr('sort'), Options.Sort) then
+        Exit(ErrorReply(Format('sort must be total, self, calls, avg or max (got "%s").', [ArgStr('sort')])));
+      if ArgBool('bySelf') then
+        Options.Sort := TTimingSort.Self_;
+      Options.Top    := ArgInt('top', DEFAULT_TIMING_ROWS);
+      Options.Filter := ArgStr('filter');
+      Exit(Query(TQueryWants.Timing,
+        function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
+        begin
+          Result := TimingTableText(Store, Info, State, Options);
+        end));
+    end;
 
     if Name = 'profile_hotspots' then
       Exit(Hotspots((Args = nil) or Args.GetValue<Boolean>('exclusive', True), DEFAULT_HOTSPOT_ROWS));
@@ -932,10 +1030,13 @@ begin
     if Name = 'profile_tree' then begin
       var NodeId: Int64 := ArgInt('nodeId', 0);
       var Top := ArgInt('top', DEFAULT_TREE_ROWS);
-      Exit(Query(TQueryWants.Sampling,
+      Exit(Query(TQueryWants.Tree,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
-          Result := SamplingTreeText(Store, Info, State, NodeId, Top);
+          if IsTimingSession(Store) then
+            Result := TimingTreeText(Store, Info, State, NodeId, Top)
+          else
+            Result := SamplingTreeText(Store, Info, State, NodeId, Top);
         end));
     end;
 
