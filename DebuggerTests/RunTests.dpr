@@ -101,6 +101,11 @@ uses
   CoverageCollectorTests in 'CoverageCollectorTests.pas',
   SampleWalk      in '..\DebuggerCore\SampleWalk.pas',
   SampleWalkTests in 'SampleWalkTests.pas',
+  SamplingSupport in '..\DebuggerCore\SamplingSupport.pas',
+  SamplingProfiler in '..\DebuggerCore\SamplingProfiler.pas',
+  SamplingReport  in '..\DebuggerCore\SamplingReport.pas',
+  SamplingTests   in 'SamplingTests.pas',
+  StepDetachTests in 'StepDetachTests.pas',
   X86CallStackTests in 'X86CallStackTests.pas',
   CheckExceptionTrace in 'CheckExceptionTrace.pas';
 

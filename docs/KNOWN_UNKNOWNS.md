@@ -2080,14 +2080,6 @@ Recorded 2026-11-29 with the fixes to the hold.
   flight while a condition calls a function loses its landing. Older than the
   hold; a step's run past a `rep` ending inside the call ends there with it.
 
-## A clean detach while a step runs may leave the stepping thread's trap flag — OPEN
-
-Read from the code (2026-11-29, while fixing the detach at a pause stop), not
-reproduced: `ThawStepFrozenThreads` only zeroes `FStepTid`, so a clean detach
-while a step is running (not stopped) never clears the stepping thread's trap
-flag. If its single step is raised after the detach drain has finished, the
-detached program dies of an unhandled single-step exception.
-
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:

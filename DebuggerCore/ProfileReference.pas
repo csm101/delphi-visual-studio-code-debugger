@@ -130,6 +130,17 @@ type
     StoreMs: Double;
   end;
 
+/// <summary>The code map of a binary on disk, without the routine analysis:
+/// what names an address of a module that is no longer mapped, or whose
+/// session code map is not ready.</summary>
+/// <param name="Path">An executable, DLL or package.</param>
+/// <param name="Resolver">Resolves its source files; may be nil.</param>
+/// <param name="Formats">The debug-information formats loaded, e.g. <c>td32+map</c>.</param>
+/// <param name="WhyNot">Why there is no map.</param>
+/// <returns>The map (the caller owns it), or nil.</returns>
+function CodeMapOfFile(const Path: string; const Resolver: TCodeMapPathResolver; out Formats: string;
+  out WhyNot: string): TModuleCodeMap;
+
 /// <summary>Reads every binary of a reference and adds what is in its scope
 /// to a store.</summary>
 /// <param name="Store">The session's store, open for writing.</param>
@@ -313,6 +324,42 @@ begin
   except
     Result.Free;
     raise;
+  end;
+end;
+
+function CodeMapOfFile(const Path: string; const Resolver: TCodeMapPathResolver; out Formats: string;
+  out WhyNot: string): TModuleCodeMap;
+begin
+  Result := nil;
+  Formats := '';
+  WhyNot := '';
+  if not FileExists(Path) then begin
+    WhyNot := 'the file is not there';
+    Exit;
+  end;
+  try
+    var Image := TPeImageFile.Create(Path);
+    try
+      var Providers := LoadProviders(Path, Image.SizeOfImage, Formats);
+      var LineProvider: ILineRecordProvider;
+      var RoutineProvider: IRoutineRangeProvider;
+      if not TModuleCodeMap.PickProviders(Providers, LineProvider, RoutineProvider) then begin
+        WhyNot := 'its debug information has no line records with routine ranges';
+        Exit;
+      end;
+      var Second: IRoutineRangeProvider := nil;
+      if not Image.Is64 then
+        Second := TModuleCodeMap.PickSecondRoutineProvider(Providers, RoutineProvider);
+      Result := TModuleCodeMap.Build(ExtractFileName(Path), LineProvider, RoutineProvider, 0, Image.SizeOfImage,
+        Resolver, Second);
+    finally
+      Image.Free;
+    end;
+  except
+    on E: Exception do begin
+      FreeAndNil(Result);
+      WhyNot := E.ClassName + ': ' + E.Message;
+    end;
   end;
 end;
 

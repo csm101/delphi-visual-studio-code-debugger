@@ -850,9 +850,11 @@ coverage with exact hit counts (counting probes, the `$CC`-entered form for
 `exactCounts`, one-shots as the fallback), through the same MCP tools.
 A detach right after pausing a busy program could kill it (a thread's
 single step still on its way was forgotten by the hold's owner check): fixed,
-0 failures in 3 600 attempts under load against 5 in 360 before. Suite on
-the branch: 1786 found / 1782 pass / 0 fail / 4 ignored. Next: increment 13,
-sampling. The release with coverage and the debugger fixes (0.10.0) waits
+0 failures in 3 600 attempts under load against 5 in 360 before. Increment 13
+is done: a sampling profiler over MCP (`profile_hotspots`, `profile_tree`,
+callers, callees, threads; CPU and wall samples; per-line samples), 76 tools.
+Suite on the branch: 1795 found / 1791 pass / 0 fail / 4 ignored. Next:
+increment 14, routine-level timing with a runtime DLL in the target. The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline
 (owner, 2026-11-28).
 

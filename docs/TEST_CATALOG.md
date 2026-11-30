@@ -4530,6 +4530,83 @@ Counts (stage 2):
       `CovReadsTwice`, `probeForms`); `exactCounts` is accepted and `level` is
       the field refused by name.
 
+## AU. A detach while a step runs; the sampling profiler (PROFILER_COVERAGE_PLAN.md increment 13)
+
+`DebuggerTests\StepDetachTests.pas` (`TStepDetachTests`), `DebuggerTests\SamplingTests.pas`
+(`TSamplingTests`, through `TDebugSession` alone) and `DebuggerTests\McpE2ETests.pas`
+(`TMcpSamplingTests`, through the MCP server). Fixture `SamplingSample.dpr` with
+`SamplingPkg.bpl` (`build_sampling_fixture.bat`, called by `build_target.bat`), both
+bitnesses; its switches are listed at the top of the source. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling profiler" and "Modules, the process, the
+detach". Every figure a sampling test checks is a ratio or a bound that holds under
+eight suite workers, never an absolute count; each rule a sampling test pins has its
+negative control INSIDE the test (a seam of `SamplingSeamsForTests` takes the rule
+away and the same check must fail).
+
+The detach:
+
+- [x] **A detach while a step over single-steps a long line** (`Detach_WhileAStepOverSingleStepsALongLine_TheProgramEndsNormally`,
+      `-steploop`, attached with killOnDetach false, with and without the
+      stepping thread held suspended by the test as another party of the program
+      would: the program ends with code 0) [trap flag left alone at the detach:
+      both held runs end with "External exception 80000004", exit code 1, both
+      bitnesses; the plain runs pass -- the single step is in the queue when
+      the drain reads it, so the "awaited" half is guarded, not proven].
+- [x] **A detach while a step over runs through a long callee** (`Detach_WhileAStepOverRunsThroughALongCallee_TheProgramEndsNormally`,
+      `-stepcallee`: no trap flag is armed during the callee; the step's
+      one-shot goes back with every other byte).
+
+The sampler (`TSamplingTests`, both bitnesses):
+
+- [x] **Two busy routines in a known ratio** (`TwoBusyRoutines_TheirExclusiveSamples_StandAsTheirWork`,
+      `-ratio 1500`: `BusyThree` / `BusyOne` exclusive samples in 2.1..3.9, i.e.
+      3 within 30 %; `RunRatio` inclusive at least their sum). No seam takes the
+      rule (the leaf is the routine of the program counter) away.
+- [x] **A spinning thread** (`SpinningThread_HasCpuSamples_ForNearlyAllItsSamples`,
+      `-spin 1500`: `SpinWorker` excl_cpu at least 75 % of excl; the main thread,
+      blocked on it, at most 5 % cpu) [every thread taken as waiting: 0 % cpu].
+- [x] **Blocked and suspended threads** (`BlockedAndSuspendedThreads_HaveWallSamples_AndNoCpuSamples`,
+      `-blocked 1500`, collected with `profile_start` from the stop at
+      `SS_BLOCKED_READY`: the thread in `WaitForSingleObject` and the thread the
+      program keeps suspended in its own loop each have at least 200 samples
+      and at most 5 % cpu; the spinner beside them at least 75 %; the waiting
+      thread's samples stand in wait frames) [every thread taken as running:
+      the suspended thread has cpu samples].
+- [x] **No samples during a stop** (`NoSamples_WhileTheProgramIsStopped`,
+      `-stopline`: at most 8 samples while stopped 600 ms at `SS_STOP_HERE`)
+      [the engine's busy state ignored: more than 32].
+- [x] **A thread and a package that come and go; a package frame is named**
+      (`ThreadsAndAPackage_ThatComeAndGo_AreSampled_AndThePackageFrameIsNamed`,
+      `-comego`: `SamplingPkgUnit.PkgSpin` at least 50 exclusive samples over
+      three loads, one routine row; at least 2 of the 3 short-lived threads
+      sampled in `ThreadSpin`) [no frame named from the file once its module is
+      gone, nor before: 0].
+- [x] **Frames through counting-probe trampolines** (`SamplesInCountingProbeTrampolines_AreMappedBackToTheirSites`,
+      `-ratio` with a counting probe on every line of the executable, sampled
+      from the entry stop: at most 2 % of the samples in code of no module,
+      `BusyThree` named) [no mapper: at least 5 %].
+
+Through the MCP server:
+
+- [x] **Every query tool on a sampling session** (`ProfileRun_Sampling_EveryQueryToolAnswersFromTheSession`,
+      both bitnesses: `profile_run` with `mode: "sampling"` ends with exit code
+      0 and samples; `profile_hotspots` orders `BusyThree` above `BusyOne`,
+      excl_cpu 3 to 1 within 30 %; `profile_flat` has `RunRatio`;
+      `profile_tree` roots expand; `profile_callers` / `profile_callees` give
+      `RunRatio` and the two routines, an unknown routine is refused;
+      `profile_threads`; `profile_annotate_source` puts exclusive samples on the
+      body line of `BusyThree`; `profile_report`; `profile_status`;
+      `coverage_summary` on the session says which tools read it).
+- [x] **The tool list** (`ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow`):
+      76 tools, the six sampling ones, 16 247 characters for the profiler tools
+      and the `profile` properties (budget 16 800), 2 026 of instructions
+      (budget 2 100).
+- [x] Refusals (`RefusedRequests_SayWhy_AndStartNothing`,
+      `ProfileRunAndWait_RefusedRequests_SayWhy`,
+      `Session_RefusesAProfileItCannotCollect_BeforeAnythingStarts`):
+      `instrumenting` is the mode not built yet; a sampling collection refuses
+      include; `intervalMs` out of 1..1000, or on a coverage collection.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

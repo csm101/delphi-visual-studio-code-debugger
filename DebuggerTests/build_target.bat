@@ -253,7 +253,15 @@ rem 32-bit one is compared with), by its own script so that it can be rebuilt
 rem alone; separate target for the usual reason.
 call "%~dp0build_frameless_fixture.bat"
 set FRAMELESS_ERR=%errorlevel%
+rem Sampling-profiler fixture: two busy routines in a known ratio, a spinning
+rem thread, a blocked one and one the program suspends, a stop line, a thread
+rem and a package that come and go, and a step a detach interrupts. Both
+rem bitnesses, with its package, by its own script; separate target for the
+rem usual reason.
+call "%~dp0build_sampling_fixture.bat"
+set SAMPLING_ERR=%errorlevel%
 if not "%TT_ERR%"=="0" exit /b %TT_ERR%
+if not "%SAMPLING_ERR%"=="0" exit /b %SAMPLING_ERR%
 if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
 if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
 if not "%FRAMELESS_ERR%"=="0" exit /b %FRAMELESS_ERR%

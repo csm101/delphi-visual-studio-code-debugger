@@ -1,0 +1,15 @@
+﻿package SamplingPkg;
+
+// The runtime package SamplingSample.exe loads and unloads with -comego (see
+// SamplingSample.dpr): a module that comes and goes while a sampling
+// collection runs, with a routine samples land in.
+
+{$RUNONLY}
+
+requires
+  rtl;
+
+contains
+  SamplingPkgUnit in 'SamplingPkgUnit.pas';
+
+end.

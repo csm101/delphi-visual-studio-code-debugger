@@ -289,7 +289,7 @@ begin
   Check(Refusal.Contains('nokind:zzz') and Refusal.Contains('class:'), 'a malformed scope was refused with: ' + Refusal);
 
   Profile := Default(TProfileSpec);
-  Profile.Mode := 'sampling';
+  Profile.Mode := 'instrumenting';
   Refusal := LaunchRefusal(Profile);
   Check(Refusal.Contains('not available yet') and Refusal.Contains('coverage'), 'a mode that is not built was ' +
     'refused with: ' + Refusal);

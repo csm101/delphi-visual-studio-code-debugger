@@ -1360,6 +1360,9 @@ begin
   // For a detach request the caller must have attached with KillOnDetach=False,
   // so the engine's Terminate performs a clean DebugActiveProcessStop.
   FRunDeadline := 0;
+  // A sampler stops before the engine lets the process go.
+  if FProfiler.Active then
+    FProfiler.EngineGoing;
   FDebugger.Terminate;
   KeepLineProbeResults;
   FDebugger := nil;
@@ -1371,6 +1374,9 @@ end;
 procedure TDebugSession.Terminate;
 begin
   FRunDeadline := 0;
+  // A sampler stops, and names its frames, while the process still answers.
+  if FProfiler.Active and (FDebugger <> nil) then
+    FProfiler.EngineGoing;
   if FDebugger <> nil then
     FDebugger.Terminate;
   KeepLineProbeResults;
@@ -3554,6 +3560,10 @@ end;
 
 procedure TDebugSession.HandleDllUnloaded(const Name: string; Base: UInt64);
 begin
+  // A sampling collection names the module's frames while its code map and
+  // export table are still there.
+  if FProfiler.Active then
+    FProfiler.ModuleUnloading(Name, Base);
   // Keyed by address, so it must not survive the unload: the loader maps a
   // module, unmaps it and maps it (or another) again at the same address.
   FCodeAnalysis.ModuleUnloaded(Base);

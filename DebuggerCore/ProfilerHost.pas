@@ -32,11 +32,13 @@ interface
 uses
   System.SysUtils,
   DebugSessionTypes, ProfileScope, ProfileStore, ProfileSessions, ProfileReference, CoverageCollector,
-  SourceTreeIndex;
+  SamplingProfiler, SourceTreeIndex;
 
 const
   /// <summary>The <c>mode</c> of a coverage collection, as a front end spells it.</summary>
   PROFILE_SPEC_COVERAGE = 'coverage';
+  /// <summary>The <c>mode</c> of a sampling collection, as a front end spells it.</summary>
+  PROFILE_SPEC_SAMPLING = 'sampling';
   /// <summary>Written into the schema tables of every session this build creates.</summary>
   PROFILER_TOOL_VERSION = 'DelphiWin64Debugger';
 
@@ -68,8 +70,14 @@ type
     /// <summary>Armed with the launch or attach, before the first instruction;
     /// False for a collection started on the live session.</summary>
     StartedAtLaunch: Boolean;
-    /// <summary>Where the collection and its modules stand.</summary>
+    /// <summary>Where the collection and its modules stand. For a sampling
+    /// collection, the fields every collection has (state, how it ended, the
+    /// error, stops, the run, the exit code).</summary>
     Collection: TCollectionStatus;
+    /// <summary>A sampling collection: <c>Sampling</c> holds its counters.</summary>
+    IsSampling: Boolean;
+    /// <summary>The counters of a sampling collection.</summary>
+    Sampling: TSamplingStatus;
   end;
 
   /// <summary>A reference to read into a stored session: the built binaries
@@ -118,6 +126,7 @@ type
     FHasFacts:   Boolean;
     FActive:     Boolean;
     FCollector:  TCoverageCollector;
+    FSampler:    TSamplingProfiler;
     FSession:    TProfileSessionInfo;
     FMode:       string;
     FAtLaunch:   Boolean;
@@ -128,6 +137,9 @@ type
     function  SpecJson(const Spec: TProfileSpec; Scope: TProfileScope): string;
     procedure EndCollection(How: TCollectionEnd; ExitCode: Integer; const Detail: string);
     function  OpenSessionOfTheRun(const Spec: TProfileSpec; out Store: TProfileStore; out Error: string): Boolean;
+    function  StartSampling(const Spec: TProfileSpec; AtLaunch: Boolean; out Error: string): Boolean;
+    function  HasFinished: Boolean;
+    function  LiveState: TCollectionState;
     function  ReferenceIntoStore(Store: TProfileStore; const Binaries, Include, Exclude: TArray<string>;
       const SourceRoot: string; const Resolver: TSourceTreeIndex; out Reports: TArray<TReferenceBinaryReport>;
       out Error: string): Boolean;
@@ -199,6 +211,14 @@ type
     procedure ModuleLoaded(const ModuleName: string; Base: UInt64);
     /// <summary>A module the loader had to move reached its entry point.</summary>
     procedure ModuleRelocated;
+    /// <summary>A module is about to be unmapped; its debug information and
+    /// code map are still there.</summary>
+    /// <param name="ModuleName">The module.</param>
+    /// <param name="Base">The address it is mapped at.</param>
+    procedure ModuleUnloading(const ModuleName: string; Base: UInt64);
+    /// <summary>The engine is about to detach or end the program, while it
+    /// still answers: a sampler stops taking samples.</summary>
+    procedure EngineGoing;
     /// <summary>A module was unmapped, and the session has dropped it from its
     /// module list.</summary>
     /// <param name="ModuleName">The module.</param>
@@ -299,6 +319,7 @@ destructor TProfilerHost.Destroy;
 begin
   FActive := False;
   FCollector.Free;   // ends a collection that is still going
+  FSampler.Free;
   if (FSources <> nil) and (FEnv.Analysis <> nil) then
     FEnv.Analysis.PathResolver := nil;
   FSources.Free;
@@ -355,13 +376,40 @@ class function TProfilerHost.ValidateSpec(const Spec: TProfileSpec; const Source
 begin
   Error := '';
   var Mode := Spec.Mode.Trim.ToLower;
-  if (Mode = 'sampling') or (Mode = 'instrumenting') then begin
-    Error := Format('profile mode "%s" is not available yet; the one mode this version collects is "%s".',
-      [Mode, PROFILE_SPEC_COVERAGE]);
+  if Mode = 'instrumenting' then begin
+    Error := Format('profile mode "%s" is not available yet; this version collects "%s" and "%s".',
+      [Mode, PROFILE_SPEC_COVERAGE, PROFILE_SPEC_SAMPLING]);
     Exit(False);
   end;
-  if Mode <> PROFILE_SPEC_COVERAGE then begin
-    Error := Format('unknown profile mode "%s"; use "%s".', [Spec.Mode, PROFILE_SPEC_COVERAGE]);
+  if (Mode <> PROFILE_SPEC_COVERAGE) and (Mode <> PROFILE_SPEC_SAMPLING) then begin
+    Error := Format('unknown profile mode "%s"; use "%s" or "%s".', [Spec.Mode, PROFILE_SPEC_COVERAGE,
+      PROFILE_SPEC_SAMPLING]);
+    Exit(False);
+  end;
+  if Mode = PROFILE_SPEC_SAMPLING then begin
+    // A sampling collection samples every thread of the process; what a
+    // coverage collection is told about lines does not apply to it.
+    var Refused := '';
+    if Length(Spec.Include) + Length(Spec.Exclude) > 0 then
+      Refused := 'include / exclude (sampling measures the whole process; the query tools take a filter)'
+    else if Spec.AppendTo.Trim <> '' then
+      Refused := 'appendTo (a sampling session holds one run)'
+    else if Length(Spec.Reference) > 0 then
+      Refused := 'reference (a coverage field)'
+    else if Spec.ExactCounts then
+      Refused := 'exactCounts (a coverage field)';
+    if Refused <> '' then begin
+      Error := 'A sampling collection does not take ' + Refused + '.';
+      Exit(False);
+    end;
+    if (Spec.IntervalMs < 0) or (Spec.IntervalMs > SAMPLING_MAX_INTERVAL_MS) then begin
+      Error := Format('intervalMs must be in 1..%d (0 or absent: %d ms).', [SAMPLING_MAX_INTERVAL_MS,
+        SAMPLING_DEFAULT_INTERVAL_MS]);
+      Exit(False);
+    end;
+  end
+  else if Spec.IntervalMs <> 0 then begin
+    Error := 'intervalMs is a field of a sampling collection ("mode": "sampling").';
     Exit(False);
   end;
   var Options := Default(TProfileScopeOptions);
@@ -393,6 +441,9 @@ end;
 class function TProfilerHost.AttachRefusal(const Spec: TProfileSpec; Attached, KillOnDetach: Boolean): string;
 begin
   Result := '';
+  // A sampler writes nothing into the program.
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then
+    Exit;
   if (not Attached) or KillOnDetach or Spec.AcceptBreakpointBytesLeftBehind then
     Exit;
   Result := 'Coverage is refused in a process attached to with killOnDetach false: the collection writes a ' +
@@ -414,11 +465,21 @@ function TProfilerHost.SpecJson(const Spec: TProfileSpec; Scope: TProfileScope):
 begin
   var Json := TJSONObject.Create;
   try
-    Json.AddPair('mode', PROFILE_SPEC_COVERAGE);
-    Json.AddPair('stage', 'counting probes: how often each line ran; a one-shot ("1+") where no counting form fits');
-    Json.AddPair('exactCounts', TJSONBool.Create(Spec.ExactCounts));
-    Json.AddPair('include', TextArray(Spec.Include));
-    Json.AddPair('exclude', TextArray(Spec.Exclude));
+    if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then begin
+      Json.AddPair('mode', PROFILE_SPEC_SAMPLING);
+      var Interval := Spec.IntervalMs;
+      if Interval <= 0 then
+        Interval := SAMPLING_DEFAULT_INTERVAL_MS;
+      Json.AddPair('intervalMs', TJSONNumber.Create(Interval));
+      Json.AddPair('cycleThresholdUs', TJSONNumber.Create(SAMPLING_CYCLE_THRESHOLD_US));
+    end else begin
+      Json.AddPair('mode', PROFILE_SPEC_COVERAGE);
+      Json.AddPair('stage', 'counting probes: how often each line ran; a one-shot ("1+") where no counting form ' +
+        'fits');
+      Json.AddPair('exactCounts', TJSONBool.Create(Spec.ExactCounts));
+      Json.AddPair('include', TextArray(Spec.Include));
+      Json.AddPair('exclude', TextArray(Spec.Exclude));
+    end;
     Json.AddPair('sourceRoot', Scope.SourceRoot);
     Json.AddPair('name', Spec.Name);
     Json.AddPair('program', FFacts.ProgramPath);
@@ -458,6 +519,9 @@ begin
     FEnv.Analysis.PathResolver := FSources.Resolve;
   end;
 
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then
+    Exit(StartSampling(Spec, AtLaunch, Error));
+
   // The session of the run -- created, or an existing one this run is added
   // to -- with the reference read into it when the request names one. The
   // finished collection of this debug session, if any, is replaced only once
@@ -479,6 +543,7 @@ begin
     Exit(False);
   end;
   FreeAndNil(FCollector);
+  FreeAndNil(FSampler);
   FMode := PROFILE_SPEC_COVERAGE;
 
   var Run := Default(TStoreRunInfo);
@@ -497,12 +562,54 @@ begin
   Result  := True;
 end;
 
+// A sampling collection: a session of its own (sampling sessions take no
+// appendTo), the sampler, and the finished collection of this debug session
+// replaced only once that has worked.
+function TProfilerHost.StartSampling(const Spec: TProfileSpec; AtLaunch: Boolean; out Error: string): Boolean;
+begin
+  var PreviousSession := FSession;
+  var PreviousAtLaunch := FAtLaunch;
+  FAtLaunch := AtLaunch;
+  var Store: TProfileStore;
+  if not OpenSessionOfTheRun(Spec, Store, Error) then begin
+    FSession  := PreviousSession;
+    FAtLaunch := PreviousAtLaunch;
+    Exit(False);
+  end;
+  FreeAndNil(FCollector);
+  FreeAndNil(FSampler);
+  FMode := PROFILE_SPEC_SAMPLING;
+  var Run := Default(TStoreRunInfo);
+  Run.ProgramPath := FFacts.ProgramPath;
+  Run.Arguments   := FFacts.Arguments;
+  FSampler := TSamplingProfiler.Create(FEnv, Store, Run, Spec.IntervalMs, Spec.StartPaused);
+  if not FSampler.Start(Error) then
+    Exit(False);
+  FActive := True;
+  Result := True;
+end;
+
+function TProfilerHost.HasFinished: Boolean;
+begin
+  Result := (FCollector <> nil) or (FSampler <> nil);
+end;
+
+function TProfilerHost.LiveState: TCollectionState;
+begin
+  if FSampler <> nil then
+    Exit(FSampler.State);
+  Result := FCollector.State;
+end;
+
 function TProfilerHost.OpenSessionOfTheRun(const Spec: TProfileSpec; out Store: TProfileStore;
   out Error: string): Boolean;
 begin
   Store := nil;
   Error := '';
   var Created := False;
+  var StoreMode := PROFILE_MODE_COVERAGE;
+  if SameText(Spec.Mode.Trim, PROFILE_SPEC_SAMPLING) then
+    StoreMode := PROFILE_MODE_SAMPLING;
   try
     if Spec.AppendTo.Trim <> '' then begin
       var Existing: TProfileSessionInfo;
@@ -522,7 +629,7 @@ begin
     end else begin
       var Scope := TProfileScope.Create(ScopeOptions(Spec, nil));
       try
-        FSession := Registry.CreateSession(Spec.Name.Trim, FFacts.ProgramPath, PROFILE_MODE_COVERAGE,
+        FSession := Registry.CreateSession(Spec.Name.Trim, FFacts.ProgramPath, StoreMode,
           SpecJson(Spec, Scope), PROFILER_TOOL_VERSION);
       finally
         Scope.Free;
@@ -597,7 +704,10 @@ begin
   if not FActive then
     Exit;
   FActive := False;
-  FCollector.Finish(How, ExitCode, Detail);
+  if FSampler <> nil then
+    FSampler.Finish(How, ExitCode, Detail)
+  else
+    FCollector.Finish(How, ExitCode, Detail);
 end;
 
 function TProfilerHost.Stop(out Error: string): Boolean;
@@ -605,9 +715,9 @@ begin
   Error := '';
   if not FActive then begin
     Error := 'No collection is running in this debug session.';
-    if FCollector <> nil then
+    if HasFinished then
       Error := Error + Format(' The last one (session %s) has ended: %s.',
-        [FSession.Id, TCoverageCollector.EndText(FCollector.Status.EndedBy)]);
+        [FSession.Id, TCoverageCollector.EndText(Status.Collection.EndedBy)]);
     Exit(False);
   end;
   EndCollection(TCollectionEnd.Stopped, 0, '');
@@ -622,19 +732,31 @@ end;
 function TProfilerHost.Pause(out Error: string): Boolean;
 begin
   Error := 'No collection is running in this debug session.';
-  Result := FActive and FCollector.Pause(Error);
+  if not FActive then
+    Exit(False);
+  if FSampler <> nil then
+    Exit(FSampler.Pause(Error));
+  Result := FCollector.Pause(Error);
 end;
 
 function TProfilerHost.Resume(out Error: string): Boolean;
 begin
   Error := 'No collection is running in this debug session.';
-  Result := FActive and FCollector.Resume(Error);
+  if not FActive then
+    Exit(False);
+  if FSampler <> nil then
+    Exit(FSampler.Resume(Error));
+  Result := FCollector.Resume(Error);
 end;
 
 function TProfilerHost.Clear(out Error: string): Boolean;
 begin
   Error := 'No collection is running in this debug session.';
-  Result := FActive and FCollector.Clear(Error);
+  if not FActive then
+    Exit(False);
+  if FSampler <> nil then
+    Exit(FSampler.Clear(Error));
+  Result := FCollector.Clear(Error);
 end;
 
 function TProfilerHost.Snapshot(out NewlyRan: Int64; out Error: string): Boolean;
@@ -645,19 +767,28 @@ begin
   if not FActive then
     Exit(False);
   Error := '';
-  NewlyRan := FCollector.Snapshot(True);
+  if FSampler <> nil then
+    NewlyRan := FSampler.Snapshot(True)
+  else
+    NewlyRan := FCollector.Snapshot(True);
   Result := True;
 end;
 
 function TProfilerHost.Status: TProfilerStatus;
 begin
   Result := Default(TProfilerStatus);
-  Result.HasCollection := FCollector <> nil;
+  Result.HasCollection := HasFinished;
   if not Result.HasCollection then
     Exit;
   Result.Session         := FSession;
   Result.Mode            := FMode;
   Result.StartedAtLaunch := FAtLaunch;
+  if FSampler <> nil then begin
+    Result.Collection := FSampler.Status;
+    Result.IsSampling := True;
+    Result.Sampling   := FSampler.SamplingStatus;
+    Exit;
+  end;
   Result.Collection      := FCollector.Status;
 end;
 
@@ -665,6 +796,10 @@ procedure TProfilerHost.ModuleLoaded(const ModuleName: string; Base: UInt64);
 begin
   if not FActive then
     Exit;
+  if FSampler <> nil then begin
+    FSampler.ModuleLoaded(ModuleName, Base);
+    Exit;
+  end;
   FCollector.ModuleLoaded(ModuleName, Base);
   // The engine refused the process as a whole: the collection has failed.
   if not FCollector.IsLive then
@@ -673,25 +808,49 @@ end;
 
 procedure TProfilerHost.ModuleRelocated;
 begin
-  if FActive then
+  if FActive and (FCollector <> nil) then
     FCollector.ModuleRelocated;
+end;
+
+procedure TProfilerHost.ModuleUnloading(const ModuleName: string; Base: UInt64);
+begin
+  if FActive and (FSampler <> nil) then
+    FSampler.ModuleUnloading(ModuleName, Base);
+end;
+
+procedure TProfilerHost.EngineGoing;
+begin
+  if FActive and (FSampler <> nil) then
+    FSampler.EngineGoing;
 end;
 
 procedure TProfilerHost.ModuleUnloaded(const ModuleName: string; Base: UInt64);
 begin
-  if FActive then
+  if not FActive then
+    Exit;
+  if FSampler <> nil then
+    FSampler.ModuleUnloaded(ModuleName, Base)
+  else
     FCollector.ModuleUnloaded(ModuleName, Base);
 end;
 
 procedure TProfilerHost.Pump;
 begin
-  if FActive then
+  if not FActive then
+    Exit;
+  if FSampler <> nil then
+    FSampler.Tick
+  else
     FCollector.Tick;
 end;
 
 procedure TProfilerHost.StopReported;
 begin
-  if FActive then
+  if not FActive then
+    Exit;
+  if FSampler <> nil then
+    FSampler.StopReported
+  else
     FCollector.StopReported;
 end;
 
@@ -720,7 +879,7 @@ begin
   Info  := Default(TProfileSessionInfo);
   var Wanted := IdOrName.Trim;
   if Wanted = '' then begin
-    if FCollector <> nil then begin
+    if HasFinished then begin
       Info := FSession;
       Exit(True);
     end;
@@ -783,8 +942,12 @@ begin
     Exit;
   // A front end reads the database, never the collector: what the running
   // collection has recorded goes into it first.
-  if IsTheLiveSession(Info) then
-    FCollector.Snapshot;
+  if IsTheLiveSession(Info) then begin
+    if FSampler <> nil then
+      FSampler.Snapshot
+    else
+      FCollector.Snapshot;
+  end;
   try
     Result := TProfileStore.Open(Info.DatabasePath, True);
   except
@@ -799,7 +962,7 @@ begin
   // session reads what its database says, like any other (another server
   // process may be appending a run to it).
   if IsTheLiveSession(Info) then
-    Exit(TCoverageCollector.StateName(FCollector.State));
+    Exit(TCoverageCollector.StateName(LiveState));
   Result := StoredSessionState(Store);
 end;
 
@@ -901,8 +1064,12 @@ begin
   if Name = '' then
     Name := FormatDateTime('yyyymmdd"-"hhnnss', Now);
   // The copy holds what the running collection recorded up to now.
-  if IsTheLiveSession(Info) then
-    FCollector.Snapshot;
+  if IsTheLiveSession(Info) then begin
+    if FSampler <> nil then
+      FSampler.Snapshot
+    else
+      FCollector.Snapshot;
+  end;
   try
     Archive := Registry.Archive(Info.Id, Name);
     Result := True;
@@ -962,8 +1129,10 @@ begin
   try
     Registry.Delete(Info.Id);
     // The finished collection of this debug session described that session.
-    if (FCollector <> nil) and SameText(Info.Id, FSession.Id) then
+    if HasFinished and SameText(Info.Id, FSession.Id) then begin
       FreeAndNil(FCollector);
+      FreeAndNil(FSampler);
+    end;
     Result := True;
   except
     on E: Exception do begin

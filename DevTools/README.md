@@ -66,7 +66,7 @@ through the engine, the adapter or the MCP server (`BreakpointHitCost`,
 `DapSessionTiming`, `DataBpProbe`, `Disasm`, `ExcHandlerProbe`,
 `ExceptionStopProbe`, `LineProbeCost`, `LiveSessionProbe`, `LoaderTimingProbe`,
 `McpStdioProbe`,
-`PatchFeasibilityProbe`, `ProbeCostProbe`, `SampleWalkCost`, `SessionEndLockProbe`, `StepPerf`,
+`PatchFeasibilityProbe`, `ProbeCostProbe`, `SampleWalkCost`, `SamplingCost`, `SessionEndLockProbe`, `StepPerf`,
 `Win32SessionProbe`, `Wow64RegWriteProbe`, `Wow64StackProbe`) -- calls
 `SetErrorMode(GetErrorMode or SEM_FAILCRITICALERRORS or SEM_NOGPFAULTERRORBOX or
 SEM_NOOPENFILEERRORBOX)` as the first statement of its main block, and every
@@ -1785,6 +1785,22 @@ Measured on 2026-11-27 (16C/32T, Windows build 26300):
 | the same: runs = write calls / bytes covered / pages made private | 4 781 / 106.7 MB / 31 519 (123 MB) | 3 643 / 73.8 MB / 22 194 (87 MB) |
 | the same: time in the map / lookup of a hit address | 288 ms / 81 ns | 288 ms / 88 ns |
 | `RunTests.exe` (8.9 MB of code), `-synthetic 4`: 2 287 727 probes | armed in 215 ms with 142 write calls (0.09 µs a probe), taken away in 34 ms | |
+
+#### SamplingCost
+
+What the sampling profiler costs, and the evidence for its cycle-counter
+threshold (`DebuggerCore\SamplingProfiler.pas`; `DAP_DEBUGGER_ARCHITECTURE.md`,
+"Sampling profiler"). Set `DAP_LOG=0` first.
+
+```bat
+rem every thread captured at every tick: the histogram of cycle-counter moves
+rem (blocked threads 2-16 us, running ones 512-2048 us; the threshold is 50 us)
+DevTools\Win64\Debug\SamplingCost.exe -cycles DebuggerTests\TestTarget\Win64\Debug\SamplingSample.exe -blocked 1500
+
+rem wall time undebugged / debugged / debugged and sampled, median of 3, and the
+rem sampler's own figures (interval got, cost of a capture, sampler CPU)
+DevTools\Win64\Debug\SamplingCost.exe -run -n 3 DebuggerTests\TestTarget\Win32\Debug\SamplingSample.exe -spin 2000
+```
 
 #### SampleWalkCost
 

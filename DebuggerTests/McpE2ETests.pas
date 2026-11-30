@@ -281,7 +281,7 @@ type
     [Setup]    procedure Setup;
     [TearDown] procedure TearDown;
 
-    // The tool list carries the twenty tools, `profile` is on every launch and
+    // The tool list carries the twenty-six tools, `profile` is on every launch and
     // attach tool, `initialize` tells the workflows, and the text an agent pays
     // for at the start of every session stays within its budget.
     [Test] procedure ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow;
@@ -493,6 +493,19 @@ type
     [Test] procedure Archive_Rename_Delete_OfStoredSessions;
     // coverage_diff: the table, pinned, and what it refuses.
     [Test] procedure CoverageDiff_ListsWhatRanInOneSessionOnly;
+  end;
+
+  // The sampling profiler through the MCP server (docs/PROFILER_COVERAGE_PLAN.md,
+  // increment 13); the engine side is in SamplingTests.pas.
+  [TestFixture]
+  TMcpSamplingTests = class(TMcpCoverageFixtureBase)
+  public
+    // profile_run with mode "sampling" on SamplingSample -ratio, both
+    // bitnesses, then every query tool on the session: the hotspots order the
+    // two busy routines as their work, the tree, callers, callees, threads,
+    // the annotated source, the report and the status agree with it, and a
+    // coverage tool asked about it says which tools read it.
+    [Test] procedure ProfileRun_Sampling_EveryQueryToolAnswersFromTheSession;
   end;
 
 implementation
@@ -5601,24 +5614,27 @@ end;
 
 procedure TMcpCoverageTests.ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow;
 const
-  COVERAGE_TOOLS: array[0..19] of string = ('profile_start', 'profile_stop', 'profile_status', 'profile_sessions',
+  COVERAGE_TOOLS: array[0..25] of string = ('profile_start', 'profile_stop', 'profile_status', 'profile_sessions',
     'coverage_summary', 'coverage_uncovered', 'profile_annotate_source', 'profile_report',
     // increment 8: the collection lifecycle
     'profile_run', 'profile_wait', 'profile_pause', 'profile_resume', 'profile_clear', 'profile_snapshot',
     'profile_archive', 'profile_archives', 'profile_rename_session', 'profile_delete_session',
-    'coverage_reference', 'coverage_diff');
+    'coverage_reference', 'coverage_diff',
+    // increment 13: sampling
+    'profile_hotspots', 'profile_flat', 'profile_tree', 'profile_callers', 'profile_callees', 'profile_threads');
   LAUNCHERS: array[0..5] of string = ('launch_debuggee', 'launch_project', 'launch_from_config',
     'attach_to_process', 'attach_to_project', 'attach_from_config');
-  // What the twenty tools and the six `profile` properties add to tools/list,
+  // What the twenty-six tools and the six `profile` properties add to tools/list,
   // and what `instructions` adds to initialize, in characters of JSON: an agent
   // reads all of it at the start of every session, whether it profiles or not.
-  // Measured at 13142 and 1776 (increment 11: exactCounts on profile_start and
-  // profile_run, counts in the instructions; increment 8: 12896 and 1688;
-  // increment 7, with eight tools: 6124 and 1250); the budgets leave room for
-  // a sentence, not for a paragraph.
-  SCHEMA_BUDGET_CHARS       = 13800;
-  INSTRUCTIONS_BUDGET_CHARS = 1850;
-  TOOL_COUNT                = 70;
+  // Measured at 16247 and 2026 (increment 13: six sampling tools, mode and
+  // intervalMs on profile_start and profile_run, sampling in the instructions;
+  // increment 11: 13142 and 1776; increment 8: 12896 and 1688; increment 7,
+  // with eight tools: 6124 and 1250); the budgets leave room for a sentence,
+  // not for a paragraph.
+  SCHEMA_BUDGET_CHARS       = 16800;
+  INSTRUCTIONS_BUDGET_CHARS = 2100;
+  TOOL_COUNT                = 76;
 begin
   var C := TMcpTestClient.Start(CovMcpExe);
   try
@@ -5628,7 +5644,8 @@ begin
       for var Word in ['set_breakpoint', 'continue_and_wait', 'profile_start', 'profile_stop', 'coverage_summary',
                        'coverage_uncovered', 'profile_annotate_source', 'profile_report', 'profile_sessions',
                        '"mode":"coverage"', 'sourceRoot', 'profile_run', 'profile_wait', 'waitSeconds', 'appendTo',
-                       'coverage_reference', 'not branch coverage', 'one waiting call at a time'] do
+                       'coverage_reference', 'not branch coverage', 'one waiting call at a time',
+                       'mode "sampling"', 'profile_hotspots', 'profile_tree'] do
         Check(Instructions.Contains(Word), 'initialize.instructions does not mention ' + Word);
       Check(Length(Instructions) <= INSTRUCTIONS_BUDGET_CHARS, Format('initialize.instructions has %d characters, ' +
         'budget %d', [Length(Instructions), INSTRUCTIONS_BUDGET_CHARS]));
@@ -6666,7 +6683,9 @@ begin
     Check(CovToolError(C, 'coverage_summary', nil).Contains('No stored session under'), 'coverage_summary with no session');
     Check(CovTool(C, 'profile_sessions', nil).StartsWith('No sessions under'), 'profile_sessions with no session');
 
-    RefusedLaunch('{"mode":"sampling"}', 'mode "sampling" is not available yet');
+    RefusedLaunch('{"mode":"instrumenting"}', 'mode "instrumenting" is not available yet');
+    RefusedLaunch('{"mode":"sampling","include":["unit:A"]}', 'A sampling collection does not take include');
+    RefusedLaunch('{"mode":"sampling","intervalMs":5000}', 'intervalMs must be in 1..1000');
     RefusedLaunch('{"mode":"speed"}', 'unknown profile mode "speed"');
     RefusedLaunch('{"mode":"coverage","reference":["x.bpl"]}', 'reference: no such file');
     RefusedLaunch('{"mode":"coverage","level":"routine"}', 'profile.level is not available in this version');
@@ -6685,8 +6704,8 @@ begin
     finally
       Idle.Free;
     end;
-    Check(CovToolError(C, 'profile_start', CovJson('{"intervalMs":5}')).Contains('intervalMs is not available'),
-      'profile_start with a field of a later version');
+    Check(CovToolError(C, 'profile_start', CovJson('{"intervalMs":5}')).Contains('intervalMs is a field of a ' +
+      'sampling collection'), 'profile_start of a coverage collection with intervalMs');
 
     // One collection at a time.
     var SessionId := '';
@@ -7567,7 +7586,7 @@ begin
     Refused('profile_run', '{"program":' + Exe + ',"profile":{"mode":"coverage"}}', 'pass the fields of the ' +
       'collection as arguments');
     Refused('profile_run', '{"program":' + Exe + ',"level":"routine"}', 'level is not available');
-    Refused('profile_run', '{"program":' + Exe + ',"mode":"sampling"}', 'mode "sampling" is not available yet');
+    Refused('profile_run', '{"program":' + Exe + ',"mode":"instrumenting"}', 'mode "instrumenting" is not available yet');
     Refused('profile_run', '{"program":' + Exe + ',"waitSeconds":9999}', 'waitSeconds must be an integer in 0..600');
     Refused('profile_run', '{"program":' + Exe + ',"durationSeconds":-1}', 'durationSeconds must be 0');
     Refused('profile_run', '{"program":' + Exe + ',"keepRunning":true}', 'keepRunning says what becomes of');
@@ -8904,11 +8923,149 @@ begin
   AssertNoProblems;
 end;
 
+{ TMcpSamplingTests }
+
+// The whitespace-separated fields of the first line of a text table that
+// contains Fragment; nil when none does.
+function SampTableRow(const Table, Fragment: string): TArray<string>;
+begin
+  Result := nil;
+  for var Line in CovLinesOf(Table) do
+    if Line.Contains(Fragment) then
+      Exit(Line.Trim.Split([' '], TStringSplitOptions.ExcludeEmpty));
+end;
+
+// The index of the first line of a text table that contains Fragment; -1.
+function SampRowIndex(const Table, Fragment: string): Integer;
+begin
+  var Lines := CovLinesOf(Table);
+  for var I := 0 to High(Lines) do
+    if Lines[I].Contains(Fragment) then
+      Exit(I);
+  Result := -1;
+end;
+
+function SampField(const Row: TArray<string>; Index: Integer): Int64;
+begin
+  Result := -1;
+  if Index < Length(Row) then
+    Result := StrToInt64Def(Row[Index], -1);
+end;
+
+procedure TMcpSamplingTests.ProfileRun_Sampling_EveryQueryToolAnswersFromTheSession;
+const
+  THREE = 'SamplingSample.BusyThree';
+  ONE   = 'SamplingSample.BusyOne';
+begin
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    for var Is64 in [False, True] do begin
+      var Caption := 'SamplingSample ' + CovBits(Is64);
+      var Args := CovJson('{"mode":"sampling","waitSeconds":60}');
+      Args.AddPair('program', CovFixture('SamplingSample.exe', Is64));
+      Args.AddPair('sourceRoot', CovTargetDir);
+      Args.AddPair('args', '-ratio 1500');
+      var Run := CovToolJson(C, 'profile_run', Args);
+      var SessionId := '';
+      try
+        Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
+        Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
+        Check(Run.GetValue<Int64>('samples', 0) > 0, Caption + ': the run reports no samples: ' + Run.ToJSON);
+        SessionId := Run.GetValue<string>('sessionId', '');
+      finally
+        Run.Free;
+      end;
+      if SessionId = '' then
+        Continue;
+
+      // The hotspots: BusyThree above BusyOne, by exclusive cpu samples, 3 to 1
+      // within 30 %.
+      var Hot := CovTool(C, 'profile_hotspots', CovSessionArg(SessionId));
+      Check(Hot.Contains('mode=Sampling') and Hot.Contains('*_cpu'), Caption + ': the hotspots header: ' + Hot);
+      var ThreeAt := SampRowIndex(Hot, THREE);
+      var OneAt := SampRowIndex(Hot, ONE);
+      Check((ThreeAt > 0) and (OneAt > ThreeAt), Format('%s: BusyThree at row %d, BusyOne at row %d:%s%s',
+        [Caption, ThreeAt, OneAt, sLineBreak, Hot]));
+      var ThreeCpu := SampField(SampTableRow(Hot, THREE), 4);
+      var OneCpu := SampField(SampTableRow(Hot, ONE), 4);
+      Check((OneCpu > 0) and (ThreeCpu >= OneCpu * 21 div 10) and (ThreeCpu <= OneCpu * 39 div 10), Format(
+        '%s: excl_cpu BusyThree %d, BusyOne %d: not 3 to 1 within 30 %%', [Caption, ThreeCpu, OneCpu]));
+
+      var Flat := CovTool(C, 'profile_flat', CovSessionArg(SessionId));
+      Check(SampRowIndex(Flat, 'SamplingSample.RunRatio') > 0, Caption + ': profile_flat has no RunRatio:' +
+        sLineBreak + Flat);
+
+      // The tree: thread roots, and a root that can be expanded.
+      var Roots := CovTool(C, 'profile_tree', CovSessionArg(SessionId));
+      var RootRow := SampTableRow(Roots, ' +');
+      Check((Length(RootRow) > 0) and Roots.Contains(' +'), Caption + ': profile_tree roots:' + sLineBreak + Roots);
+      if Length(RootRow) > 0 then begin
+        var Expand := CovSessionArg(SessionId);
+        Expand.AddPair('nodeId', TJSONNumber.Create(SampField(RootRow, 0)));
+        var Children := CovTool(C, 'profile_tree', Expand);
+        Check(Children.Contains('children of node'), Caption + ': profile_tree of a root:' + sLineBreak + Children);
+      end;
+
+      var Callers := CovJson('{"routine":"BusyThree"}');
+      Callers.AddPair('sessionId', SessionId);
+      var CallersText := CovTool(C, 'profile_callers', Callers);
+      Check(CallersText.Contains('SamplingSample.RunRatio'), Caption + ': callers of BusyThree:' + sLineBreak +
+        CallersText);
+      var Callees := CovJson('{"routine":"SamplingSample.RunRatio"}');
+      Callees.AddPair('sessionId', SessionId);
+      var CalleesText := CovTool(C, 'profile_callees', Callees);
+      Check(CalleesText.Contains(THREE) and CalleesText.Contains(ONE), Caption + ': callees of RunRatio:' +
+        sLineBreak + CalleesText);
+      var Unknown := CovJson('{"routine":"NoSuchRoutineAnywhere"}');
+      Unknown.AddPair('sessionId', SessionId);
+      Check(CovToolError(C, 'profile_callers', Unknown).Contains('No sampled routine'), Caption +
+        ': callers of an unknown routine');
+
+      var Threads := CovTool(C, 'profile_threads', CovSessionArg(SessionId));
+      Check(Threads.Contains('BusyThree') or Threads.Contains('BusyOne'), Caption + ': profile_threads:' +
+        sLineBreak + Threads);
+
+      // The line of BusyThree's body has exclusive samples.
+      var Annotate := CovJson('{"sourceFile":"SamplingSample.dpr","routine":"BusyThree","context":0}');
+      Annotate.AddPair('sessionId', SessionId);
+      var Annotated := CovTool(C, 'profile_annotate_source', Annotate);
+      var BodyLine := IntToStr(CovMarker('SamplingSample.dpr', 'SS_BUSY_THREE_BODY'));
+      var Body: TArray<string> := nil;
+      for var Line in CovLinesOf(Annotated) do
+        if Line.Trim.StartsWith(BodyLine + ' ') then
+          Body := Line.Trim.Split([' '], TStringSplitOptions.ExcludeEmpty);
+      Check(SampField(Body, 2) > 0, Caption + ': the body of BusyThree has no exclusive samples:' + sLineBreak +
+        Annotated);
+
+      var Report := CovTool(C, 'profile_report', CovSessionArg(SessionId));
+      Check(Report.Contains('database=') and Report.Contains(THREE) and Report.Contains('threads:'), Caption +
+        ': profile_report:' + sLineBreak + Report);
+
+      // A coverage tool on a sampling session, and the other way round.
+      Check(CovToolError(C, 'coverage_summary', CovSessionArg(SessionId)).Contains('is a sampling session'), Caption +
+        ': coverage_summary on a sampling session');
+      var Status := CovToolJson(C, 'profile_status', nil);
+      try
+        Check((Status.GetValue<string>('mode', '') = 'sampling') and (Status.GetValue<string>('state', '') = 'ready')
+          and (Status.GetValue<Int64>('ticks', 0) > 0) and (Status.GetValue<Int64>('captures', 0) > 0), Caption +
+          ': profile_status after the run: ' + Status.ToJSON);
+      finally
+        Status.Free;
+      end;
+    end;
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TMcpE2ETests);
   TDUnitX.RegisterTestFixture(TMcpExceptionRulesTests);
   TDUnitX.RegisterTestFixture(TMcpCoverageTests);
   TDUnitX.RegisterTestFixture(TMcpAttachTests);
   TDUnitX.RegisterTestFixture(TMcpCollectionLifecycleTests);
+  TDUnitX.RegisterTestFixture(TMcpSamplingTests);
 
 end.

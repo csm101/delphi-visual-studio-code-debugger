@@ -13,8 +13,10 @@
 // profile_resume, profile_clear, profile_snapshot, the session tools and
 // coverage_reference) answer JSON like every other tool of the server. Query
 // tools (profile_sessions, profile_archives, coverage_summary,
-// coverage_uncovered, coverage_diff, profile_annotate_source, profile_report)
-// answer text tables. Every query reads the session's database, so it works
+// coverage_uncovered, coverage_diff, profile_annotate_source, profile_report,
+// and the sampling ones: profile_hotspots, profile_flat, profile_tree,
+// profile_callers, profile_callees, profile_threads) answer text tables; a
+// query tool asked about a session of the other kind says which tools read it. Every query reads the session's database, so it works
 // with no debug session at all and after the program is gone.
 //
 // profile_run and profile_wait hold their answer for a bounded time, which
@@ -34,7 +36,7 @@ const
   /// <summary>What the server tells a client about itself in `initialize`:
   /// the workflows, in the order an agent runs them.</summary>
   SERVER_INSTRUCTIONS =
-    'Delphi debugger and line coverage for Windows programs (64- and 32-bit; executables and ' +
+    'Delphi debugger, line coverage and sampling profiler for Windows programs (64- and 32-bit; executables and ' +
     'runtime packages). ' +
     'Debugging: launch_project (or launch_debuggee / launch_from_config) stops at entry, attach_* ' +
     'stops the running process where it is -> set_breakpoint -> continue_and_wait -> get_locals / ' +
@@ -53,7 +55,9 @@ const
     'gone: profile_sessions lists them, and every query tool takes sessionId (default: the last ' +
     'session). Hits are exact counts; "N+" (ran at least N times) marks the few lines no cheap counting ' +
     'probe fits, which exactCounts: true counts too at a debug event per pass. It is line coverage, not ' +
-    'branch coverage. The debugger stays usable while a collection runs.';
+    'branch coverage. Where the time goes: the same tools with mode "sampling" (one collection at a time), then ' +
+    'profile_hotspots -> profile_tree / profile_callers -> profile_annotate_source; counts are samples, *_cpu ' +
+    'only ticks in which the thread ran. The debugger stays usable while a collection runs.';
 
   /// <summary>Default of <c>waitSeconds</c>: how long profile_run and
   /// profile_wait hold their answer.</summary>
@@ -132,8 +136,14 @@ function RunStateToJson(Session: TDebugSession; StopSnapshot: TJSONObject): TJSO
 implementation
 
 uses
-  ProfilerHost, CoverageCollector, CoverageReport, ProfileStore, ProfileSessions, ProfileReference,
+  ProfilerHost, CoverageCollector, CoverageReport, SamplingReport, ProfileStore, ProfileSessions, ProfileReference,
   CountingProbeForms, McpJson, DdkTarget;
+
+{$SCOPEDENUMS ON}
+type
+  // The kind of session a query tool reads.
+  TQueryWants = (Any, Coverage, Sampling);
+{$SCOPEDENUMS OFF}
 
 const
   DEFAULT_SUMMARY_ROWS   = 40;
@@ -143,10 +153,15 @@ const
   // The fields of a collection this version reads, and the ones the plan
   // names for later: asking for one of those is refused by name rather than
   // ignored, so that nobody believes exact counts or a sampler are in force.
-  KNOWN_FIELDS: array[0..8] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
-    'appendTo', 'reference', 'startPaused', 'exactCounts');
-  LATER_FIELDS: array[0..1] of string = ('level', 'intervalMs');
-  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference, startPaused and exactCounts';
+  KNOWN_FIELDS: array[0..9] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
+    'appendTo', 'reference', 'startPaused', 'exactCounts', 'intervalMs');
+  LATER_FIELDS: array[0..0] of string = ('level');
+  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference, startPaused, exactCounts ' +
+    'and intervalMs';
+  DEFAULT_HOTSPOT_ROWS = 30;
+  DEFAULT_FLAT_ROWS    = 50;
+  DEFAULT_TREE_ROWS    = 30;
+  DEFAULT_EDGE_ROWS    = 30;
   // What profile_run takes beside the fields of the collection.
   RUN_ARGUMENTS: array[0..19] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
     'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
@@ -244,6 +259,16 @@ begin
   Spec.StartPaused := Source.GetValue<Boolean>('startPaused', False);
   Spec.ExactCounts := Source.GetValue<Boolean>('exactCounts', False);
   Spec.AcceptBreakpointBytesLeftBehind := Source.GetValue<Boolean>('acceptBreakpointBytesLeftBehind', False);
+  var Interval := Source.FindValue('intervalMs');
+  if (Interval <> nil) and not (Interval is TJSONNull) then begin
+    var Given: Int64;
+    if (not (Interval is TJSONNumber)) or (not TryStrToInt64(Interval.Value, Given)) or (Given < 0) or
+       (Given > MaxInt) then begin
+      Error := Format('%sintervalMs must be an integer number of milliseconds (got %s).', [Where, Interval.ToJSON]);
+      Exit(False);
+    end;
+    Spec.IntervalMs := Integer(Given);
+  end;
   if not TryReadList(Source.FindValue('include'), Where + 'include', SCOPE_EXAMPLE, Spec.Include, Error) then
     Exit(False);
   if not TryReadList(Source.FindValue('exclude'), Where + 'exclude', SCOPE_EXAMPLE, Spec.Exclude, Error) then
@@ -274,7 +299,8 @@ end;
 function TryParseRunSpec(Args: TJSONObject; out Spec: TProfileSpec; out Error: string): Boolean;
 const
   RUN_TAKES = 'profile_run takes program / project / configFile, the launch arguments of launch_debuggee, the ' +
-    'fields of a collection (include, exclude, name, appendTo, reference, startPaused, exactCounts), waitSeconds, ' +
+    'fields of a collection (mode, include, exclude, name, appendTo, reference, startPaused, exactCounts, ' +
+    'intervalMs), waitSeconds, ' +
     'durationSeconds and keepRunning';
 begin
   Spec := Default(TProfileSpec);
@@ -358,10 +384,39 @@ begin
   var SecondsLeft := Session.ProfileRunSecondsLeft;
   if SecondsLeft >= 0 then
     Json.AddPair('runEndsInSeconds', TJSONNumber.Create(SecondsLeft));
+  if Status.IsSampling then begin
+    Json.AddPair('samples', TJSONNumber.Create(Status.Sampling.Samples));
+    Json.AddPair('cpuSamples', TJSONNumber.Create(Status.Sampling.RanSamples));
+    Exit;
+  end;
   Json.AddPair('probes', TJSONNumber.Create(Collection.Probes));
   Json.AddPair('hits', TJSONNumber.Create(Collection.Hits));
   if Collection.HasTotals then
     AddTotals(Json, Collection.Totals);
+end;
+
+// The counters of a sampling collection: how it samples and what it costs.
+procedure AddSamplingFacts(Json: TJSONObject; const Status: TProfilerStatus);
+begin
+  var S := Status.Sampling;
+  Json.AddPair('scope', Status.Collection.ScopeBasis);
+  Json.AddPair('database', Status.Session.DatabasePath);
+  Json.AddPair('intervalMs', TJSONNumber.Create(S.IntervalMs));
+  Json.AddPair('meanIntervalMs', TJSONNumber.Create(Round(S.MeanIntervalUs) / 1000));
+  Json.AddPair('timer', S.TimerKind);
+  Json.AddPair('ticks', TJSONNumber.Create(S.Ticks));
+  Json.AddPair('ticksSkipped', TJSONNumber.Create(S.TicksSkipped));
+  Json.AddPair('captures', TJSONNumber.Create(S.Captures));
+  Json.AddPair('capturesLost', TJSONNumber.Create(S.CapturesLost));
+  Json.AddPair('meanCaptureUs', Rounded(S.MeanCaptureUs));
+  Json.AddPair('threads', TJSONNumber.Create(S.Threads));
+  Json.AddPair('threadsSeen', TJSONNumber.Create(S.ThreadsSeen));
+  Json.AddPair('framesInNoModule', TJSONNumber.Create(S.UnknownFrames));
+  Json.AddPair('samplerCpuMs', Rounded(S.SamplerCpuMs));
+  Json.AddPair('elapsedMs', Rounded(S.ElapsedMs));
+  Json.AddPair('cycleThreshold', TJSONNumber.Create(S.ThresholdCycles));
+  Json.AddPair('wow64Suspend', TJSONBool.Create(S.Wow64Suspend));
+  Json.AddPair('stops', TJSONNumber.Create(Status.Collection.Stops));
 end;
 
 function StatusToJson(Session: TDebugSession): TJSONObject;
@@ -380,6 +435,10 @@ begin
   AddCollectionFacts(Result, Session, Status);
   Result.AddPair('mode', Status.Mode);
   Result.AddPair('armedAtLaunch', TJSONBool.Create(Status.StartedAtLaunch));
+  if Status.IsSampling then begin
+    AddSamplingFacts(Result, Status);
+    Exit;
+  end;
   Result.AddPair('exactCounts', TJSONBool.Create(Collection.ExactCounts));
   Result.AddPair('scope', Collection.ScopeBasis);
   Result.AddPair('database', Status.Session.DatabasePath);
@@ -453,12 +512,15 @@ begin
   else if Status.HasCollection then begin
     Run := 'ended';
     Next := 'coverage_summary, coverage_uncovered and profile_report read the results';
+    if Status.IsSampling then
+      Next := 'profile_hotspots, profile_tree and profile_report read the results';
   end;
   Result.AddPair('run', Run);
   Result.AddPair('debuggee', McpJson.StateName(Session.State));
   if Status.HasCollection then begin
     AddCollectionFacts(Result, Session, Status);
-    Result.AddPair('pending', TJSONNumber.Create(Status.Collection.Pending));
+    if not Status.IsSampling then
+      Result.AddPair('pending', TJSONNumber.Create(Status.Collection.Pending));
   end;
   if (Run = 'stopped') and (StopSnapshot <> nil) then
     Result.AddPair('stop', StopSnapshot)
@@ -575,7 +637,9 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
   end;
 
   // A query tool: the session's database, opened for the length of the call.
-  function Query(const Render: TFunc<TProfileStore, TProfileSessionInfo, string, string>): TProfilerToolReply;
+  // Wants: the kind of session the tool reads (coverage or sampling), or any.
+  function Query(Wants: TQueryWants; const Render: TFunc<TProfileStore, TProfileSessionInfo, string, string>):
+    TProfilerToolReply;
   begin
     var Info: TProfileSessionInfo;
     var Error: string;
@@ -583,10 +647,42 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
     if Store = nil then
       Exit(ErrorReply(Error));
     try
+      var Sampled := IsSamplingSession(Store);
+      if (Wants = TQueryWants.Coverage) and Sampled then
+        Exit(ErrorReply(Format('Session %s is a sampling session: profile_hotspots, profile_tree, profile_threads ' +
+          'and profile_report read it.', [Info.Id])));
+      if (Wants = TQueryWants.Sampling) and not Sampled then
+        Exit(ErrorReply(Format('Session %s is a %s session, not a sampling one (profile_run with mode "sampling" ' +
+          'makes one): coverage_summary and profile_report read it.', [Info.Id, Info.Mode])));
       Result := TextReply(Render(Store, Info, Session.Profiler.SessionState(Info, Store)));
     finally
       Store.Free;
     end;
+  end;
+
+  function Hotspots(ByExclusive: Boolean; DefaultRows: Integer): TProfilerToolReply;
+  begin
+    var Options := Default(TSamplingHotspotOptions);
+    Options.Top := ArgInt('top', DefaultRows);
+    Options.Filter := ArgStr('filter');
+    Options.ByExclusive := ByExclusive;
+    Options.CpuOnly := (Args = nil) or Args.GetValue<Boolean>('cpuOnly', True);
+    Result := Query(TQueryWants.Sampling,
+      function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
+      begin
+        Result := SamplingHotspotsText(Store, Info, State, Options);
+      end);
+  end;
+
+  function Edges(Callers: Boolean): TProfilerToolReply;
+  begin
+    var Routine := ArgStr('routine');
+    var Top := ArgInt('top', DEFAULT_EDGE_ROWS);
+    Result := Query(TQueryWants.Sampling,
+      function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
+      begin
+        Result := SamplingEdgesText(Store, Info, State, Routine, Callers, Top);
+      end);
   end;
 
   // A control tool of the running collection: done, then the status.
@@ -617,6 +713,8 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
       try
         if SameText(InfoA.DatabasePath, InfoB.DatabasePath) then
           Exit(ErrorReply(Format('sessionId and other both name session %s: nothing to compare.', [InfoA.Id])));
+        if IsSamplingSession(StoreA) or IsSamplingSession(StoreB) then
+          Exit(ErrorReply('coverage_diff compares coverage sessions; one of the two is a sampling session.'));
         Result := TextReply(CoverageDiffText(StoreA, InfoA, Session.Profiler.SessionState(InfoA, StoreA), StoreB,
           InfoB, Session.Profiler.SessionState(InfoB, StoreB), Options));
       finally
@@ -773,7 +871,7 @@ begin
         Exit(ErrorReply(Format('sort must be uncovered, percent, hits or name (got "%s").', [ArgStr('sort')])));
       Options.Top    := ArgInt('top', DEFAULT_SUMMARY_ROWS);
       Options.Filter := ArgStr('filter');
-      Exit(Query(
+      Exit(Query(TQueryWants.Coverage,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
           Result := CoverageSummaryText(Store, Info, State, Options);
@@ -786,7 +884,7 @@ begin
       Options.UnitPattern    := ArgStr('unit');
       Options.RoutinePattern := ArgStr('routine');
       Options.Top            := ArgInt('top', DEFAULT_UNCOVERED_ROWS);
-      Exit(Query(
+      Exit(Query(TQueryWants.Coverage,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
           Result := CoverageUncoveredText(Store, Info, State, Options);
@@ -799,18 +897,53 @@ begin
       Options.RoutinePattern := ArgStr('routine');
       Options.OnlyUncovered  := ArgBool('onlyUncovered');
       Options.Context        := ArgInt('context', DEFAULT_CONTEXT_LINES);
-      Exit(Query(
+      Exit(Query(TQueryWants.Any,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
-          Result := CoverageAnnotateText(Store, Info, State, Options);
+          if IsSamplingSession(Store) then
+            Result := SamplingAnnotateText(Store, Info, State, Options)
+          else
+            Result := CoverageAnnotateText(Store, Info, State, Options);
         end));
     end;
 
     if Name = 'profile_report' then
-      Exit(Query(
+      Exit(Query(TQueryWants.Any,
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
-          Result := ProfileReportText(Store, Info, State);
+          if IsSamplingSession(Store) then
+            Result := SamplingReportText(Store, Info, State)
+          else
+            Result := ProfileReportText(Store, Info, State);
+        end));
+
+    if Name = 'profile_hotspots' then
+      Exit(Hotspots((Args = nil) or Args.GetValue<Boolean>('exclusive', True), DEFAULT_HOTSPOT_ROWS));
+
+    if Name = 'profile_flat' then
+      Exit(Hotspots(False, DEFAULT_FLAT_ROWS));
+
+    if Name = 'profile_callers' then
+      Exit(Edges(True));
+
+    if Name = 'profile_callees' then
+      Exit(Edges(False));
+
+    if Name = 'profile_tree' then begin
+      var NodeId: Int64 := ArgInt('nodeId', 0);
+      var Top := ArgInt('top', DEFAULT_TREE_ROWS);
+      Exit(Query(TQueryWants.Sampling,
+        function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
+        begin
+          Result := SamplingTreeText(Store, Info, State, NodeId, Top);
+        end));
+    end;
+
+    if Name = 'profile_threads' then
+      Exit(Query(TQueryWants.Sampling,
+        function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
+        begin
+          Result := SamplingThreadsText(Store, Info, State);
         end));
 
     Result := ErrorReply('Unknown tool: ' + Name);

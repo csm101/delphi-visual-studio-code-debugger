@@ -62,6 +62,9 @@ const
   PROFILE_NATIVE_SCHEMA_VERSION = 1;
   /// <summary><c>session.mode</c> of a coverage collection.</summary>
   PROFILE_MODE_COVERAGE = 'Coverage';
+  /// <summary><c>session.mode</c> of a sampling collection, as the reference
+  /// profiler spells it.</summary>
+  PROFILE_MODE_SAMPLING = 'Sampling';
   /// <summary>How long a writer waits for another process's write lock.</summary>
   PROFILE_STORE_BUSY_TIMEOUT_MS = 60000;
   /// <summary>Routine name given to line records outside every routine range
@@ -213,6 +216,15 @@ type
     /// <param name="Rva">Module-relative address.</param>
     /// <returns>The index into <c>Rvas</c>, or -1.</returns>
     function IndexOf(Rva: Cardinal): Integer;
+    /// <summary>The source file row of a registered record.</summary>
+    /// <param name="Index">Position among <c>Rvas</c>.</param>
+    function FileIdAt(Index: Integer): Int64;
+    /// <summary>The source line of a registered record.</summary>
+    /// <param name="Index">Position among <c>Rvas</c>.</param>
+    function LineAt(Index: Integer): Integer;
+    /// <summary>The <c>method</c> row of a registered record.</summary>
+    /// <param name="Index">Position among <c>Rvas</c>.</param>
+    function MethodIdAt(Index: Integer): Int64;
     /// <summary>Row id of the module.</summary>
     property ModuleId: Int64 read FModuleId;
     /// <summary>Module name.</summary>
@@ -391,6 +403,76 @@ type
     function DisplayPath: string;
   end;
 
+  /// <summary>One row of <c>sample_stat</c>: sample counts of a routine.
+  /// Inclusive counts a sample once when the routine is anywhere on its
+  /// stack, exclusive when it is the leaf; the <c>_cpu</c> columns count only
+  /// the samples whose thread ran since its previous tick and whose leaf is not
+  /// a wait frame.</summary>
+  TStoreSampleStat = record
+    MethodId: Int64;
+    Inclusive, Exclusive, InclusiveCpu, ExclusiveCpu: Int64;
+  end;
+
+  /// <summary>One node of <c>sample_tree</c>: a call path, one root per
+  /// thread (method -1).</summary>
+  TStoreSampleTreeNode = record
+    Id: Int64;
+    /// <summary>0 for a thread's root (written as NULL).</summary>
+    ParentId: Int64;
+    MethodId: Int64;
+    /// <summary>The <c>thread</c> row.</summary>
+    ThreadId: Int64;
+    Depth: Integer;
+    Inclusive, Exclusive, InclusiveCpu, ExclusiveCpu: Int64;
+  end;
+
+  /// <summary>One row of <c>sample_edge</c>: samples in which the caller
+  /// stood directly below the callee.</summary>
+  TStoreSampleEdge = record
+    CallerMethodId, CalleeMethodId: Int64;
+    Samples: Int64;
+  end;
+
+  /// <summary>One row of <c>sample_line</c>: per source line of a routine,
+  /// exclusive samples by the line of the program counter and inclusive ones
+  /// by the line of each call site.</summary>
+  TStoreSampleLine = record
+    SourceFileId: Int64;
+    Line: Integer;
+    MethodId: Int64;
+    Inclusive, Exclusive, InclusiveCpu, ExclusiveCpu: Int64;
+  end;
+
+  /// <summary>One row of <c>thread</c>.</summary>
+  TStoreThreadRow = record
+    /// <summary>Row id, what <c>sample_tree.thread_id</c> names.</summary>
+    Id: Int64;
+    OsTid: Cardinal;
+    /// <summary>Empty when the thread named itself nothing.</summary>
+    Name: string;
+    Samples: Int64;
+    /// <summary>Milliseconds since the start of the collection.</summary>
+    FirstMs, LastMs: Double;
+  end;
+
+  /// <summary>Everything a sampling collection has recorded, as written to
+  /// the store: it replaces what an earlier write of the session left in the
+  /// sampling tables (results are cumulative from the start of the
+  /// collection, as in the reference profiler).</summary>
+  TStoreSamplingResult = record
+    Threads: TArray<TStoreThreadRow>;
+    Stats:   TArray<TStoreSampleStat>;
+    Tree:    TArray<TStoreSampleTreeNode>;
+    Edges:   TArray<TStoreSampleEdge>;
+    Lines:   TArray<TStoreSampleLine>;
+    /// <summary><c>session.total_samples</c>: every sample taken.</summary>
+    TotalSamples: Int64;
+    /// <summary><c>session.samples_with_stack</c>: those with a stack.</summary>
+    SamplesWithStack: Int64;
+    /// <summary><c>session.duration_ms</c>.</summary>
+    DurationMs: Double;
+  end;
+
   /// <summary>The results store of one session.</summary>
   TProfileStore = class
   private type
@@ -413,7 +495,9 @@ type
       LastRun: Int64;
       LastRunHits: Int64;
     end;
-    TOrigin = (oMeasured, oReference);
+    // oSampled: a module a sampling collection names routines and lines of;
+    // source files and routines as for the others, no coverage rows.
+    TOrigin = (oMeasured, oReference, oSampled);
   private
     FDb:            TSqliteDatabase;
     FPath:          string;
@@ -504,6 +588,36 @@ type
     /// <returns>The registration hits are written through; the caller owns it.</returns>
     function RegisterModule(RunId: Int64; const Identity: TStoreModuleIdentity; Map: TModuleCodeMap;
       const Selected: TArray<Cardinal>): TStoreModule;
+    /// <summary>Registers the line records of a module that samples landed
+    /// in, for a sampling session: their source files and routines are created
+    /// as <c>RegisterModule</c> creates them (the same source identity, the
+    /// same <c>method</c> rows), and no coverage line is.</summary>
+    /// <param name="RunId">The run.</param>
+    /// <param name="Identity">The module's identity.</param>
+    /// <param name="Map">Its code map; only read during the call.</param>
+    /// <param name="Selected">Module-relative addresses of the line records
+    /// that cover the sampled addresses.</param>
+    /// <returns>The registration: each record's file, line and routine. The
+    /// caller owns it.</returns>
+    function RegisterSampledModule(RunId: Int64; const Identity: TStoreModuleIdentity; Map: TModuleCodeMap;
+      const Selected: TArray<Cardinal>): TStoreModule;
+    /// <summary>The <c>method</c> row of a routine known without source lines
+    /// (a routine of the code map with no line record at the address, an
+    /// export of a system library, code no symbol names), created when
+    /// missing.</summary>
+    /// <param name="ModuleName">File name of the module.</param>
+    /// <param name="UnitName">The unit, or empty.</param>
+    /// <param name="RoutineName">The routine as named.</param>
+    /// <param name="FullName">The name reports show.</param>
+    /// <param name="StartRva">Its first byte, module-relative; 0 when unknown.</param>
+    /// <param name="IsWait">A routine a blocked thread waits in.</param>
+    function EnsureMethod(const ModuleName, UnitName, RoutineName, FullName: string; StartRva: Cardinal;
+      IsWait: Boolean): Int64;
+    /// <summary>Replaces the sampling results of the session (threads,
+    /// <c>sample_stat</c>, <c>sample_tree</c>, <c>sample_edge</c>,
+    /// <c>sample_line</c>) and its sample totals, in one transaction.</summary>
+    /// <param name="Results">What the collection has recorded so far.</param>
+    procedure WriteSamplingResult(const Results: TStoreSamplingResult);
     /// <summary>Writes hits of a module.</summary>
     /// <remarks>Idempotent within a run: the collector passes everything it has
     /// recorded so far (a one-shot fires once per run; a counter's value is
@@ -995,6 +1109,21 @@ begin
   Result := -1;
 end;
 
+function TStoreModule.FileIdAt(Index: Integer): Int64;
+begin
+  Result := FFileIds[Index];
+end;
+
+function TStoreModule.LineAt(Index: Integer): Integer;
+begin
+  Result := FLines[Index];
+end;
+
+function TStoreModule.MethodIdAt(Index: Integer): Int64;
+begin
+  Result := FMethodIds[Index];
+end;
+
 { TStoreSourceFile }
 
 function TStoreSourceFile.DisplayPath: string;
@@ -1321,6 +1450,191 @@ function TProfileStore.RegisterModule(RunId: Int64; const Identity: TStoreModule
 begin
   var Stale: Integer;
   Result := RegisterModuleCore(oMeasured, RunId, Identity, Map, Selected, Stale);
+end;
+
+function TProfileStore.RegisterSampledModule(RunId: Int64; const Identity: TStoreModuleIdentity;
+  Map: TModuleCodeMap; const Selected: TArray<Cardinal>): TStoreModule;
+begin
+  var Stale: Integer;
+  Result := RegisterModuleCore(oSampled, RunId, Identity, Map, Selected, Stale);
+end;
+
+function TProfileStore.EnsureMethod(const ModuleName, UnitName, RoutineName, FullName: string; StartRva: Cardinal;
+  IsWait: Boolean): Int64;
+begin
+  RequireWritable;
+  // Known by module, name and start: no source file to key it by.
+  var Key := Format('nosource|%s|%s|%s|%d', [ModuleName.ToLowerInvariant, UnitName.ToLowerInvariant, RoutineName,
+    StartRva]);
+  var Find := FDb.Prepare('SELECT method_id FROM method_identity WHERE identity = :identity');
+  try
+    Find.BindText(':identity', Key);
+    if Find.Step then
+      Exit(Find.ColumnInt64(0));
+  finally
+    Find.Free;
+  end;
+  var ClassPart, RoutinePart: string;
+  TProfileScope.SplitRoutineName(RoutineName, ClassPart, RoutinePart);
+  FDb.BeginImmediate;
+  try
+    var Insert := FDb.Prepare('INSERT INTO method (module, namespace, type_name, name, signature, full_name, ' +
+      'runtime_method_id, is_wait_frame) VALUES (:module, :namespace, :type, :name, '''', :full, :rva, :wait)');
+    try
+      Insert.BindText(':module', ModuleName);
+      Insert.BindText(':namespace', UnitName);
+      Insert.BindText(':type', ClassPart);
+      Insert.BindText(':name', RoutinePart);
+      Insert.BindText(':full', FullName);
+      Insert.BindInt64(':rva', StartRva);
+      Insert.BindInt64(':wait', Ord(IsWait));
+      Insert.Execute;
+      Result := FDb.LastInsertRowId;
+    finally
+      Insert.Free;
+    end;
+    var Link := FDb.Prepare('INSERT INTO method_identity (method_id, identity, source_file_id, unit) VALUES ' +
+      '(:id, :identity, 0, :unit)');
+    try
+      Link.BindInt64(':id', Result);
+      Link.BindText(':identity', Key);
+      Link.BindText(':unit', UnitName);
+      Link.Execute;
+    finally
+      Link.Free;
+    end;
+    FDb.Commit;
+  except
+    FDb.Rollback;
+    raise;
+  end;
+end;
+
+procedure TProfileStore.WriteSamplingResult(const Results: TStoreSamplingResult);
+
+  procedure Bind4(Statement: TSqliteStatement; Inclusive, Exclusive, InclusiveCpu, ExclusiveCpu: Int64);
+  begin
+    Statement.BindInt64(':i', Inclusive);
+    Statement.BindInt64(':e', Exclusive);
+    Statement.BindInt64(':ic', InclusiveCpu);
+    Statement.BindInt64(':ec', ExclusiveCpu);
+  end;
+
+  procedure WriteThreads;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO thread (id, os_tid, name, samples, first_ms, last_ms) VALUES (:id, ' +
+      ':tid, :name, :samples, :first, :last)');
+    try
+      for var Row in Results.Threads do begin
+        Insert.BindInt64(':id', Row.Id);
+        Insert.BindInt64(':tid', Row.OsTid);
+        Insert.BindTextOrNull(':name', Row.Name);
+        Insert.BindInt64(':samples', Row.Samples);
+        Insert.BindDouble(':first', Row.FirstMs);
+        Insert.BindDouble(':last', Row.LastMs);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteStats;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO sample_stat (method_id, inclusive, exclusive, inclusive_cpu, ' +
+      'exclusive_cpu) VALUES (:m, :i, :e, :ic, :ec)');
+    try
+      for var Row in Results.Stats do begin
+        Insert.BindInt64(':m', Row.MethodId);
+        Bind4(Insert, Row.Inclusive, Row.Exclusive, Row.InclusiveCpu, Row.ExclusiveCpu);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteTree;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO sample_tree (id, parent_id, method_id, thread_id, depth, inclusive, ' +
+      'exclusive, inclusive_cpu, exclusive_cpu) VALUES (:id, :p, :m, :t, :d, :i, :e, :ic, :ec)');
+    try
+      for var Row in Results.Tree do begin
+        Insert.BindInt64(':id', Row.Id);
+        if Row.ParentId = 0 then
+          Insert.BindNull(':p')
+        else
+          Insert.BindInt64(':p', Row.ParentId);
+        Insert.BindInt64(':m', Row.MethodId);
+        Insert.BindInt64(':t', Row.ThreadId);
+        Insert.BindInt64(':d', Row.Depth);
+        Bind4(Insert, Row.Inclusive, Row.Exclusive, Row.InclusiveCpu, Row.ExclusiveCpu);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteEdges;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO sample_edge (caller_method_id, callee_method_id, samples) VALUES ' +
+      '(:c, :e, :s)');
+    try
+      for var Row in Results.Edges do begin
+        Insert.BindInt64(':c', Row.CallerMethodId);
+        Insert.BindInt64(':e', Row.CalleeMethodId);
+        Insert.BindInt64(':s', Row.Samples);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+  procedure WriteLines;
+  begin
+    var Insert := FDb.Prepare('INSERT INTO sample_line (source_file_id, line, method_id, inclusive, exclusive, ' +
+      'inclusive_cpu, exclusive_cpu) VALUES (:f, :l, :m, :i, :e, :ic, :ec)');
+    try
+      for var Row in Results.Lines do begin
+        Insert.BindInt64(':f', Row.SourceFileId);
+        Insert.BindInt64(':l', Row.Line);
+        Insert.BindInt64(':m', Row.MethodId);
+        Bind4(Insert, Row.Inclusive, Row.Exclusive, Row.InclusiveCpu, Row.ExclusiveCpu);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
+begin
+  RequireWritable;
+  FDb.BeginImmediate;
+  try
+    FDb.Execute('DELETE FROM thread; DELETE FROM sample_stat; DELETE FROM sample_tree; DELETE FROM sample_edge; ' +
+      'DELETE FROM sample_line');
+    WriteThreads;
+    WriteStats;
+    WriteTree;
+    WriteEdges;
+    WriteLines;
+    var Update := FDb.Prepare('UPDATE session SET total_samples = :total, samples_with_stack = :stack, ' +
+      'duration_ms = :duration');
+    try
+      Update.BindInt64(':total', Results.TotalSamples);
+      Update.BindInt64(':stack', Results.SamplesWithStack);
+      Update.BindDouble(':duration', Results.DurationMs);
+      Update.Execute;
+    finally
+      Update.Free;
+    end;
+    FDb.Commit;
+  except
+    FDb.Rollback;
+    raise;
+  end;
 end;
 
 function TProfileStore.AddReference(const Identity: TStoreModuleIdentity; Map: TModuleCodeMap;
@@ -1894,6 +2208,9 @@ var
     LinkMethod.BindInt64(':file', KeyFileId);
     LinkMethod.BindText(':unit', UnitName);
     LinkMethod.Execute;
+    // A sampling session has no coverage summary.
+    if Origin = oSampled then
+      Exit;
     SummarizeMethod.BindInt64(':id', Result);
     SummarizeMethod.Execute;
   end;
@@ -2085,7 +2402,8 @@ begin
       PrepareMethodStatements;
       AttributeRecords;
       Lap(Clock, 'routines');
-      StoreLines;
+      if Origin <> oSampled then
+        StoreLines;
       MarkModule;
       Lap(Clock, 'lines');
       RecomputeSummaries(AffectedMethods.Keys.ToArray, AffectedFiles.Keys.ToArray);

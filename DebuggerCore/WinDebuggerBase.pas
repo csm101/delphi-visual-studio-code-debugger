@@ -22,7 +22,8 @@ uses
   CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
   CountingProbeForms,  // ICountingPatchTarget: the counting forms of a line probe
   CountingPatches,     // TCountingPatchTable: their sites and trampolines
-  SampleWalk;          // IStackSampleTarget: what a stack sampler needs from the engine
+  SampleWalk,          // IStackSampleTarget: what a stack sampler needs from the engine
+  SamplingSupport;     // ISamplingSupport: what a sampler on a thread of its own needs besides
 
 type
   // One unwound frame before symbolication: where the code is and where its
@@ -241,7 +242,8 @@ type
   TDebugEventHookForTests = reference to procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean);
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
-    ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget)
+    ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget,
+    ISamplingSupport)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -595,6 +597,27 @@ type
     // address that holds none (LateTrapOfARemovedBreakpoint). The patch map
     // keeps the tombstones of the probes.
     FInt3Tombstones:     TDictionary<UInt64, Boolean>;
+    // Every thread whose trap flag the engine set and from which no exception
+    // event has been read since, with the program counter it was armed at
+    // (SetTrapFlag; an exception event or the thread's exit removes it in
+    // NoteEventInHand). Such a thread may still raise a single step: on its
+    // way to it (the counter unchanged) or past its instruction with the trap
+    // being raised (the counter moved). A clean detach asks this, for a step
+    // that was running when it came as well as for a re-arm
+    // (ThreadsBehindARestoredByte).
+    FTrapArmedAt:        TDictionary<DWORD, UInt64>;
+    // The sampler of a running sampling collection (ISamplingSupport), nil
+    // otherwise: every hook below is one test of it. FSamplingBusy is what it
+    // was last told.
+    FSamplingListener:   ISamplingListener;
+    FSamplingBusy:       Boolean;
+    // While a listener is set: every address that holds a breakpoint byte of
+    // ours, with the program's byte under it, kept by the three writes of
+    // breakpoint bytes (WriteBreakpointByte) under FSampleBytesLock, which
+    // ReadProgramBytesAnyThread takes round its raw read: a sampler thread
+    // reads the program's code without touching FBreakpoints.
+    FSampleBytes:        TDictionary<UInt64, Byte>;
+    FSampleBytesLock:    TRTLCriticalSection;
     // Traps recognised that way (IEventLoopStats).
     FLateBreakpointTraps: Integer;
     // The debug event read and not continued yet, and how many the loop had
@@ -615,6 +638,16 @@ type
     // ReadCodeMemoryAt / ReadCodeExact.
     function  ReadByte(VA: UInt64; out B: Byte): Boolean;
     function  WriteByte(VA: UInt64; B: Byte): Boolean;
+    // A breakpoint byte written ($CC) or taken back (the program's byte):
+    // WriteByte, and while a sampler listens, the sampler's copy of the
+    // program's byte kept in step under its lock (FSampleBytes).
+    function  WriteBreakpointByte(VA: UInt64; Value, ProgramByte: Byte): Boolean;
+    // Tells the sampler, if one listens, whether the engine makes the program
+    // stand still now (ISamplingListener.EngineBusyChanged); FPendingRearms
+    // counts as busy, since a continue with an owner in it holds the others.
+    procedure SyncSamplingBusy;
+    // A thread started or ended, for the sampler if one listens.
+    procedure TellSamplerAboutThread(Tid: DWORD; Handle: THandle; Started: Boolean);
     // The three ways the patch map reaches the target.
     function  PatchMemoryAccess: TCodePatchMemory;
     // The addresses whose $CC a planted breakpoint record holds, with the
@@ -752,6 +785,9 @@ type
     procedure EndStackWalkReads;
     function  StackWalkRead(VA: UInt64; Buf: Pointer; Size: DWORD; out Got: DWORD): Boolean;
   protected
+    // The program counter the last SetThreadTrapFlag read from the thread's
+    // context (each implementation sets it): where a trap flag was armed.
+    FTrapFlagPc: UInt64;
     // Code of the target, with the program's own bytes where a breakpoint is
     // planted or a patch is armed; True only when every byte was read. What
     // every reader of CODE in the engine uses (never ReadProcessMemoryAt).
@@ -1620,6 +1656,18 @@ type
     /// thread that is not running, as raw addresses with the origin of each
     /// frame: the oracle of the sampling walkers.</summary>
     function  ReferenceWalk(Thread: THandle; MaxFrames: Integer; out Origins: TArray<string>): TArray<UInt64>;
+    /// <summary>ISamplingSupport: sets or removes the sampler that is told
+    /// about the engine's busy state and the threads. Pump thread.</summary>
+    procedure SetSamplingListener(const Listener: ISamplingListener);
+    /// <summary>ISamplingSupport: the program's bytes, from any thread, while a
+    /// listener is set.</summary>
+    function  ReadProgramBytesAnyThread(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+    /// <summary>ISamplingSupport: whether the engine makes the program stand
+    /// still now. Pump thread.</summary>
+    function  SamplingEngineBusy: Boolean;
+    /// <summary>ISamplingSupport: the export at or below an address
+    /// (ExportedSymbolAt). Pump thread.</summary>
+    function  ExportedRoutineAt(VA: UInt64; out Name: string; out EntryVA: UInt64): Boolean;
     function  GetOnExceptionLogged: TOnExceptionLogged; procedure SetOnExceptionLogged(const V: TOnExceptionLogged);
     // Method-style accessors for the read-only properties -- needed for
     // IDebugTarget. Declared as functions; the field-backed property
@@ -2086,8 +2134,10 @@ begin
   FCounting := TCountingPatchTable.Create(CountingMemoryAccess);
   FForeignInt3Noticed := TList<UInt64>.Create;
   FInt3Tombstones := TDictionary<UInt64, Boolean>.Create;
+  FTrapArmedAt := TDictionary<DWORD, UInt64>.Create;
   FModuleEventsSeenInCall := TList<TModuleEventSeenInCall>.Create;
   InitializeCriticalSection(FQueueLock);
+  InitializeCriticalSection(FSampleBytesLock);
   FFirstBreak             := False;
   FRunning                := False;
   FPendingContinueStatus  := DBG_CONTINUE;
@@ -2131,9 +2181,13 @@ begin
   FFinalizerCache.Free;
   FForeignInt3Noticed.Free;
   FInt3Tombstones.Free;
+  FTrapArmedAt.Free;
   FModuleEventsSeenInCall.Free;
   FCounting.Free;
   FPatchMap.Free;
+  FSamplingListener := nil;
+  FSampleBytes.Free;
+  DeleteCriticalSection(FSampleBytesLock);
   DeleteCriticalSection(FQueueLock);
   inherited;
 end;
@@ -2748,6 +2802,119 @@ begin
   Result := WriteProcessMemory(FProcess, Pointer(VA), @B, 1, Written) and (Written = 1);
   VirtualProtectEx(FProcess, Pointer(VA), 1, OldProt, Dummy);
   FlushInstructionCache(FProcess, Pointer(VA), 1);
+end;
+
+// The sampler's copy is changed in the same critical section as the byte, and
+// on the side that keeps a raw read of the target correct at every moment: a
+// $CC is entered before it is written, a restored byte leaves after. A reader
+// that overlays the copy on a raw read made under the same lock therefore never
+// sees one of our $CC bytes without its program byte.
+function TWinDebugger.WriteBreakpointByte(VA: UInt64; Value, ProgramByte: Byte): Boolean;
+begin
+  if FSampleBytes = nil then
+    Exit(WriteByte(VA, Value));
+  EnterCriticalSection(FSampleBytesLock);
+  try
+    if Value = $CC then
+      FSampleBytes.AddOrSetValue(VA, ProgramByte);
+    Result := WriteByte(VA, Value);
+    if (Value <> $CC) or not Result then
+      FSampleBytes.Remove(VA);
+  finally
+    LeaveCriticalSection(FSampleBytesLock);
+  end;
+end;
+
+{ ISamplingSupport }
+
+procedure TWinDebugger.SetSamplingListener(const Listener: ISamplingListener);
+begin
+  if Listener = nil then begin
+    FSamplingListener := nil;
+    FSamplingBusy := False;
+    EnterCriticalSection(FSampleBytesLock);
+    try
+      FreeAndNil(FSampleBytes);
+    finally
+      LeaveCriticalSection(FSampleBytesLock);
+    end;
+    Exit;
+  end;
+  // The breakpoint bytes in the target now, before the first sample.
+  EnterCriticalSection(FSampleBytesLock);
+  try
+    if FSampleBytes = nil then
+      FSampleBytes := TDictionary<UInt64, Byte>.Create;
+    FSampleBytes.Clear;
+    for var I := 0 to FBreakpoints.Count - 1 do
+      if FBreakpoints[I].IsPlanted then
+        FSampleBytes.AddOrSetValue(FBreakpoints[I].VA, FBreakpoints[I].OrigByte);
+  finally
+    LeaveCriticalSection(FSampleBytesLock);
+  end;
+  FSamplingListener := Listener;
+  for var KV in FThreads do
+    if KV.Value <> 0 then
+      Listener.ThreadStarted(KV.Key, KV.Value);
+  FSamplingBusy := not SamplingEngineBusy;
+  SyncSamplingBusy;
+end;
+
+function TWinDebugger.ExportedRoutineAt(VA: UInt64; out Name: string; out EntryVA: UInt64): Boolean;
+begin
+  var Offset: UInt64;
+  Result := ExportedSymbolAt(VA, Name, Offset, EntryVA);
+end;
+
+function TWinDebugger.SamplingEngineBusy: Boolean;
+begin
+  Result := FIsStopped or (FStepTid <> 0) or (FInRemoteCall <> 0) or (FRearmHeld.Count > 0) or
+    (FPendingRearms.Count > 0) or FPauseRequested;
+end;
+
+procedure TWinDebugger.SyncSamplingBusy;
+begin
+  if FSamplingListener = nil then
+    Exit;
+  var Busy := SamplingEngineBusy;
+  if Busy = FSamplingBusy then
+    Exit;
+  FSamplingBusy := Busy;
+  FSamplingListener.EngineBusyChanged(Busy);
+end;
+
+procedure TWinDebugger.TellSamplerAboutThread(Tid: DWORD; Handle: THandle; Started: Boolean);
+begin
+  if FSamplingListener = nil then
+    Exit;
+  if Started then begin
+    if Handle <> 0 then
+      FSamplingListener.ThreadStarted(Tid, Handle);
+  end
+  else
+    FSamplingListener.ThreadEnded(Tid);
+end;
+
+function TWinDebugger.ReadProgramBytesAnyThread(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
+var
+  Got: SIZE_T;
+begin
+  if (FProcess = 0) or FHasExited or (Size = 0) then
+    Exit(False);
+  EnterCriticalSection(FSampleBytesLock);
+  try
+    Result := ReadProcessMemory(FProcess, Pointer(VA), Buf, Size, Got) and (Got = Size);
+    if Result and (FSampleBytes <> nil) then
+      for var KV in FSampleBytes do
+        if (KV.Key >= VA) and (KV.Key - VA < Size) then
+          PByte(NativeUInt(Buf) + NativeUInt(KV.Key - VA))^ := KV.Value;
+  finally
+    LeaveCriticalSection(FSampleBytesLock);
+  end;
+  // The counting spans last, as in OverlayProgramBytes; their table has a lock
+  // of its own and is read from any thread.
+  if Result and FCounting.Active then
+    FCounting.Overlay(VA, Buf, Size);
 end;
 
 function TWinDebugger.PatchMemoryAccess: TCodePatchMemory;
@@ -4192,7 +4359,7 @@ begin
     RememberBreakpointByte(BP.VA);
     Exit;
   end;
-  if not WriteByte(BP.VA, $CC) then
+  if not WriteBreakpointByte(BP.VA, $CC, BP.OrigByte) then
     DapLog(Format('PlantInt3 FAIL WriteByte VA=$%x LastError=%d', [BP.VA, GetLastError]))
   else begin
     BP.IsPlanted := True;
@@ -4420,7 +4587,7 @@ begin
   // believes its byte is in place.
   var ProbeByte: Byte;
   if not FPatchMap.HoldsInt3At(VA, ProbeByte) then
-    WriteByte(VA, FBreakpoints[Holder].OrigByte);
+    WriteBreakpointByte(VA, FBreakpoints[Holder].OrigByte, FBreakpoints[Holder].OrigByte);
   for var I := 0 to FBreakpoints.Count - 1 do begin
     if (FBreakpoints[I].VA <> VA) or not FBreakpoints[I].IsPlanted then
       Continue;
@@ -4463,7 +4630,7 @@ begin
   var ProbeByte: Byte;
   if FPatchMap.HoldsInt3At(BP.VA, ProbeByte) then
     Exit;
-  WriteByte(BP.VA, BP.OrigByte);
+  WriteBreakpointByte(BP.VA, BP.OrigByte, BP.OrigByte);
 end;
 
 function TWinDebugger.PlantCopiesOf(VA: UInt64): TArray<UInt64>;
@@ -4780,6 +4947,7 @@ begin
   Ctx.ContextFlags := CONTEXT_CONTROL;
   if not GetThreadContext(TH, Ctx) then
     Exit;
+  FTrapFlagPc := Ctx.Rip;
   if Enable then
     Ctx.EFlags := Ctx.EFlags or TRAP_FLAG
   else
@@ -4789,7 +4957,14 @@ end;
 
 procedure TWinDebugger.SetTrapFlag(TID: DWORD; Enable: Boolean);
 begin
-  SetThreadTrapFlag(TID, Enable);
+  FTrapFlagPc := 0;
+  var Done := SetThreadTrapFlag(TID, Enable);
+  // Cleared, or never set: nothing is owed by this thread any more. Set: it
+  // owes a single step from the address it was armed at.
+  if not Enable then
+    FTrapArmedAt.Remove(TID)
+  else if Done then
+    FTrapArmedAt.AddOrSetValue(TID, FTrapFlagPc);
 end;
 
 procedure TWinDebugger.SetRIP(TID: DWORD; NewRIP: UInt64);
@@ -7317,7 +7492,21 @@ begin
   // synthetic call counts too.
   if FPendingRearms.Count > 0 then
     SetRearmEventSinceOnVA(Ev.dwThreadId, True);
+  // An exception of a thread whose trap flag was set -- its single step, or a
+  // fault or breakpoint its instruction raised instead -- is the event it
+  // owed; so is its end. (Another event of the thread, a module load during a
+  // system call, leaves the flag armed for the instruction after it.)
+  if (FTrapArmedAt.Count > 0) and
+     ((Ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT) or (Ev.dwDebugEventCode = EXIT_THREAD_DEBUG_EVENT)) then
+    FTrapArmedAt.Remove(Ev.dwThreadId);
   FRearmArmedInEventTid := 0;
+  // While a debug event is in the engine's hands the kernel holds every thread
+  // of the program: a sample taken now would measure the debugger. The
+  // continue tells the sampler again (ContinueEvent).
+  if (FSamplingListener <> nil) and not FSamplingBusy then begin
+    FSamplingBusy := True;
+    FSamplingListener.EngineBusyChanged(True);
+  end;
   FEventInHand := Default(TEventInHand);
   FEventInHand.Pending   := True;
   FEventInHand.ProcessId := Ev.dwProcessId;
@@ -7338,7 +7527,9 @@ end;
 function TWinDebugger.ContinueEvent(ProcessId, ThreadId, Status: DWORD): Boolean;
 begin
   // Every continue: no event is released into a process where a thread that
-  // owes a re-arm runs and the others are not held (ApplyRearmHold).
+  // owes a re-arm runs and the others are not held (ApplyRearmHold). A sampler
+  // is busy from the event on (NoteEventInHand), so the hold never meets a
+  // thread the sampler has suspended.
   if (FPendingRearms.Count > 0) or (FRearmHeld.Count > 0) then
     RearmOwnersChanged;
   // The hold's watchdog measures the silence from here.
@@ -7348,6 +7539,10 @@ begin
   // another thread's id fails and leaves it outstanding.
   if Result and (FEventInHand.ThreadId = ThreadId) and (FEventInHand.ProcessId = ProcessId) then
     FEventInHand.Pending := False;
+  // Once the program runs again, the sampler learns whether the engine still
+  // holds it (a stop, a step, a call, the re-arm hold).
+  if FSamplingListener <> nil then
+    SyncSamplingBusy;
 end;
 
 function TWinDebugger.SafeStatusForAFailedTrapHandler(const InHand: TEventInHand): DWORD;
@@ -7494,8 +7689,10 @@ function TWinDebugger.ContinueTheEventInHandSafely(const Failure: string): Boole
     AbandonTheStepOf(InHand.ThreadId);
     case InHand.EventCode of
       CREATE_THREAD_DEBUG_EVENT:
-        if (InHand.NewThreadHandle <> 0) and not FThreads.ContainsKey(InHand.ThreadId) then
+        if (InHand.NewThreadHandle <> 0) and not FThreads.ContainsKey(InHand.ThreadId) then begin
           FThreads.Add(InHand.ThreadId, InHand.NewThreadHandle);
+          TellSamplerAboutThread(InHand.ThreadId, InHand.NewThreadHandle, True);
+        end;
       EXIT_THREAD_DEBUG_EVENT:
         CompletePendingRearm(InHand.ThreadId, False, 'the handler of its exit failed');
       EXCEPTION_DEBUG_EVENT: begin
@@ -7661,6 +7858,9 @@ begin
   FStepMode              := smNone;
   FIsStopped             := True;
   FPendingContinueStatus := DBG_CONTINUE;
+  // No sample is taken while the program is stopped.
+  if FSamplingListener <> nil then
+    SyncSamplingBusy;
   // A new stop, a new stack. The frames cache is keyed by TID+RIP+RSP, and two
   // stops can share all three: one routine called from two sites of the same
   // frame reaches its breakpoint at the same RIP and RSP, with a different
@@ -7732,6 +7932,7 @@ begin
   FImageBase := UInt64(Ev.CreateProcessInfo.lpBaseOfImage);
   FImageSize := ReadImageSizeOf(FImageBase);
   FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateProcessInfo.hThread);
+  TellSamplerAboutThread(Ev.dwThreadId, Ev.CreateProcessInfo.hThread, True);
   FRunning := True;
   // Per the debug-event contract the receiver owns hFile and must close it
   // (hProcess/hThread stay system-managed).
@@ -7759,6 +7960,7 @@ end;
 procedure TWinDebugger.HandleCreateThread(const Ev: TDebugEvent);
 begin
   FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread);
+  TellSamplerAboutThread(Ev.dwThreadId, Ev.CreateThread.hThread, True);
   // A thread born while a per-thread step is in flight must also be frozen, else
   // it would run free alongside the single stepped thread. It is thawed with the
   // rest at the next reported stop.
@@ -7802,6 +8004,8 @@ begin
     ThawStepFrozenThreads;
     FStepMode := smNone;
   end;
+  // The sampler keeps a handle of its own; it is told before the engine's goes.
+  TellSamplerAboutThread(Ev.dwThreadId, 0, False);
   if FThreads.TryGetValue(Ev.dwThreadId, TH) then begin
     CloseHandle(TH);
     FThreads.Remove(Ev.dwThreadId);
@@ -11723,8 +11927,10 @@ begin
 
         // Track threads born/dying while the call runs so a skip on a brand-new
         // thread can still resolve its handle through ThreadHandle().
-        if Ev.dwDebugEventCode = CREATE_THREAD_DEBUG_EVENT then
-          FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread)
+        if Ev.dwDebugEventCode = CREATE_THREAD_DEBUG_EVENT then begin
+          FThreads.AddOrSetValue(Ev.dwThreadId, Ev.CreateThread.hThread);
+          TellSamplerAboutThread(Ev.dwThreadId, Ev.CreateThread.hThread, True);
+        end
         else if Ev.dwDebugEventCode = EXIT_THREAD_DEBUG_EVENT then begin
           // Out of the hold's set before its handle is closed, and the re-arm
           // it owed (a breakpoint it stepped off during the call) completes.
@@ -11732,6 +11938,7 @@ begin
           FRearmExemptOwners.Remove(Ev.dwThreadId);
           if Ev.dwThreadId <> FStoppedTid then
             CompletePendingRearm(Ev.dwThreadId, False, 'the thread exited during a synthetic call');
+          TellSamplerAboutThread(Ev.dwThreadId, 0, False);
           var DeadTH: THandle;
           if FThreads.TryGetValue(Ev.dwThreadId, DeadTH) then begin
             CloseHandle(DeadTH);
@@ -12050,6 +12257,12 @@ end;
 procedure TWinDebugger.Terminate;
 begin
   if FProcess = 0 then Exit;
+  // A sampler still listening takes no sample from here on: nothing it
+  // suspended may be raising an exception while the detach drains events.
+  if FSamplingListener <> nil then begin
+    FSamplingListener.EngineBusyChanged(True);
+    SetSamplingListener(nil);
+  end;
   // Attach mode + KillOnDetach=False: detach without killing the target.
   // DebugActiveProcessStop drops the debugger relationship; the target
   // resumes as a normal non-debugged process.
@@ -12093,7 +12306,11 @@ begin
     //      still in flight, and an explicit SuspendThread outlives the detach:
     //      those threads would stay parked forever in a process that carries on
     //      running. Only this branch needs it -- the kill branch above ends the
-    //      process, which makes its suspend counts moot.
+    //      process, which makes its suspend counts moot. Such a step leaves
+    //      more armed than the freeze: its one-shots go back below with every
+    //      other byte, and the trap flag of a thread it was single-stepping is
+    //      cleared, and a single step already raised awaited, with the other
+    //      trap flags the engine set (FTrapArmedAt, ThreadsBehindARestoredByte).
     // And before any of that, while the stop still holds: release what the
     // evaluations of this stop left in the process, which carries on running.
     if FIsStopped then
@@ -12233,10 +12450,20 @@ function TWinDebugger.ThreadsBehindARestoredByte: TArray<DWORD>;
     Result := FPendingRearms.TryGetValue(Tid, Pending) and (Pc <> Pending.VA);
   end;
 
+  // Any single step the engine armed: a step that was running when the detach
+  // came (a range step over single-stepping a long line, a step into), a
+  // thread whose step another thread's stop cut short. Past the address it
+  // was armed at, the instruction has run and the trap is on its way.
+  function OwesAStepTrap(Tid: DWORD; Pc: UInt64): Boolean;
+  begin
+    var ArmedAt: UInt64;
+    Result := FTrapArmedAt.TryGetValue(Tid, ArmedAt) and (Pc <> ArmedAt);
+  end;
+
 begin
   Result := nil;
   if (FBreakpoints.Count = 0) and (not FPatchMap.Active) and (FPendingRearms.Count = 0) and
-     (FInt3Tombstones.Count = 0) then
+     (FInt3Tombstones.Count = 0) and (FTrapArmedAt.Count = 0) then
     Exit;
   // The thread a stop is held on has its event in our hands already.
   var HeldTid: DWORD := 0;
@@ -12251,8 +12478,18 @@ begin
       var Regs: TRegisterSnapshot;
       if (not ReadThreadRegisters(KV.Key, Regs)) or (Regs.Pc = 0) then
         Continue;
-      if OwesABreakpointTrap(Regs.Pc) or OwesAReArmStep(KV.Key, Regs.Pc) then
+      if OwesABreakpointTrap(Regs.Pc) or OwesAReArmStep(KV.Key, Regs.Pc) or OwesAStepTrap(KV.Key, Regs.Pc) then
         Result := Result + [KV.Key];
+      // Taken away while the thread cannot run: cleared after the resume, a
+      // thread still on the address it was armed at could execute it first and
+      // raise a single step nobody waits for. One past it, its trap is raised
+      // already and the drain waits for it.
+      var ArmedAt: UInt64;
+      if FTrapArmedAt.TryGetValue(KV.Key, ArmedAt) then begin
+        DapLog(Format('Detach: tid %d had its trap flag armed at $%x and stands at $%x: cleared%s',
+          [KV.Key, ArmedAt, Regs.Pc, IfThen(Regs.Pc <> ArmedAt, ', its single step awaited', '')]));
+        SetTrapFlag(KV.Key, False);
+      end;
     finally
       if Suspended then
         ResumeThread(KV.Value);

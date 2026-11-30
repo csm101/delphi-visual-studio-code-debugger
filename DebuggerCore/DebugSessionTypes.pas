@@ -421,7 +421,7 @@ type
   /// session"). A front end parses its own wire format into it; the core
   /// validates it (<c>TProfilerHost.ValidateSpec</c>).</summary>
   TProfileSpec = record
-    /// <summary><c>coverage</c>. Empty means NO collection is asked for: the
+    /// <summary><c>coverage</c> or <c>sampling</c>. Empty means NO collection is asked for: the
     /// field every option record is tested by, so that a record nobody
     /// initialised asks for nothing.</summary>
     Mode: string;
@@ -451,6 +451,9 @@ type
     /// a $CC the debugger counts (one debug event per pass) instead of a
     /// one-shot that reads "1+".</summary>
     ExactCounts: Boolean;
+    /// <summary>Sampling: milliseconds between two ticks of the sampler; 0
+    /// takes the default (1 ms).</summary>
+    IntervalMs: Integer;
     /// <summary>Whether a collection is asked for.</summary>
     function Requested: Boolean;
   end;

@@ -122,7 +122,7 @@ To attach to processes owned by another user or elevated targets, run the client
 
 ## Tool surface
 
-70 tools. `initialize` also answers an `instructions` string
+76 tools. `initialize` also answers an `instructions` string
 (`McpProfilerTools.SERVER_INSTRUCTIONS`): the debugging workflow and the
 coverage workflows (a run, several programs into one session, the reference)
 in a paragraph, which a client hands to its model with the tool list, so the
@@ -590,7 +590,7 @@ percentage of.
 
 | field | meaning |
 |---|---|
-| `mode` | `"coverage"` — the default, and the only mode yet. `sampling` and `instrumenting` are refused by name |
+| `mode` | `"coverage"` — the default — or `"sampling"` (see "Sampling: where the time goes"). `instrumenting` is refused by name |
 | `include` | what to measure: `kind:pattern` entries with `*` and `?` — `unit:`, `file:`, `class:`, `routine:`, `module:`; an entry with no kind is a unit. Default: every source file that is found under the session's `sourceRoot` (the additional search paths are not part of it); without a `sourceRoot`, the main module |
 | `exclude` | entries of the same form to leave out; exclusion wins |
 | `name` | a name for the stored session; it goes into the session id |
@@ -600,9 +600,9 @@ percentage of.
 | `exactCounts` | `true`: count the lines no cheap counting probe fits too (else they read `N+`), at a debug event per pass |
 | `acceptBreakpointBytesLeftBehind` | required (`true`) to collect in a process attached with `killOnDetach` false — see below |
 
-A field the plan names for a later increment (`level`, `intervalMs`) is
-refused by name, and so is an unknown one: nobody should believe a sampler is
-in force. A malformed scope entry is
+A field the plan names for a later increment (`level`) is refused by name, and
+so is an unknown one; `intervalMs` belongs to a sampling collection and is
+refused on a coverage one. A malformed scope entry is
 refused naming every offender. A refused `profile` -- an `appendTo` that names
 no session and a `reference` that cannot be read included -- refuses the
 launch before a process exists, and nothing of it stays on disk.
@@ -957,8 +957,75 @@ What is measured, and what is not:
   not recorded: its probe is put back when the call ends.
 - Two different images of the same file name in one process are measured as
   one module.
-- Not built yet: the sampling and instrumenting profilers, a DDK project as
-  the `reference` field of a collection (`coverage_reference` takes one).
+- Not built yet: the instrumenting profiler, a DDK project as the `reference`
+  field of a collection (`coverage_reference` takes one).
+
+### Sampling: where the time goes
+
+`docs/PROFILER_COVERAGE_PLAN.md`, increment 13; mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Sampling profiler". A thread of the server
+looks at every thread of the program at a fixed interval and records its stack;
+the tables say which routines, lines and call paths the samples fell in.
+
+**Arming.** The same tools as coverage with `mode: "sampling"`: `profile` on a
+launch or attach tool, `profile_start`, `profile_run` (`mode` and `intervalMs`
+are its arguments). It takes `name`, `startPaused` and **`intervalMs`**
+(milliseconds between samples, 1..1000, default 1; the interval really got --
+about 1.4 ms for 1 -- is in `profile_status` as `meanIntervalMs` and in every
+table's header). `include`, `exclude`, `reference`, `appendTo` and
+`exactCounts` are refused by name: a sampler measures the whole process, and
+the query tools filter. One collection per debug session: sampling and coverage
+are not collected together (each in its own session, one after the other). A
+sampling collection writes nothing into the program, so an attach with
+`killOnDetach` false needs no acceptance. A session id ends in `-sampling`.
+
+**What a number is.** A sample is one thread at one tick. `incl` counts a
+sample once when the routine is anywhere on the thread's stack, `excl` when it
+is the leaf. The `_cpu` columns count only the samples of a thread that **ran**
+since its previous tick (its cycle counter moved by 50 µs or more) and whose
+leaf is not a **wait frame** (`[wait]`: a kernel or message wait of `ntdll` /
+`win32u`). A thread that did not run is not suspended: its sample is a wall
+sample on the stack it had last time. No sample is taken while the debugger
+holds the program -- a stop, a step, an evaluation, a debug event in hand --
+so a program that passes a breakpoint that does not stop at a high rate is
+sampled only between passes. Every query reads the database, so it works
+after the program is gone and from another server process.
+
+| tool | answers |
+|---|---|
+| `profile_hotspots` | `id incl excl incl_cpu excl_cpu %  routine [wait]`, ordered by `excl_cpu` by default (`exclusive: false` for inclusive, `cpuOnly: false` for wall samples with wait frames shown); `%` is of the column's total named in the header; `top` (30), `filter` |
+| `profile_flat` | the same, by inclusive CPU samples; `top` (50), `filter` |
+| `profile_tree` | `node depth incl excl incl_cpu excl_cpu  routine`: one root per thread (`thread <tid>`); `nodeId` lists that node's children, largest first, `+` marks a node with children; node ids hold until the next write of a running collection |
+| `profile_callers`, `profile_callees` | `id samples  routine`: the routines that stood directly under (callers) or over (callees) `routine` -- a method id from `profile_hotspots`, or a name or `*` pattern (of several, the one with the most samples, and the header says how many matched) -- on a stack, with the samples of each edge |
+| `profile_threads` | `tid samples cpu %cpu first_ms last_ms`, and the routine the thread spent most samples in as the leaf |
+| `profile_annotate_source` | `line incl excl incl_cpu excl_cpu  source`: excl by the line of the program counter, incl by the line of each frame (a call site, or the line itself); `routine`, `context`; `onlyUncovered` is refused |
+| `profile_report` | the ten hottest routines by CPU, the runs, the threads, and the database's path |
+| `profile_status` | JSON: `samples`, `cpuSamples`, `intervalMs`, `meanIntervalMs`, `timer`, `ticks`, `ticksSkipped`, `captures`, `capturesLost`, `meanCaptureUs`, `threads`, `threadsSeen`, `framesInNoModule`, `samplerCpuMs`, `elapsedMs`, `cycleThreshold`, `wow64Suspend`, `stops` |
+
+`profile_run` answers `samples` and `cpuSamples` beside the run's state. A
+coverage query tool (`coverage_summary`, `coverage_uncovered`, `coverage_diff`)
+asked about a sampling session, or a sampling one about a coverage session,
+says which tools read it.
+
+Every table starts with the same header:
+
+```text
+session=20261130-132114-SamplingSample-sampling mode=Sampling state=ready samples=4305 cpu=1076 duration=1.5 s
+counts are samples (one thread at one tick); incl = routine on the stack, excl = routine on top; *_cpu = only ticks in which the thread ran and was not in a wait
+how: the program ended; interval 1 ms asked, 1.398 ms got (high-resolution waitable timer); ticks 1079, skipped 2 (debugger holding the program or paused); samples 4305, cpu 1079; captures 1083, lost 0, 22.7 us each; frames in no module 1; sampler cpu 27 ms in 1551 ms
+```
+
+**Naming.** A frame is named from its module's code map (routine, source file
+and line, the same routine rows a coverage session has), else the export at or
+below it (`ntdll.dll!NtWaitForSingleObject`), else `<module>!(no symbols)`;
+code of no module is `(code in no module)`. A package unloaded during the
+collection is named from its file. A frame inside a counting probe's
+trampoline is the probe's line.
+
+**Cost** (x64 / x86): one capture 23 / 45 µs; the sampler thread 2 to 4 % of a
+core at 1 ms; a single-threaded program 2 to 10 % slower than under the
+debugger alone, one whose threads contend for a lock more (eight workers on
+the memory manager: +24 %).
 
 No raw DAP identifiers cross the boundary: frames carry a semantic `index`,
 breakpoints a `file|line` id, variables a formatted value.

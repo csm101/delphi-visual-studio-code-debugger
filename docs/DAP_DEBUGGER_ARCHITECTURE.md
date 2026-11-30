@@ -2059,6 +2059,18 @@ engine (`ThreadsBehindARestoredByte`) finds every thread whose program counter
 is one past an address that held a byte of ours, and every thread that owes a
 re-arm and stands past its instruction, without keeping it suspended (a thread
 suspended while it raises would queue its event after the detach, to nobody).
+The same holds for every trap flag the engine set and no exception of the
+thread has answered yet (`FTrapArmedAt`, kept by `SetTrapFlag` with the program
+counter it was armed at, cleared in `NoteEventInHand` by an exception or the
+thread's exit): a step that was running when the detach came (a range step
+single-stepping a long line), or a thread whose step another thread's stop cut
+short. While the thread is suspended for the look, its flag is cleared; past
+the address it was armed at, the instruction has run, the single step is on its
+way and the drain waits for it. Until 2026-11-30 `ThawStepFrozenThreads` only
+zeroed `FStepTid` and the flag stayed: the detached program died of an
+unhandled `$80000004` whenever the stepping thread had not run its instruction
+yet -- always when another party of the program held that thread suspended
+across the detach (`Detach_WhileAStepOverSingleStepsALongLine_...`).
 The held event is released -- under the event thread's id, and with the status
 that stop asked for (`FPendingContinueStatus`, consumed like every other
 resume): at a first-chance exception stop that is "not handled", so the
@@ -2859,7 +2871,16 @@ heap). Native:
 | `coverage_method`, `coverage_file` | lines, lines covered; calls (routine); routines, routines covered (file) |
 | `reference` | the binaries that fix the total: path, module, size, time stamp, format, when read, lines, stale files |
 | `notice` | what was noticed instead of used silently, one per kind, module and file |
-| `sample_line`, `line_stat` | per (file, line, method), for sampling and line-level time; empty until their increments |
+| `sample_line`, `line_stat` | per (file, line, method): samples (written by a sampling collection, "Sampling profiler"), and line-level time (empty until its increment) |
+
+A sampling session writes the shared `thread`, `sample_stat`, `sample_tree`
+and `sample_edge` as the reference does (one tree root per thread, method
+-1), `session.mode = 'Sampling'` as the reference spells it, and `method` rows
+through the same identity as coverage's (`RegisterSampledModule`: a module's
+sampled records register their files and routines and write no coverage
+line); routines known without a source line (an export, `(no symbols)`) get a
+`method_identity` of their own (`EnsureMethod`, keyed by module, unit, name
+and start).
 
 What sharing forced:
 
@@ -5415,8 +5436,8 @@ length desynchronises and raises them — which is how the VEX work was confirme
 walk described above answers "where is this thread" once per stop and may take a
 millisecond. A sampler asks a thousand times a second, of a thread it has
 suspended for that purpose only, so it has walkers of its own: no dbghelp, no
-symbol provider, nothing that belongs to the pump thread. They are built and
-proven; the sampler that will call them is increment 13. The x86 one already
+symbol provider, nothing that belongs to the pump thread. The sampling profiler
+of increment 13 calls them ("Sampling profiler" below). The x86 one already
 has a second user: since 0.9.4 the stop-time call stack of a 32-bit target is
 built on it (`TWin32Debugger.WalkRawFrames`, "The walk is a seam" above),
 through `WalkFrames`, which returns each frame with its registers, and
@@ -5651,11 +5672,9 @@ not show in 300 000 samples.
   measured. `TSampleWalk.StackBytesNeeded` says what each walk used.
   `ReadBeyondCopy` lets a walk read on, and is only sound while the thread is
   still suspended.
-- **`ReadProgramBytes` belongs to the pump thread.** A sampler on its own
-  thread needs the cold reads served some other way (a lock round the
-  breakpoint list and the patch map, or the reads handed to the pump thread).
-  With only `$CC` patches the difference between raw and overlaid bytes is one
-  case: a thread inside an epilogue with a patch on a later instruction of it.
+- **`ReadProgramBytes` belongs to the pump thread.** The sampler of increment
+  13 reads through `ISamplingSupport.ReadProgramBytesAnyThread` instead
+  ("Sampling profiler", "The program's bytes").
 - **x64, function tables added at run time** (`RtlAddFunctionTable`, a JIT) are
   not consulted: such code is "code of no module".
 - **x64, version 2 unwind information**: the epilogue is found from the code,
@@ -5679,8 +5698,215 @@ not show in 300 000 samples.
 - **Code that changes after it was read** (a program that rewrites itself) is
   walked with what was read first.
 - **A program counter in memory the engine allocated** (the trampolines of
-  increment 10) is code of no module; mapping it back to the line it stands
-  for is the business of whoever owns the trampolines.
+  increment 10) is code of no module unless the sampler has a `PcMapper`; the
+  sampling profiler sets the engine's (`IStackSampleTarget.SamplePcMapper`).
+
+## Sampling profiler
+
+`DebuggerCore\SamplingProfiler.pas` (`TSamplingProfiler`), `SamplingSupport.pas`
+(`ISamplingSupport`, `ISamplingListener`), `SamplingReport.pas` (the text
+tables); `PROFILER_COVERAGE_PLAN.md`, increment 13. Front-end neutral like
+`TCoverageCollector`: `TProfilerHost` owns it for a collection with
+`mode = "sampling"`, and the MCP server reaches it only through the host and
+the store. Nothing of it exists, and the engine's hooks are one nil test each,
+while no sampling collection runs.
+
+### The sampler thread
+
+A thread of its own (`TSamplerThread`, "DelphiDebugger sampler", priority
+highest) -- never the pump thread, where a slow tool handler would open gaps.
+It waits on a periodic high-resolution waitable timer (`intervalMs`, default
+1, at most 1000) and at each tick (`TSamplerCore.TickOnce`) looks at every
+thread of the program:
+
+1. **The cycle counter.** `QueryThreadCycleTime`; a thread whose counter moved
+   by less than `SAMPLING_CYCLE_THRESHOLD_US` (50 µs at the processor's nominal
+   rate, calibrated against the performance counter when the collection binds
+   to the process) since its previous tick **did not run**: it is not
+   suspended, and the sample is counted on the stack captured last time, as a
+   wall sample without CPU. A thread seen for the first time is captured.
+2. Otherwise **a capture** (`TStackSampler.Capture`: suspend, context, one copy
+   of the stack, resume), the walk over the copy after the resume, each frame
+   turned into a key (module mapping id, RVA; a return address stands for the
+   call before it, so RVA - 1), and the path added to a raw tree per thread.
+   A CPU sample. No naming, no dbghelp, no symbol provider.
+
+**The threshold, measured** (`DevTools\SamplingCost -cycles`, every thread
+captured at every tick, `SamplingSample -blocked 1500`, about 7 600 moves per
+bitness): a blocked or suspended thread's counter moves 2 to 16 µs per tick
+(the cost of its own suspend and resume; 99.9 %), a running thread's 512 to
+2 048 µs; between 16 and 512 µs lie 13 (x64) and 12 (x86) moves. 50 µs is in
+the gap with a factor 3 to either side.
+
+**A sample's two kinds.** Wall: every thread at every tick taken. CPU: the
+thread ran since its previous tick, and its leaf -- past frames in code of no
+module -- is not a wait frame. Wait frames are the exports of `ntdll.dll` and
+`win32u.dll` a blocked thread sits in (`IsWaitRoutine`: the `Nt`/`Zw` system
+calls whose name starts with `Wait`, `DelayExecution`, `RemoveIoCompletion`,
+`ReplyWaitReceivePort`, `UserGetMessage`, `UserMsgWaitForMultipleObjects`,
+`UserWaitMessage`, `UserRealWaitMessage`, `SignalAndWaitForSingleObject`),
+marked `is_wait_frame` in the `method` table.
+
+**Timer.** A periodic timer, not a relative one set again after each tick: that
+added the tick and the timer's slack to every interval. Asked for 1 ms, the
+machine gives a mean of 1.40 to 1.43 ms either way, with or without
+`timeBeginPeriod(1)`, which is therefore not called (the plan's "raise the
+system timer resolution" is not needed: the high-resolution timer does not
+depend on it). The interval really got is recorded in every segment's note and
+reported (`meanIntervalMs`). Before Windows 10 1803 (no high-resolution timer)
+the resolution is raised for the collection's length, and a plain waitable
+timer used.
+
+### No samples while the engine holds the program
+
+The engine tells the sampler (`ISamplingListener.EngineBusyChanged`, on the
+pump thread) when it makes the program stand still for its own purposes, and a
+tick then takes nothing (`ticksSkipped`):
+
+- a debug event in the engine's hands (`NoteEventInHand` until the continue:
+  the kernel holds every thread of the program meanwhile);
+- a reported stop (`FIsStopped`), a step in flight (`FStepTid`, step
+  isolation), a synthetic call (`FInRemoteCall`), the re-arm hold
+  (`FRearmHeld`, `FPendingRearms`), a pause requested.
+
+The continue re-evaluates (`SyncSamplingBusy` after `ContinueDebugEvent`).
+Going busy takes the gate's capture lock, so it returns only once no thread is
+suspended by the sampler: the re-arm hold and step isolation never meet a
+thread the sampler holds. `Terminate` tells the listener "busy" and removes it
+before anything else. A sampling collection is therefore blind to a program
+that passes a breakpoint that does not stop thousands of times a second (every
+pass is a debug event): it measures the time between.
+
+### Threads and modules
+
+The engine reports every thread (`ThreadStarted` at the create event, at the
+attach, and for every thread known when the listener is set; `ThreadEnded` at
+the exit event, before it closes its handle). The gate duplicates the handle
+and posts it to an inbox the sampler thread empties at each tick; the module
+mappings go through the same inbox (`ModuleAdded` / `ModuleRemoved`, from the
+session's module events, each mapping with an id of its own), and into the
+walkers' `TSampleModuleTable`, which has its own lock. A sample of a thread
+that has ended fails its suspend and the thread is dropped.
+
+### The program's bytes
+
+The walkers read code (x64 epilogues, x86 code paths) a page at a time, once per
+page, on the sampler thread. **Chosen: read off the pump with a copy of the
+breakpoint bytes, not handed to the pump.** While a listener is set the engine
+keeps, beside every breakpoint byte it writes or takes back
+(`WriteBreakpointByte`, the only path to `WriteByte`), the program's byte in
+`FSampleBytes` under `FSampleBytesLock`; `ReadProgramBytesAnyThread` reads raw
+memory under the same lock and overlays that copy, then the counting spans
+(`TCountingPatchTable.Overlay`, which has its own lock). The `$CC` enters the
+copy before it is written and leaves after the program's byte is back, so a
+read under the lock never sees one of ours without its byte. Handing the reads
+to the pump was not chosen: a cold page would wait for the pump, which a tool
+handler or a symbol load can keep for seconds, and a capture is taken with the
+thread already resumed. Not overlaid: the one-shots of the patch map
+(`TCodePatchMap`, no lock) -- they exist only under a coverage collection, and
+the two kinds of collection do not run together.
+
+### Naming, and the tables
+
+On the pump thread, in batches: every 500 ms while the collection runs, at
+every snapshot (each query tool takes one), at a module's unload, when the
+engine is about to detach or end the program (`EngineGoing`), and at the end.
+Each distinct key is named once (`TFrameNames`):
+
+1. through the session's code map of its mapping (`TLiveCodeAnalysis.TryGetCodeMap`,
+   with the module's debug information loaded synchronously first): the line
+   record that covers the address, registered in the store as coverage
+   registers its records (`RegisterSampledModule`: the same source identity
+   and `method` rows, no coverage lines), so a routine and a line are one row
+   whoever wrote them. An address inside a routine that no record covers is
+   counted for the routine without a line;
+2. a code map still being indexed waits for a later round, except at the end;
+3. a module that went, or one whose session map is unavailable: **a code map
+   built from its file** (`ProfileReference.CodeMapOfFile`: TD32 or `.tds`, MAP,
+   JDBG, no routine analysis), once per file. The unload event comes after the
+   image is unmapped, so the session's map is already gone then (measured:
+   "no module with a readable image is loaded at that address");
+4. otherwise the export at or below the address (`ISamplingSupport.ExportedRoutineAt`,
+   while the module is mapped): `ntdll.dll!NtWaitForSingleObject`;
+5. otherwise `<module>!(no symbols)`; code of no module is one routine,
+   `(code in no module)`.
+
+`WriteResults` copies the raw tree under its lock, names the new keys, merges
+raw nodes whose routines are the same into the named tree (one root per thread,
+method -1, as the reference), and writes, in one transaction, replacing what an
+earlier write left (results are cumulative from the start, as in the
+reference):
+
+| table | content |
+|---|---|
+| `thread` | one row per thread sampled: OS id, samples, first and last ms |
+| `sample_stat` | per routine: `inclusive` (on the stack, once per sample), `exclusive` (the leaf), `inclusive_cpu`, `exclusive_cpu` |
+| `sample_tree` | the named tree; a thread's root has method -1 and no parent; counts as above |
+| `sample_edge` | per (caller, callee) adjacent on a stack: samples |
+| `sample_line` | per (file, line, routine): exclusive by the line of the program counter, inclusive by the line of each frame (a call site, or the leaf's own line), once per sample |
+| `session` | `total_samples`, `samples_with_stack`, `duration_ms` |
+| `segment` | one per write, its note: interval asked and got, ticks and skipped, samples and cpu, captures and lost, cost of a capture, frames in no module, sampler CPU |
+
+### The lifecycle
+
+As coverage's: armed with a launch or attach (`profile`), `profile_start` on a
+live session, `profile_run`; pause and resume (a tick takes nothing while
+paused), clear (a new generation of the raw tree: what was sampled is
+forgotten, threads keep their slots), snapshot, stop, and the end with the
+process, the detach or the kill. A sampling collection takes `name`,
+`startPaused` and `intervalMs`; `include` / `exclude` / `reference` /
+`appendTo` / `exactCounts` are refused by name (it samples the whole process;
+the query tools filter). It writes nothing into the program, so an attach with
+killOnDetach false needs no acceptance.
+
+**Sampling and coverage do not share one collection.** One collection per debug
+session, as before: a coverage collection's counting probes put trampolines in
+the hot paths and its `$CC` forms make debug events the sampler then has to
+skip, so a combined run would measure the probes. They run one after the other,
+each in its own session. (A sampling collection over counting probes armed by
+other means is mapped correctly: samples in a trampoline are attributed to the
+site through the engine's `SamplePcMapper`.)
+
+### WOW64
+
+`Wow64SuspendThread` stays (`TStackSampler.UseWow64Suspend`): that a plain
+`SuspendThread` leaves a valid 32-bit context in the transition window is still
+not proven (`KNOWN_UNKNOWNS.md`), and it costs 41 to 49 µs a capture against 20
+to 25 on x64. `profile_status` says which (`wow64Suspend`).
+
+### Cost
+
+`DevTools\SamplingCost -run` (DAP_LOG=0, median of 3, Ryzen 9 5950X, Windows 11
+26300):
+
+| | x64 | x86 |
+|---|---|---|
+| one capture, suspend to the path in the tree (`SamplingSample -spin`, 5 threads) | 22.7 µs | 45.2 µs |
+| sampler thread CPU at 1 ms (`-spin`, 1 400 ticks) | 2.0 % of a core | 3.3 % |
+| `SamplingSample -spin 2000` wall: undebugged / debugged / sampled | 2 007 / 2 016 / 2 082 ms (+3.3 %) | 2 009 / 2 032 / 2 067 ms (+1.7 %) |
+| `PrebuildIdx -verify -j 1` (TestTarget\Win64\Debug, 26 sidecars) | 1 718 / 1 851 / 2 033 ms (+9.9 %), sampler 2.4 % | -- |
+| `PrebuildIdx -verify -j 8` | 1 210 / 1 316 / 1 631 ms (+24 %), sampler 4.0 % | -- |
+
+Every sidecar verified under sampling (no mismatch). The cost to the program
+grows with its threads: every tick suspends each thread that ran, and a thread
+suspended while it holds a lock stalls the ones waiting for it (eight workers
+contending on the memory manager: +24 %). Naming costs the pump thread a
+synchronous load of the debug information of every module that has samples,
+once.
+
+### Limits
+
+- **A routine that is not in the code map** of a module that has one (the RTL's
+  start-up, in a program whose System unit has no line records) is named by
+  the export at or below the address -- `AcquireExceptionObject` for a frame
+  of the start-up code -- which is the nearest name, not the routine.
+- **Wall samples of a thread that did not run carry its last stack**, which is
+  right for a blocked thread and approximate for one that ran less than 50 µs
+  in a tick.
+- **The re-arm hold, a debug event per pass**: see above.
+- **Thread names** are not read (`thread.name` stays empty).
+- **Node ids of `profile_tree`** hold until the next write of a running
+  collection.
 
 ## Frames versus the active frame
 

@@ -1,6 +1,6 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-29): increments 0 to 12; each
+Decided 2026-11-26. Built so far (2026-11-30): increments 0 to 13; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1964,6 +1964,41 @@ What was built differently from the sections above:
 
 Not done: the "a stage 1 database still opens" test; counts of a package and
 of an attach-armed collection through MCP.
+
+## Verified in increment 13: sampling
+
+2026-11-30. `SamplingProfiler.pas` (`TSamplingProfiler` and its own sampler
+thread), `SamplingSupport.pas` (what the engine offers it off the pump
+thread), `SamplingReport.pas`; tools `profile_hotspots`, `profile_flat`,
+`profile_tree`, `profile_callers`, `profile_callees`, `profile_threads` (76 in
+all); `mode: "sampling"` and `intervalMs` on every `profile`; per-line samples
+in `profile_annotate_source`. Tests in `TEST_CATALOG.md`, "AU"; DevTool
+`SamplingCost`. Suite: 1795 found / 1791 pass / 0 fail / 4 ignored.
+
+- Interval: 1 ms asked gives 1.40-1.43 ms with a periodic high-resolution
+  timer; raising the system timer resolution changed nothing, so it is not
+  done.
+- The cycle-counter rule: a thread whose counter moved less than 50 µs since
+  its last tick is not suspended and gets a wall sample on its last stack.
+  Measured: blocked threads move 2-16 µs, running ones 512-2048 µs.
+- No samples while the engine holds the program: a debug event in hand (the
+  kernel freezes the program meanwhile, which the plan missed), a stop, a
+  step, a debugger-made call, the re-arm hold, a pause request.
+- Program bytes are read off the pump through a lock-protected copy of the
+  breakpoint bytes plus the counting overlay.
+- A package's frames are named from its file: at its unload event the image
+  is already unmapped.
+- Sampling and coverage never share a collection (counting probes would
+  distort the samples).
+- `Wow64SuspendThread` stays; plain `SuspendThread` is still unproven.
+- Cost: one capture 22.7 µs x64, 45.2 µs x86; the sampler uses 2-3 % of a
+  core at 1 ms; a spinning program slows 2-3 %; `PrebuildIdx -verify` +10 %
+  single-threaded, +24 % with eight workers (suspending lock holders in a
+  contended program).
+
+Fixed with it, a defect of the released engine: a clean detach while a step
+ran left the stepping thread's trap flag set, and the detached program died
+of the single step.
 
 ## Verified in increment 12: the sampling walkers
 

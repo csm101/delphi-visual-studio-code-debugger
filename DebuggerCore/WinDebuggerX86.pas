@@ -390,6 +390,7 @@ begin
   Ctx.ContextFlags := WOW64_CONTEXT_CONTROL;
   if not Wow64GetThreadContext(TH, Ctx) then
     Exit;
+  FTrapFlagPc := Ctx.Eip;
   if Enable then
     Ctx.EFlags := Ctx.EFlags or TRAP_FLAG
   else

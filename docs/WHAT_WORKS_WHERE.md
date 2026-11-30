@@ -39,6 +39,7 @@ Configurations:
 | `DebugSessionTests.TWin32RunControlTests` (~54 tests; many run BOTH bitnesses in one test) | B, and one test in D | fixture, every run |
 | `Win32_Bpl_BreakpointInPackage_FiresWithLocals` | D | fixture, every run |
 | `McpE2ETests.TMcpCoverageTests` (coverage through the MCP server: `ProfilerSample.exe`, `CoverageStartSample.exe`, `TestHost.exe` + `TestSubject.bpl`), `CoverageCollectorTests` | A, B, C, D | fixture, every run |
+| `SamplingTests`, `McpE2ETests.TMcpSamplingTests`, `StepDetachTests` (`SamplingSample.exe` + `SamplingPkg.bpl` loaded at run time) | A, B | fixture, every run |
 | `McpE2ETests.TMcpAttachTests` (the attach stops), `McpE2ETests.TMcpCollectionLifecycleTests` (a run that outlasts its call, several programs in one session, the reference, pause / clear, archives, diff: `CoverageAccumA/B/App.exe`, `ProfilerSample.exe`) | A, B | fixture, every run |
 | Hydra2 (real ERP client, multi-BPL) — 64-bit run 2026-07-17, 32-bit run 2026-08-03 | C, D | live, one-off |
 | `AppContainer` (real 32-bit VCL application) | B | live, one-off |
@@ -96,6 +97,12 @@ same holds for B: `dcc32` builds the identical sources.
 | Coverage counts: each line's count equal to the program's own counters (`CountingSample.exe`) | yes | yes | — | — |
 | Coverage with `exactCounts`: the lines no cheap probe fits counted too (``-entered, copied and stepped in place) | yes | yes | — | — |
 | Coverage counts paused, cleared, snapshot, appended, pass by pass | yes | yes | — | — |
+| Sampling: routines in their ratio of work, CPU and wall samples per thread (`SamplingSample.exe`) | yes | yes | — | — |
+| Sampling: no samples during a stop; started on the live session (`profile_start`) | yes | yes | — | — |
+| Sampling: threads and a package that come and go, the package's frames named (`LoadPackage` at run time) | yes | yes | — | — |
+| Sampling over counting probes: trampoline frames attributed to their sites | yes | yes | — | — |
+| Sampling through the MCP server (`profile_hotspots`, `profile_tree`, `profile_callers`, `profile_callees`, `profile_threads`, `profile_annotate_source`) | yes | yes | — | — |
+| A detach while a step over runs (the trap flag taken back) | yes | yes | — | — |
 
 Notes on the starred cells:
 

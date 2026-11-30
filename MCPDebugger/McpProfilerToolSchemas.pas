@@ -32,24 +32,26 @@ const
   SESSION_ID_DESC = 'Stored session: an id, a name only one has, or the database path of an archive. Default: ' +
     'this debug session''s collection, else the last session.';
   AS_IN_START = 'As in profile_start.';
+  AS_IN_REPORT = 'As in profile_report.';
 
 function ProfileOptionProp(Attach: Boolean): TPropSpec;
 begin
-  var Desc := 'Arm a coverage collection with the start, so the first instruction is measured (the call still ' +
-    'stops at entry): {"mode":"coverage"} plus optional fields as in profile_start.';
+  var Desc := 'Arm a collection with the start, so the first instruction is measured (the call still ' +
+    'stops at entry): {"mode":"coverage"} or {"mode":"sampling"} plus optional fields as in profile_start.';
   if Attach then
-    Desc := 'Arm a coverage collection at the attach: {"mode":"coverage"} plus optional fields as in ' +
-      'profile_start. With killOnDetach false it also needs acceptBreakpointBytesLeftBehind: true.';
+    Desc := 'Arm a collection at the attach: {"mode":"coverage"} or {"mode":"sampling"} plus optional fields as ' +
+      'in profile_start. Coverage with killOnDetach false also needs acceptBreakpointBytesLeftBehind: true.';
   Result := Prop('profile', 'object', Desc);
 end;
 
 procedure AddProfilerTools(Tools: TJSONArray);
 begin
   Tools.Add(MakeTool('profile_start',
-    'Start a coverage collection on the live debug session: how often each source line runs from now on ' +
-    '(to measure from the first instruction, pass profile to the launch tool, or use profile_run). One ' +
-    'collection at a time. Returns its status as JSON.',
-    [Prop('mode', 'string', '"coverage" (the default, and the only mode yet).'),
+    'Start a collection on the live debug session: coverage (how often each source line runs) or sampling ' +
+    '(where the threads spend their time) from now on (to measure from the first instruction, pass profile ' +
+    'to the launch tool, or use profile_run). One collection at a time. Returns its status as JSON.',
+    [Prop('mode', 'string', '"coverage" (default) or "sampling". Sampling takes name, startPaused, intervalMs.'),
+     Prop('intervalMs', 'integer', 'Sampling: milliseconds between samples. Default 1.'),
      ArrayProp('include', 'What to measure, as kind:pattern entries with * and ?: unit:, file:, class:, ' +
        'routine:, module: (no kind = unit). Default: every source file under the session''s sourceRoot; ' +
        'without a sourceRoot, the main module.', ItemsOfType('string')),
@@ -66,10 +68,12 @@ begin
        'killOnDetach false: if the debugger died, its breakpoint bytes would stay in that process.')]));
 
   Tools.Add(MakeTool('profile_run',
-    'Launch a program with a coverage collection and let it run to its end: no stop at entry, no stop on ' +
+    'Launch a program with a collection and let it run to its end: no stop at entry, no stop on ' +
     'exceptions unless exceptionFilters / exceptionRules are passed. Answers within waitSeconds as JSON: ' +
-    'run = ended (with line totals), running (call profile_wait) or stopped (the debuggee hit a stop).',
+    'run = ended (with totals), running (call profile_wait) or stopped (the debuggee hit a stop).',
     [Prop('program', 'string', 'Executable to run; or project, or configFile.'),
+     Prop('mode', 'string', AS_IN_START),
+     Prop('intervalMs', 'integer', AS_IN_START),
      Prop('project', 'string', 'A DDK project (id, name or .dproj path) instead of program.'),
      Prop('configFile', 'string', 'A VS Code launch.json / .code-workspace instead of program; configName ' +
        'picks the entry.'),
@@ -114,7 +118,7 @@ begin
   Tools.Add(MakeTool('profile_status',
     'The collection of this debug session as JSON: state (collecting, paused, ready, failed, idle), ' +
     'session id, scope, probes armed and hits so far per measured module, and pending (modules not fully ' +
-    'armed yet).', []));
+    'armed yet); for sampling, samples, the interval got and the sampler''s cost.', []));
 
   Tools.Add(MakeTool('profile_sessions',
     'List the stored sessions, newest first, with state and line totals (text).',
@@ -183,8 +187,8 @@ begin
      Prop('filter', 'string', 'Only files whose path contains this text, or matches it when it has * or ?.')]));
 
   Tools.Add(MakeTool('profile_annotate_source',
-    'A source file with the session''s hits beside each line (text): a count, "N+" ran at least N times, 0 ' +
-    'has code and did not run, blank no code.',
+    'A source file with the session''s figures beside each line (text). Coverage: a count, "N+" ran at least ' +
+    'N times, 0 has code and did not run, blank no code. Sampling: samples per line.',
     [Prop('sourceFile', 'string', 'Source file name or path, as coverage_summary by file lists it.', True),
      Prop('sessionId', 'string', SESSION_ID_DESC),
      Prop('routine', 'string', 'Only the routines matching this name; * and ? allowed.'),
@@ -192,9 +196,47 @@ begin
      Prop('context', 'integer', 'Lines of context around what routine / onlyUncovered select. Default 2.')]));
 
   Tools.Add(MakeTool('profile_report',
-    'Overview of a session (text): totals, runs, the reference, modules, the least covered units, notices, ' +
-    'and the path of its SQLite database.',
+    'Overview of a session (text): totals, runs, the reference, modules, the least covered units, notices ' +
+    '(sampling: the hotspots and the threads), and the path of its SQLite database.',
     [Prop('sessionId', 'string', SESSION_ID_DESC)]));
+
+  // Sampling sessions.
+  Tools.Add(MakeTool('profile_hotspots',
+    'Sampling: the routines with the most samples (text): incl (on the stack), excl (on top), and the _cpu ' +
+    'variants that count only ticks in which the thread ran.',
+    [Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('top', 'integer', 'Rows. Default 30; 0 = all.'),
+     Prop('exclusive', 'boolean', 'Order by exclusive (default) or inclusive.'),
+     Prop('cpuOnly', 'boolean', 'Order by the _cpu column and hide wait frames (default true).'),
+     Prop('filter', 'string', 'Only routines whose name contains this text, or matches it when it has * or ?.')]));
+
+  Tools.Add(MakeTool('profile_flat',
+    'Sampling: every routine with CPU samples, by inclusive CPU samples (text).',
+    [Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('top', 'integer', 'Rows. Default 50; 0 = all.'),
+     Prop('filter', 'string', 'As in profile_hotspots.')]));
+
+  Tools.Add(MakeTool('profile_tree',
+    'Sampling: the call tree, one root per thread (text); nodeId lists a node''s children, largest first.',
+    [Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('nodeId', 'integer', 'Node to expand. Default: the thread roots.'),
+     Prop('top', 'integer', 'Rows. Default 30; 0 = all.')]));
+
+  Tools.Add(MakeTool('profile_callers',
+    'Sampling: the routines that call one routine, with the samples of each edge (text).',
+    [Prop('routine', 'string', 'Method id (profile_hotspots) or name; * and ? allowed.', True),
+     Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('top', 'integer', 'Rows. Default 30.')]));
+
+  Tools.Add(MakeTool('profile_callees',
+    'Sampling: the routines one routine calls, with the samples of each edge (text).',
+    [Prop('routine', 'string', 'As in profile_callers.', True),
+     Prop('sessionId', 'string', AS_IN_REPORT),
+     Prop('top', 'integer', 'Rows. Default 30.')]));
+
+  Tools.Add(MakeTool('profile_threads',
+    'Sampling: every thread sampled, with its samples, CPU samples and busiest routine (text).',
+    [Prop('sessionId', 'string', AS_IN_REPORT)]));
 end;
 
 end.

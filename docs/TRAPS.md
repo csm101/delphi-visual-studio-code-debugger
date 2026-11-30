@@ -1432,6 +1432,18 @@ absurdly.
   bitness then finds the wrong `.dcp` (E2213 "Bad packaged unit format").
   Delete them before building again.
 
+## Sampling
+
+- **At a module's unload event the module is already gone.** Windows reports
+  `UNLOAD_DLL_DEBUG_EVENT` after the image is unmapped: the session's code map
+  of it answers "no module with a readable image is loaded at that address"
+  and its export table cannot be read. A sampler that named a package's frames
+  "just before it goes" (`ModuleUnloading`) named none of them: a package
+  loaded for 150 ms is unloaded before its code map is ready, and then it is
+  too late. Whatever must be read of a module is read while it is mapped, or
+  from its file (`ProfileReference.CodeMapOfFile`). Cost a run of the package
+  test on both bitnesses.
+
 ## Already evaluated and rejected — do not re-walk
 
 - Container-aware `ParseUserTypeTable`; pointer-cursor sidecar decoder;

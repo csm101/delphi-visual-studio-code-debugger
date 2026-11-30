@@ -22,7 +22,7 @@
 interface
 
 uses
-  System.SysUtils,
+  System.SysUtils, System.Classes,
   ProfileStore, ProfileSessions;
 
 type
@@ -173,6 +173,27 @@ function CoverageDiffText(StoreA: TProfileStore; const InfoA: TProfileSessionInf
 /// <param name="Archives">Its archives.</param>
 function ProfileArchivesText(const Info: TProfileSessionInfo; const Archives: TArray<TProfileArchiveInfo>): string;
 
+/// <summary>Whether a name matches a filter: a pattern with a wildcard
+/// (<c>*</c>, <c>?</c>) must match the whole name, one without is looked for
+/// inside it; empty matches everything. Without regard to case.</summary>
+/// <param name="Pattern">The filter.</param>
+/// <param name="Text">The name.</param>
+function NameMatches(const Pattern, Text: string): Boolean;
+
+/// <summary>The one source file of a session a name or path stands for.</summary>
+/// <param name="Store">The session's store.</param>
+/// <param name="NameOrPath">A file name, a path, or the end of a path.</param>
+/// <exception cref="ECoverageReportError">No file, or several, match.</exception>
+function TheSourceFile(Store: TProfileStore; const NameOrPath: string): TStoreSourceFile;
+
+/// <summary>Reads the source text of a file of a session.</summary>
+/// <param name="SourceFile">The file.</param>
+/// <param name="Source">Receives its lines; left empty when the file is not on
+/// this machine.</param>
+/// <returns>What a reader of a listing has to know about the text (it is
+/// missing, it changed since), or empty.</returns>
+function LoadSourceText(const SourceFile: TStoreSourceFile; Source: TStrings): string;
+
 /// <summary>The stored sessions, newest first.</summary>
 /// <param name="Registry">The sessions root.</param>
 /// <param name="MaxRows">Sessions to list; 0 or less for 20.</param>
@@ -184,7 +205,7 @@ function ProfileSessionsText(Registry: TProfileSessionRegistry; MaxRows: Integer
 implementation
 
 uses
-  Winapi.Windows, System.Classes, System.Math, System.IOUtils, System.Hash,
+  Winapi.Windows, System.Math, System.IOUtils, System.Hash,
   System.Generics.Collections, System.Generics.Defaults,
   ProfileScope;
 
