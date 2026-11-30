@@ -41,6 +41,12 @@ const
   PROFILE_SPEC_SAMPLING = 'sampling';
   /// <summary>The <c>mode</c> of a routine timing collection, as a front end spells it.</summary>
   PROFILE_SPEC_TIMING = 'timing';
+  /// <summary>The <c>level</c> of a timing collection that times routines only
+  /// (the default).</summary>
+  PROFILE_LEVEL_ROUTINE = 'routine';
+  /// <summary>The <c>level</c> of a timing collection that times every source
+  /// line as well.</summary>
+  PROFILE_LEVEL_LINE = 'line';
   /// <summary>Written into the schema tables of every session this build creates.</summary>
   PROFILER_TOOL_VERSION = 'DelphiWin64Debugger';
 
@@ -387,13 +393,23 @@ begin
   var Mode := Spec.Mode.Trim.ToLower;
   if Mode = 'instrumenting' then begin
     Error := Format('profile mode "%s" is not available yet; this version collects "%s", "%s" and "%s" (time ' +
-      'per routine; time per line comes later).', [Mode, PROFILE_SPEC_COVERAGE, PROFILE_SPEC_SAMPLING,
+      'per routine, and per line with "level": "line").', [Mode, PROFILE_SPEC_COVERAGE, PROFILE_SPEC_SAMPLING,
       PROFILE_SPEC_TIMING]);
     Exit(False);
   end;
   if (Mode <> PROFILE_SPEC_COVERAGE) and (Mode <> PROFILE_SPEC_SAMPLING) and (Mode <> PROFILE_SPEC_TIMING) then begin
     Error := Format('unknown profile mode "%s"; use "%s", "%s" or "%s".', [Spec.Mode, PROFILE_SPEC_COVERAGE,
       PROFILE_SPEC_SAMPLING, PROFILE_SPEC_TIMING]);
+    Exit(False);
+  end;
+  var Level := Spec.Level.Trim.ToLower;
+  if (Level <> '') and (Level <> PROFILE_LEVEL_ROUTINE) and (Level <> PROFILE_LEVEL_LINE) then begin
+    Error := Format('unknown level "%s"; a timing collection takes "%s" (the default) or "%s".', [Spec.Level,
+      PROFILE_LEVEL_ROUTINE, PROFILE_LEVEL_LINE]);
+    Exit(False);
+  end;
+  if (Level <> '') and (Mode <> PROFILE_SPEC_TIMING) then begin
+    Error := 'level is a field of a timing collection ("mode": "timing").';
     Exit(False);
   end;
   if Mode = PROFILE_SPEC_TIMING then begin
@@ -511,7 +527,10 @@ begin
       Json.AddPair('cycleThresholdUs', TJSONNumber.Create(SAMPLING_CYCLE_THRESHOLD_US));
     end else if SameText(Spec.Mode.Trim, PROFILE_SPEC_TIMING) then begin
       Json.AddPair('mode', PROFILE_SPEC_TIMING);
-      Json.AddPair('level', 'routine');
+      if SameText(Spec.Level.Trim, PROFILE_LEVEL_LINE) then
+        Json.AddPair('level', PROFILE_LEVEL_LINE)
+      else
+        Json.AddPair('level', PROFILE_LEVEL_ROUTINE);
       Json.AddPair('timeSource', 'rdtsc (invariant), converted with the rate measured over the collection');
       Json.AddPair('include', TextArray(Spec.Include));
       Json.AddPair('exclude', TextArray(Spec.Exclude));
@@ -665,7 +684,7 @@ begin
   Run.ProgramPath := FFacts.ProgramPath;
   Run.Arguments   := FFacts.Arguments;
   FTimer := TTimingProfiler.Create(FEnv, Scope, Store, Run, Spec.AcceptBreakpointBytesLeftBehind,
-    Spec.StartPaused);
+    Spec.StartPaused, SameText(Spec.Level.Trim, PROFILE_LEVEL_LINE));
   if not FTimer.Start(AtLaunch, Error) then
     Exit(False);
   FActive := True;

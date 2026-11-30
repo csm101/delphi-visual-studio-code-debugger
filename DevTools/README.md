@@ -1830,8 +1830,13 @@ table. `-run`: wall time undebugged / debugged / timed (median of `-n`), the
 exit codes, and ns per timed call over the debugged run. `-src` is the source
 root that decides the scope (a fixture's sources are one level above its
 executable), `-include` an entry of the include list. Set `DAP_LOG=0` first.
+`-line` (64-bit targets): `-show` runs at `level: "line"`; `-run` adds a series
+at that level and ns per line pass over the run timed per routine
+(`TimingSample -lineloop <n>` makes three line passes per loop pass and no
+call).
 
 ```bat
+DevTools\Win64\Debug\TimingCost.exe -run -line -n 3 -src DebuggerTests\TestTarget DebuggerTests\TestTarget\Win64\Debug\TimingSample.exe -lineloop 10000000
 DevTools\Win64\Debug\TimingCost.exe -show -src DebuggerTests\TestTarget DebuggerTests\TestTarget\Win64\Debug\TimingSample.exe -calls
 DevTools\Win64\Debug\TimingCost.exe -run -n 3 -src DebuggerTests\TestTarget DebuggerTests\TestTarget\Win32\Debug\TimingSample.exe -loop 20000000
 rem PrebuildIdx built with TD32 (-V -VN -GD) into a folder of its own:

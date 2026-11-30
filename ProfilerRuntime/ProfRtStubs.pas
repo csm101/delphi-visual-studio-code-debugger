@@ -14,6 +14,16 @@
 // back and returns with the id popped. The program's registers, arguments in
 // flight at an entry and results at an exit included, are untouched.
 //
+// Three stubs: the entry, the exit and (increment 15) the line event.
+//
+// x64: the program's registers are saved at fixed places below the site's
+// stack pointer S (the one the runtime records in the thread's slot while it
+// is inside): rbp at S - 24, then the flags, rax, rcx, rdx, r8, r9, r10, r11
+// and rbx at S - 32 down to S - 96. The debugger reads them there to show a
+// thread it stopped inside the runtime as the program at the site
+// (TWinDebugger.MapOutOfTimingRuntime): the runtime's own frames have no
+// unwind data a walker could cross.
+//
 // x86 only: ProfRtReturnThunk is where a routine whose return address was
 // replaced returns to. It asks the logic for the original address, writes it
 // into a slot it reserved on the stack, restores everything and returns there.
@@ -35,6 +45,9 @@ procedure ProfRtEnterStub;
 /// <summary>The exit stub. Reached by a trampoline only.</summary>
 procedure ProfRtLeaveStub;
 
+/// <summary>The line stub. Reached by a trampoline only.</summary>
+procedure ProfRtLineStub;
+
 {$IFDEF CPUX86}
 /// <summary>The thunk a replaced return address leads to.</summary>
 procedure ProfRtReturnThunk;
@@ -47,13 +60,18 @@ uses
 
 const
   /// <summary>Written into the header at attach.</summary>
-  PROFRT_RUNTIME_VERSION = 1;
+  PROFRT_RUNTIME_VERSION = 2;
 
 {$IFDEF CPUX64}
+
+// The three stubs are the same but for the routine they call. The layout of
+// the saved registers is the debugger's to read (see the unit's header); keep
+// the order of the pushes.
 
 procedure ProfRtEnterStub;
 asm
   .NOFRAME
+  push rbp
   pushfq
   push rax
   push rcx
@@ -62,10 +80,10 @@ asm
   push r9
   push r10
   push r11
-  // [rsp + 64] return into the trampoline, [rsp + 72] the id, rsp + 80 the site.
-  mov ecx, dword ptr [rsp + 72]
-  lea rdx, [rsp + 80]
-  mov r8, qword ptr [rsp + 64]
+  // [rsp + 72] return into the trampoline, [rsp + 80] the id, rsp + 88 the site.
+  mov ecx, dword ptr [rsp + 80]
+  lea rdx, [rsp + 88]
+  mov r8, qword ptr [rsp + 72]
   push rbx
   mov rbx, rsp
   and rsp, -16
@@ -93,12 +111,14 @@ asm
   pop rcx
   pop rax
   popfq
+  pop rbp
   ret 8
 end;
 
 procedure ProfRtLeaveStub;
 asm
   .NOFRAME
+  push rbp
   pushfq
   push rax
   push rcx
@@ -107,9 +127,9 @@ asm
   push r9
   push r10
   push r11
-  mov ecx, dword ptr [rsp + 72]
-  lea rdx, [rsp + 80]
-  mov r8, qword ptr [rsp + 64]
+  mov ecx, dword ptr [rsp + 80]
+  lea rdx, [rsp + 88]
+  mov r8, qword ptr [rsp + 72]
   push rbx
   mov rbx, rsp
   and rsp, -16
@@ -137,6 +157,53 @@ asm
   pop rcx
   pop rax
   popfq
+  pop rbp
+  ret 8
+end;
+
+procedure ProfRtLineStub;
+asm
+  .NOFRAME
+  push rbp
+  pushfq
+  push rax
+  push rcx
+  push rdx
+  push r8
+  push r9
+  push r10
+  push r11
+  mov ecx, dword ptr [rsp + 80]
+  lea rdx, [rsp + 88]
+  mov r8, qword ptr [rsp + 72]
+  push rbx
+  mov rbx, rsp
+  and rsp, -16
+  sub rsp, 128
+  movdqu [rsp + 32], xmm0
+  movdqu [rsp + 48], xmm1
+  movdqu [rsp + 64], xmm2
+  movdqu [rsp + 80], xmm3
+  movdqu [rsp + 96], xmm4
+  movdqu [rsp + 112], xmm5
+  call RtLine
+  movdqu xmm0, [rsp + 32]
+  movdqu xmm1, [rsp + 48]
+  movdqu xmm2, [rsp + 64]
+  movdqu xmm3, [rsp + 80]
+  movdqu xmm4, [rsp + 96]
+  movdqu xmm5, [rsp + 112]
+  mov rsp, rbx
+  pop rbx
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdx
+  pop rcx
+  pop rax
+  popfq
+  pop rbp
   ret 8
 end;
 
@@ -177,6 +244,23 @@ asm
   ret 4
 end;
 
+procedure ProfRtLineStub;
+asm
+  pushfd
+  push eax
+  push ecx
+  push edx
+  mov eax, dword ptr [esp + 20]
+  lea edx, [esp + 24]
+  mov ecx, dword ptr [esp + 16]
+  call RtLine
+  pop edx
+  pop ecx
+  pop eax
+  popfd
+  ret 4
+end;
+
 procedure ProfRtReturnThunk;
 asm
   // A slot for the address to return to, then what the logic may change.
@@ -206,6 +290,7 @@ begin
     Exit;
   H.EnterHandler := UInt64(NativeUInt(@ProfRtEnterStub));
   H.LeaveHandler := UInt64(NativeUInt(@ProfRtLeaveStub));
+  H.LineHandler := UInt64(NativeUInt(@ProfRtLineStub));
 {$IFDEF CPUX86}
   H.ReturnThunk := UInt64(NativeUInt(@ProfRtReturnThunk));
 {$ELSE}
@@ -223,6 +308,7 @@ exports
 {$IFDEF CPUX86}
   ProfRtReturnThunk,
 {$ENDIF}
+  ProfRtLineStub,
   ProfRtLeaveStub;
 
 end.

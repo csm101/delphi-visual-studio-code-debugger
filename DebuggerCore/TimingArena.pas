@@ -22,11 +22,15 @@
 //   nodes          NodeCapacity x TTimingNode        (NodesOffset); node 0 unused
 //   node hash      (NodeHashMask + 1) x UInt32       (NodeHashOffset): node index, 0 empty
 //   thread hash    (ThreadHashMask + 1) x UInt32     (ThreadHashOffset): thread index + 1, 0 empty
+//   routine info   RoutineCapacity x TTimingRoutineInfo (RoutineInfoOffset): written by the debugger
+//   line routines  LineCapacity x UInt32             (LineRoutinesOffset): the routine of each line id
 //
 // A NODE is one call path of one thread: (parent node, routine). A thread's
-// root node has routine TIMING_ROOT_ROUTINE. Times are processor time stamp
-// counter ticks (rdtsc); the debugger converts them with a frequency it
-// measures over the collection.
+// root node has routine TIMING_ROOT_ROUTINE. Line-level time (increment 15)
+// keeps its figures in nodes too: a LINE NODE is (the thread's root node,
+// TIMING_LINE_NODE or line id), one per line and thread, whatever the call
+// path. Times are processor time stamp counter ticks (rdtsc); the debugger
+// converts them with a frequency it measures over the collection.
 
 interface
 
@@ -34,7 +38,7 @@ const
   /// <summary>'DPRT' as a little-endian UInt32.</summary>
   TIMING_ARENA_MAGIC = $54525044;
   /// <summary>Version of the layout below.</summary>
-  TIMING_ARENA_VERSION = 1;
+  TIMING_ARENA_VERSION = 2;
   /// <summary>The routine of a thread's root node.</summary>
   TIMING_ROOT_ROUTINE = $FFFFFFFF;
   /// <summary>The bits of a pushed id that are the routine.</summary>
@@ -43,6 +47,25 @@ const
   /// replace the routine's return address with its thunk (the routine has an
   /// exit no site fits).</summary>
   TIMING_ID_REPLACE_RETURN = $40000000;
+  /// <summary>x64: set in the id an entry site pushes when the site is the
+  /// routine's first call, retargeted (a routine without a frame that calls at
+  /// once): the routine's own stack pointer at entry is the site's plus the
+  /// routine's <c>EntryAdjust</c> (TTimingRoutineInfo).</summary>
+  TIMING_ID_ENTRY_ADJUSTED = $80000000;
+
+  /// <summary>The bits of a line event's id that are the line.</summary>
+  TIMING_LINE_ID_MASK = $3FFFFFFF;
+  /// <summary>Set in the id a line site pushes when the site is a retargeted
+  /// call: the call has pushed its return address, so the program's stack
+  /// pointer at the line is the site's plus one pointer.</summary>
+  TIMING_LINE_RETARGETED = $40000000;
+  /// <summary>Set in the id an exit site pushes when a line record lies inside
+  /// its span (the routine's <c>end</c>): the low bits are that line, whose pass
+  /// the exit records before it closes the frame. Without it the id is the
+  /// routine's, which the exit does not use.</summary>
+  TIMING_EXIT_LINE = $80000000;
+  /// <summary>The routine of a line node: TIMING_LINE_NODE or the line id.</summary>
+  TIMING_LINE_NODE = $80000000;
 
   /// <summary>A shadow frame was entered while the collection was paused: its
   /// exit records nothing.</summary>
@@ -50,6 +73,9 @@ const
   /// <summary>The routine's return address was replaced by the thunk;
   /// <c>OriginalReturn</c> holds it.</summary>
   TIMING_FRAME_REPLACED = 2;
+  /// <summary>The frame's open line was opened while the collection was
+  /// paused: its close records nothing.</summary>
+  TIMING_FRAME_LINE_PAUSED = 4;
 
   /// <summary>A thread slot that is in use.</summary>
   TIMING_THREAD_LIVE = 1;
@@ -88,7 +114,13 @@ type
     RuntimeVersion: UInt32;       // (runtime) at attach
     Attached: UInt32;             // (runtime) 1 once attached
     LostReturns: UInt64;          // (runtime) thunk calls that found no frame (never expected)
-    Reserved: array[0..15] of UInt64;
+    LineHandler: UInt64;          // (runtime) at attach: the line stub
+    RoutineInfoOffset: UInt32;    // (debugger) 0: no routine table
+    RoutineCapacity: UInt32;      // (debugger) routine ids below it have an entry
+    LineRoutinesOffset: UInt32;   // (debugger) 0: no line table
+    LineCapacity: UInt32;         // (debugger) line ids below it have an entry
+    LinesOutsideFrame: UInt64;    // (runtime) line events whose routine was not the thread's top frame: a pass, no time
+    Reserved: array[0..11] of UInt64;
   end;
   PTimingArenaHeader = ^TTimingArenaHeader;
 
@@ -117,14 +149,20 @@ type
     T0: UInt64;                   // when the routine's own code started
     Child: UInt64;                // ticks spent in timed callees
     OriginalReturn: UInt64;       // TIMING_FRAME_REPLACED: the return address the thunk restores
+    LineT0: UInt64;               // when the open line started
+    LineChild: UInt64;            // ticks spent in timed callees since then
     Node: UInt32;
     Flags: UInt32;
     Routine: UInt32;
     Epoch: UInt32;                // the header's Epoch when the frame opened: a clear records no activation begun before it
+    LineNode: UInt32;             // the line node of the open line; 0 when none is open
+    LineEpoch: UInt32;            // the header's Epoch when that line opened
   end;
   PTimingFrame = ^TTimingFrame;
 
-  /// <summary>One call path of one thread.</summary>
+  /// <summary>One call path of one thread; or, with TIMING_LINE_NODE in
+  /// <c>Routine</c>, one line of one thread (<c>Calls</c> its passes,
+  /// <c>Depth</c> its activations open on the thread, MinT and MaxT unused).</summary>
   TTimingNode = packed record
     Parent: UInt32;
     Routine: UInt32;
@@ -136,17 +174,28 @@ type
     MinT: UInt64;
     MaxT: UInt64;
     ExceptionLeaves: UInt32;
-    Depth: UInt32;                // 0 for a thread's root
+    Depth: UInt32;                // 0 for a thread's root; a line node: activations open now
   end;
   PTimingNode = ^TTimingNode;
 
+  /// <summary>What the runtime needs to know about a routine beyond its id;
+  /// written by the debugger for every id of the collection.</summary>
+  TTimingRoutineInfo = packed record
+    EntryLine: UInt32;            // the line opened at entry (the record at the routine's first byte); 0 none
+    SpanLine: UInt32;             // the last other line record before the entry site's end, opened after EntryLine; 0 none
+    EntryAdjust: UInt32;          // TIMING_ID_ENTRY_ADJUSTED: bytes from the site's stack pointer to the routine's
+    Reserved: UInt32;
+  end;
+  PTimingRoutineInfo = ^TTimingRoutineInfo;
+
 /// <summary>Bytes an arena of these dimensions takes.</summary>
-function TimingArenaSize(MaxThreads, ShadowDepth, NodeCapacity, NodeHashSlots, ThreadHashSlots: UInt32): UInt64;
+function TimingArenaSize(MaxThreads, ShadowDepth, NodeCapacity, NodeHashSlots, ThreadHashSlots: UInt32;
+  RoutineCapacity: UInt32 = 0; LineCapacity: UInt32 = 0): UInt64;
 
 /// <summary>Fills a header for an arena of these dimensions; the counters are
-/// zero.</summary>
+/// zero. A capacity of 0 leaves that table out.</summary>
 procedure InitTimingArenaHeader(var Header: TTimingArenaHeader; MaxThreads, ShadowDepth, NodeCapacity,
-  NodeHashSlots, ThreadHashSlots: UInt32);
+  NodeHashSlots, ThreadHashSlots: UInt32; RoutineCapacity: UInt32 = 0; LineCapacity: UInt32 = 0);
 
 implementation
 
@@ -155,7 +204,8 @@ begin
   Result := (Value + 63) and not UInt64(63);
 end;
 
-function TimingArenaSize(MaxThreads, ShadowDepth, NodeCapacity, NodeHashSlots, ThreadHashSlots: UInt32): UInt64;
+function TimingArenaSize(MaxThreads, ShadowDepth, NodeCapacity, NodeHashSlots, ThreadHashSlots: UInt32;
+  RoutineCapacity, LineCapacity: UInt32): UInt64;
 begin
   Result := AlignUp(SizeOf(TTimingArenaHeader));
   Result := AlignUp(Result + UInt64(MaxThreads) * SizeOf(TTimingThread));
@@ -163,10 +213,12 @@ begin
   Result := AlignUp(Result + UInt64(NodeCapacity) * SizeOf(TTimingNode));
   Result := AlignUp(Result + UInt64(NodeHashSlots) * SizeOf(UInt32));
   Result := AlignUp(Result + UInt64(ThreadHashSlots) * SizeOf(UInt32));
+  Result := AlignUp(Result + UInt64(RoutineCapacity) * SizeOf(TTimingRoutineInfo));
+  Result := AlignUp(Result + UInt64(LineCapacity) * SizeOf(UInt32));
 end;
 
 procedure InitTimingArenaHeader(var Header: TTimingArenaHeader; MaxThreads, ShadowDepth, NodeCapacity,
-  NodeHashSlots, ThreadHashSlots: UInt32);
+  NodeHashSlots, ThreadHashSlots: UInt32; RoutineCapacity, LineCapacity: UInt32);
 begin
   FillChar(Header, SizeOf(Header), 0);
   Header.Magic          := TIMING_ARENA_MAGIC;
@@ -187,6 +239,16 @@ begin
   Header.NodeHashOffset := UInt32(At);
   At := AlignUp(At + UInt64(NodeHashSlots) * SizeOf(UInt32));
   Header.ThreadHashOffset := UInt32(At);
+  At := AlignUp(At + UInt64(ThreadHashSlots) * SizeOf(UInt32));
+  if RoutineCapacity > 0 then begin
+    Header.RoutineInfoOffset := UInt32(At);
+    Header.RoutineCapacity := RoutineCapacity;
+  end;
+  At := AlignUp(At + UInt64(RoutineCapacity) * SizeOf(TTimingRoutineInfo));
+  if LineCapacity > 0 then begin
+    Header.LineRoutinesOffset := UInt32(At);
+    Header.LineCapacity := LineCapacity;
+  end;
 end;
 
 end.

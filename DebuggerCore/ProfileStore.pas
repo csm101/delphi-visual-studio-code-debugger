@@ -491,6 +491,17 @@ type
     Calls, TotalNs, SelfNs: Int64;
   end;
 
+  /// <summary>One row of <c>line_stat</c>: a source line of a routine, every
+  /// thread together. Times in nanoseconds: self from the line's pass to the
+  /// next line of the same activation of the routine, timed callees left out;
+  /// total the same with them, the outermost activation of the line only.</summary>
+  TStoreLineStat = record
+    SourceFileId: Int64;
+    Line: Integer;
+    MethodId: Int64;
+    Hits, SelfNs, TotalNs: Int64;
+  end;
+
   /// <summary>Everything a timing collection has recorded, as written to the
   /// store: it replaces what an earlier write of the session left in the
   /// timing tables.</summary>
@@ -498,6 +509,8 @@ type
     Threads: TArray<TStoreThreadRow>;
     Stats:   TArray<TStoreTimingStat>;
     Tree:    TArray<TStoreTimingTreeNode>;
+    /// <summary>Line-level time; empty for a collection of routine level.</summary>
+    Lines:   TArray<TStoreLineStat>;
     /// <summary><c>session.duration_ms</c>.</summary>
     DurationMs: Double;
   end;
@@ -648,8 +661,8 @@ type
     /// <param name="Results">What the collection has recorded so far.</param>
     procedure WriteSamplingResult(const Results: TStoreSamplingResult);
     /// <summary>Replaces the timing results of the session (threads,
-    /// <c>timing_stat</c>, <c>timing_tree</c>) and its duration, in one
-    /// transaction.</summary>
+    /// <c>timing_stat</c>, <c>timing_tree</c>, <c>line_stat</c>) and its
+    /// duration, in one transaction.</summary>
     /// <param name="Results">What the collection has recorded so far.</param>
     procedure WriteTimingResult(const Results: TStoreTimingResult);
     /// <summary>Writes hits of a module.</summary>
@@ -1736,14 +1749,36 @@ procedure TProfileStore.WriteTimingResult(const Results: TStoreTimingResult);
     end;
   end;
 
+  procedure WriteLines;
+  begin
+    if Length(Results.Lines) = 0 then
+      Exit;
+    var Insert := FDb.Prepare('INSERT INTO line_stat (source_file_id, line, method_id, hits, self_ns, total_ns) ' +
+      'VALUES (:f, :l, :m, :h, :s, :t)');
+    try
+      for var Row in Results.Lines do begin
+        Insert.BindInt64(':f', Row.SourceFileId);
+        Insert.BindInt64(':l', Row.Line);
+        Insert.BindInt64(':m', Row.MethodId);
+        Insert.BindInt64(':h', Row.Hits);
+        Insert.BindInt64(':s', Row.SelfNs);
+        Insert.BindInt64(':t', Row.TotalNs);
+        Insert.Execute;
+      end;
+    finally
+      Insert.Free;
+    end;
+  end;
+
 begin
   RequireWritable;
   FDb.BeginImmediate;
   try
-    FDb.Execute('DELETE FROM thread; DELETE FROM timing_stat; DELETE FROM timing_tree');
+    FDb.Execute('DELETE FROM thread; DELETE FROM timing_stat; DELETE FROM timing_tree; DELETE FROM line_stat');
     WriteThreads;
     WriteStats;
     WriteTree;
+    WriteLines;
     var Update := FDb.Prepare('UPDATE session SET duration_ms = :duration');
     try
       Update.BindDouble(':duration', Results.DurationMs);

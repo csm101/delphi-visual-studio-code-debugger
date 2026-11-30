@@ -43,6 +43,11 @@
 // away. A pool is one reservation near the module: 192 KB of code, 64 KB of
 // counters.
 //
+// The sites of routine and line timing (TimingProbeForms.pas) are sites of the
+// same table (InstallTiming): their payload is `push id; call [slot]` into the
+// timing runtime instead of a counter, through the pool's three slots (entry,
+// exit, line). An entry or a line site may be a retargeted call.
+//
 // The unit knows no engine class and no process handle. Memory comes through
 // callbacks; what only the live process knows at the moment of the write
 // (rule 5 of the jump rule: breakpoints, thread positions, tombstones) comes in
@@ -165,8 +170,9 @@ type
       Pending:   TBytes;
       PendingLen: Integer;
       FlushedTo: Integer;
-      // Timing: the two slots the payloads call through (the entry and the exit
-      // stub), in the data half; 0 until the first timing site of the pool.
+      // Timing: the three slots the payloads call through (the entry, the exit
+      // and the line stub), in the data half; 0 until the first timing site of
+      // the pool.
       TimingSlots: UInt64;
     end;
 
@@ -196,10 +202,10 @@ type
       // Withdrawn with the collection (not for a fault, a breakpoint in the
       // span or a write over it): a later request may install it again.
       Reusable:   Boolean;
-      // A timing site (an entry or an exit of a timed routine): no counter,
-      // its payload calls the timing runtime with TimingId.
+      // A timing site (an entry, an exit or a line of a timed routine): no
+      // counter, its payload calls the timing runtime with TimingId.
       Timing:     Boolean;
-      TimingExit: Boolean;
+      TimingKind: TTimingSiteKind;
       TimingId:   Cardinal;
       TimingPayloadAt: Word;      // offset of the payload in the trampoline
       Positions:  TArray<TPos>;
@@ -270,9 +276,9 @@ type
     function  FlushPools: Boolean;
     function  BuildSite(Module: TModule; const Plan: TCountingFormChoice; const Live: TCountingLiveState;
       out Refusal: TCountingSiteRefusal): TSite;
-    function  TimingSlotsOf(Pool: TPool; EnterHandler, LeaveHandler: UInt64): Boolean;
-    function  BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest; EnterHandler,
-      LeaveHandler: UInt64; const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
+    function  TimingSlotsOf(Pool: TPool; const Handlers: TTimingHandlers): Boolean;
+    function  BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest; const Handlers: TTimingHandlers;
+      const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
     function  CheckLive(Module: TModule; const Plan: TCountingFormChoice; const Live: TCountingLiveState;
       const Prog: TBytes): TCountingSiteRefusal;
     procedure WriteSites(const Pending: TArray<TPendingWrite>; const Live: TCountingLiveState;
@@ -330,14 +336,13 @@ type
     /// <param name="Size">Size of its image.</param>
     /// <param name="Is64">True for 64-bit code.</param>
     /// <param name="Requests">The sites.</param>
-    /// <param name="EnterHandler">The runtime's entry stub.</param>
-    /// <param name="LeaveHandler">The runtime's exit stub.</param>
+    /// <param name="Handlers">The runtime's stubs.</param>
     /// <param name="Live">The live state.</param>
     /// <param name="Outcome">What was done.</param>
     /// <returns>False when the module is held under another key or size with
     /// sites installed: nothing done.</returns>
     function InstallTiming(const Key: string; Base, Size: UInt64; Is64: Boolean;
-      const Requests: TArray<TTimingSiteRequest>; EnterHandler, LeaveHandler: UInt64;
+      const Requests: TArray<TTimingSiteRequest>; const Handlers: TTimingHandlers;
       const Live: TCountingLiveState; out Outcome: TCountingArmOutcome): Boolean;
     /// <summary>Takes installed sites away, comparing every span before it is
     /// given back. Threads standing inside a span are moved to its site.</summary>
@@ -1083,38 +1088,45 @@ const
   // bitnesses; on x64 the slot is RIP-relative, on x86 absolute).
   TIMING_PAYLOAD_LEN = 11;
 
-// The pool's two slots, the entry and the exit stub's addresses, written once.
-function TCountingPatchTable.TimingSlotsOf(Pool: TPool; EnterHandler, LeaveHandler: UInt64): Boolean;
+const
+  // The slots of a pool, eight bytes each: the entry, the exit and the line stub.
+  TIMING_SLOT_ENTER = 0;
+  TIMING_SLOT_LEAVE = 8;
+  TIMING_SLOT_LINE  = 16;
+  TIMING_SLOTS_SIZE = 24;
+
+// The pool's three slots, the stubs' addresses, written once.
+function TCountingPatchTable.TimingSlotsOf(Pool: TPool; const Handlers: TTimingHandlers): Boolean;
 begin
   if Pool.TimingSlots <> 0 then
     Exit(True);
-  if Pool.DataUsed + 16 > COUNTING_POOL_DATA then
+  if Pool.DataUsed + TIMING_SLOTS_SIZE > COUNTING_POOL_DATA then
     Exit(False);
   var Slots := Pool.Base + COUNTING_POOL_CODE + UInt64(Pool.DataUsed);
-  var Bytes: array[0..15] of Byte;
+  var Bytes: array[0..TIMING_SLOTS_SIZE - 1] of Byte;
   FillChar(Bytes, SizeOf(Bytes), 0);
-  if Pool.Is64 then begin
-    Move(EnterHandler, Bytes[0], 8);
-    Move(LeaveHandler, Bytes[8], 8);
-  end else begin
-    var Enter32 := Cardinal(EnterHandler);
-    var Leave32 := Cardinal(LeaveHandler);
-    Move(Enter32, Bytes[0], 4);
-    Move(Leave32, Bytes[8], 4);
-  end;
+  var Each: array[0..2] of UInt64;
+  Each[0] := Handlers.Enter;
+  Each[1] := Handlers.Leave;
+  Each[2] := Handlers.Line;
+  var Width := PtrBytes(Pool.Is64);
+  for var K := 0 to 2 do
+    Move(Each[K], Bytes[K * 8], Width);
   if not FMemory.Code.Write(Slots, @Bytes[0], SizeOf(Bytes)) then
     Exit(False);
-  Inc(Pool.DataUsed, 16);
+  Inc(Pool.DataUsed, TIMING_SLOTS_SIZE);
   Pool.TimingSlots := Slots;
   Result := True;
 end;
 
-// An entry site: [call-form head] | push id; call [enter] | the displaced run
-// re-based | jmp S + n. An exit site: [call-form head] | the epilogue before
-// the ret, re-based | push id; call [leave] | ret. The exit's payload runs with
-// the stack pointer the ret will run with: the one the routine was entered with.
-function TCountingPatchTable.BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest; EnterHandler,
-  LeaveHandler: UInt64; const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
+// An entry or a line site: [call-form head] | push id; call [enter / line] |
+// the displaced run re-based | jmp S + n. On a call (retargeted): push id;
+// call [enter / line] | jmp callee, the call left in place with its target
+// changed. An exit site: [call-form head] | the epilogue before the ret,
+// re-based | push id; call [leave] | ret. The exit's payload runs with the
+// stack pointer the ret will run with: the one the routine was entered with.
+function TCountingPatchTable.BuildTimingSite(Module: TModule; const Request: TTimingSiteRequest;
+  const Handlers: TTimingHandlers; const Live: TCountingLiveState; out Refusal: TCountingSiteRefusal): TSite;
 var
   Body: TBytes;
 
@@ -1147,8 +1159,11 @@ begin
   Refusal := csrNone;
   var S := Module.Base + Request.SiteRva;
   var N := Request.SpanLength;
+  var OnACall := Request.Form = cfRetargetedCall;
+  var IsExit := Request.Kind = tskExit;
   if (N < RELOC_PATCH_LENGTH) or (N > COUNTING_MAX_SPAN) or
-     (UInt64(Request.SiteRva) + UInt64(N) > Module.Size) or not (Request.Form in [cfJump, cfCallForm]) then begin
+     (UInt64(Request.SiteRva) + UInt64(N) > Module.Size) or not (Request.Form in [cfJump, cfCallForm, cfRetargetedCall]) or
+     (OnACall and IsExit) then begin
     Refusal := csrBadSite;
     Exit;
   end;
@@ -1173,11 +1188,19 @@ begin
   var Mode := dmmLegacy32;
   if Module.Is64 then
     Mode := dmmLong64;
-  var Relocation := PrepareRelocation(Mode, S, @Prog[0], N, Default(TRelocOptions));
-  var IsExit := Request.Kind = tskExit;
+  var RelocOptions := Default(TRelocOptions);
+  // A call stays where it is; the trampoline jumps on to its callee.
+  var Written := RELOC_PATCH_LENGTH;
+  if OnACall then begin
+    RelocOptions.Calls := rcpAsJump;
+    Written := N;
+  end;
+  var Relocation := PrepareRelocation(Mode, S, @Prog[0], N, RelocOptions);
   // An exit span ends with its ret (C3, or C2 iw): nothing runs off its end.
-  // An entry span runs on to the routine.
-  var Shape := Relocation.Ok and (Relocation.HasContinuation <> IsExit) and (Length(Relocation.Instructions) > 0);
+  // An entry or a line span runs on to the routine, through the jump back or
+  // through a jump of its own that ends it (`xor eax, eax; jmp L`).
+  var Shape := Relocation.Ok and (Length(Relocation.Instructions) > 0) and
+    ((not IsExit) or not Relocation.HasContinuation);
   var RetAt := 0;
   if Shape and IsExit then begin
     var Last := Relocation.Instructions[High(Relocation.Instructions)];
@@ -1197,9 +1220,9 @@ begin
   if not IsExit then
     Inc(CopyAt, TIMING_PAYLOAD_LEN);
   var Total := HeadLen + TIMING_PAYLOAD_LEN + Relocation.CopyLength;
-  var SiteJumpEnd := S + RELOC_PATCH_LENGTH;
+  var SiteJumpEnd := S + UInt64(Written);
   var Pool := PoolFor(Module, CopyAt, Total, Relocation, SiteJumpEnd);
-  if (Pool = nil) or not TimingSlotsOf(Pool, EnterHandler, LeaveHandler) then begin
+  if (Pool = nil) or not TimingSlotsOf(Pool, Handlers) then begin
     Refusal := csrNoMemoryInReach;
     Exit;
   end;
@@ -1236,7 +1259,7 @@ begin
     // The epilogue before the ret, the payload, the ret.
     Move(Copy[0], Body[HeadLen], RetAt);
     var PayloadAt := HeadLen + RetAt;
-    PutPayload(PayloadAt, T, Slot + 8, Request.Id);
+    PutPayload(PayloadAt, T, Slot + TIMING_SLOT_LEAVE, Request.Id);
     PayloadOffset := PayloadAt;
     Move(Copy[RetAt], Body[PayloadAt + TIMING_PAYLOAD_LEN], Relocation.CopyLength - RetAt);
     var RetDelta := Integer(Relocation.Instructions[High(Relocation.Instructions)].SourceOffset);
@@ -1249,11 +1272,19 @@ begin
     AddPos(Positions, PayloadAt + 5, RetDelta, Ptr);
     AddPos(Positions, PayloadAt + TIMING_PAYLOAD_LEN, RetDelta, 0, True);
   end else begin
-    PutPayload(HeadLen, T, Slot, Request.Id);
+    var SlotAt := Slot + TIMING_SLOT_ENTER;
+    if Request.Kind = tskLine then
+      SlotAt := Slot + TIMING_SLOT_LINE;
+    PutPayload(HeadLen, T, SlotAt, Request.Id);
     PayloadOffset := HeadLen;
     Move(Copy[0], Body[CopyAt], Relocation.CopyLength);
-    AddPos(Positions, HeadLen, 0, 0);
-    AddPos(Positions, HeadLen + 5, 0, Ptr);
+    // In front of a retargeted call's payload the call has pushed its return
+    // address already: the program stands at the call, one pointer higher.
+    var Pushed := 0;
+    if OnACall then
+      Pushed := Ptr;
+    AddPos(Positions, HeadLen, 0, Pushed);
+    AddPos(Positions, HeadLen + 5, 0, Pushed + Ptr);
     for var P in Relocation.Positions do begin
       var Delta := Int64(P.Address) - Int64(S);
       if (Delta < Low(Integer)) or (Delta > High(Integer)) then
@@ -1275,29 +1306,34 @@ begin
   Result.Form       := Request.Form;
   Result.State      := cssInstalled;
   Result.Span       := Byte(N);
-  Result.Written    := RELOC_PATCH_LENGTH;
+  Result.Written    := Byte(Written);
   Move(Prog[0], Result.Saved[0], N);
   Result.Trampoline := T;
   Result.TrampLen   := Word(Total);
   Result.CopyOffset := Word(CopyAt);
   Result.Counter    := 0;
   Result.Timing     := True;
-  Result.TimingExit := IsExit;
+  Result.TimingKind := Request.Kind;
   Result.TimingId   := Request.Id;
   Result.TimingPayloadAt := Word(PayloadOffset);
+  // The bytes written at the site: nops in front of a call through memory,
+  // then the five-byte jump or call.
+  var Lead := Written - RELOC_PATCH_LENGTH;
+  for var K := 0 to Lead - 1 do
+    Result.Patch[K] := $90;
   if Request.Form = cfJump then
-    Result.Patch[0] := $E9
+    Result.Patch[Lead] := $E9
   else
-    Result.Patch[0] := $E8;
+    Result.Patch[Lead] := $E8;
   var Disp: Cardinal;
   Rel32(Module.Is64, SiteJumpEnd, T, Disp);
-  Move(Disp, Result.Patch[1], 4);
+  Move(Disp, Result.Patch[Lead + 1], 4);
   Result.Positions := Positions;
   Inc(FTrampBytes, Total);
 end;
 
 function TCountingPatchTable.InstallTiming(const Key: string; Base, Size: UInt64; Is64: Boolean;
-  const Requests: TArray<TTimingSiteRequest>; EnterHandler, LeaveHandler: UInt64;
+  const Requests: TArray<TTimingSiteRequest>; const Handlers: TTimingHandlers;
   const Live: TCountingLiveState; out Outcome: TCountingArmOutcome): Boolean;
 begin
   Outcome := Default(TCountingArmOutcome);
@@ -1351,7 +1387,7 @@ begin
     var Existing := FindSite(Module, Request.SiteRva);
     if (Existing <> nil) and Existing.Timing and Existing.Reusable and (Existing.State = cssWithdrawn) and
        (Existing.Form = Request.Form) and (Existing.Span = Request.SpanLength) and
-       (Existing.TimingExit = (Request.Kind = tskExit)) and (UInt64(Request.SiteRva) >= LastSiteEnd) then begin
+       (Existing.TimingKind = Request.Kind) and (UInt64(Request.SiteRva) >= LastSiteEnd) then begin
       // The routine may have another id in this collection: the payload says it.
       if Existing.TimingId <> Request.Id then begin
         var NewId := Request.Id;
@@ -1379,7 +1415,7 @@ begin
       Continue;
     end;
     var Refusal: TCountingSiteRefusal;
-    var Site := BuildTimingSite(Module, Request, EnterHandler, LeaveHandler, LiveSorted, Refusal);
+    var Site := BuildTimingSite(Module, Request, Handlers, LiveSorted, Refusal);
     if Site = nil then begin
       Inc(Outcome.Refused[Refusal]);
       Continue;

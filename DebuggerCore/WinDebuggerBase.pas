@@ -1043,6 +1043,7 @@ type
     // (CountingPatches.TCountingPatchTable.MapAddress). False and unchanged
     // anywhere else.
     function  MapOutOfTrampoline(var Pc, Sp: UInt64): Boolean;
+    function  MapOutOfTimingRuntime(TH: THandle; var Buf: TContext): Boolean;
     // The user's view of a thread that stands in a trampoline: program
     // counter, stack pointer and (inside a payload) flags as the program's.
     procedure ShowProgramState(var Regs: TRegisterSnapshot);
@@ -4962,6 +4963,78 @@ begin
   if MapOutOfTrampoline(SeedPc, SeedSp) then begin
     Buf.Rip := SeedPc;
     Buf.Rsp := SeedSp;
+    Exit;
+  end;
+  // A thread inside the timing runtime is walked from the site it came from.
+  if FTimingRuntime.Loaded and MapOutOfTimingRuntime(TH, Buf) then begin
+    SeedPc := Buf.Rip;
+    SeedSp := Buf.Rsp;
+    SeedFp := Buf.Rbp;
+  end;
+end;
+
+// x64: a thread stopped inside the timing runtime (ProfilerRuntime\), between
+// the moment its event took the slot's guard and the moment it gave it back,
+// stands for the program at the timing site it came from. The slot records the
+// site's stack pointer S and the return address into the trampoline; the stub
+// saved the program's rbp, flags, rax, rcx, rdx, r8-r11 and rbx below S
+// (ProfRtStubs.pas). The context becomes the program's there: the return
+// address mapped out of the trampoline, the stack pointer the program has at
+// it, the saved registers. The runtime's own frames are not shown: the stubs
+// have no unwind data a walker could cross. False, the context untouched,
+// anywhere else -- outside the runtime, or inside it with the guard not taken
+// (the few instructions before the event finds its slot, and after it ends).
+function TWinDebugger.MapOutOfTimingRuntime(TH: THandle; var Buf: TContext): Boolean;
+const
+  // Below the site's stack pointer: rbx at -96 up to rbp at -24 (ProfRtStubs).
+  SAVED_FROM = 96;
+  SAVED_COUNT = 10;
+  STOPPED_IN_SLOTS_MAX = 4096;
+begin
+  Result := False;
+  if not TargetLayout.Is64Bit then
+    Exit;
+  var Base, Size: UInt64;
+  if (not ModuleRangeFor(FTimingRuntime.ModuleBase, Base, Size)) or (Buf.Rip < Base) or (Buf.Rip - Base >= Size) then
+    Exit;
+  var Header: TTimingArenaHeader;
+  if not ReadTimingArena(0, @Header, SizeOf(Header)) then
+    Exit;
+  var Count := Min(Min(Header.ThreadCount, Header.MaxThreads), STOPPED_IN_SLOTS_MAX);
+  if Count = 0 then
+    Exit;
+  var Threads: TArray<TTimingThread>;
+  SetLength(Threads, Count);
+  if not ReadTimingArena(Header.ThreadsOffset, @Threads[0], NativeUInt(Count) * SizeOf(TTimingThread)) then
+    Exit;
+  var Tid := GetThreadId(TH);
+  for var Slot in Threads do begin
+    if (Slot.Tid <> Tid) or (Slot.State <> TIMING_THREAD_LIVE) or (Slot.InRuntime = 0) or
+       (Slot.SiteSP <= Buf.Rsp) or (Slot.SiteSP < SAVED_FROM) then
+      Continue;
+    var Original: UInt64;
+    var Adjust: Integer;
+    if not FCounting.MapAddress(Slot.SiteReturn, Original, Adjust) then
+      Continue;
+    // rbx, r11, r10, r9, r8, rdx, rcx, rax, the flags, rbp.
+    var Saved: array[0..SAVED_COUNT - 1] of UInt64;
+    if not ReadProcessMemoryAt(Slot.SiteSP - SAVED_FROM, @Saved[0], SizeOf(Saved)) then
+      Continue;
+    Buf.Rbx := Saved[0];
+    Buf.R11 := Saved[1];
+    Buf.R10 := Saved[2];
+    Buf.R9  := Saved[3];
+    Buf.R8  := Saved[4];
+    Buf.Rdx := Saved[5];
+    Buf.Rcx := Saved[6];
+    Buf.Rax := Saved[7];
+    Buf.EFlags := Cardinal(Saved[8]);
+    Buf.Rbp := Saved[9];
+    Buf.Rip := Original;
+    {$IFOPT Q+}{$DEFINE WDB_RESTORE_Q}{$Q-}{$ENDIF}
+    Buf.Rsp := Slot.SiteSP + UInt64(Adjust);
+    {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
+    Exit(True);
   end;
 end;
 
@@ -13382,21 +13455,24 @@ begin
   var ThreadSlots: Cardinal := 1;
   while ThreadSlots < Dims.MaxThreads * 4 do
     ThreadSlots := ThreadSlots * 2;
-  var Size := TimingArenaSize(Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots);
+  var Size := TimingArenaSize(Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots,
+    Dims.RoutineCapacity, Dims.LineCapacity);
   var Arena := UInt64(VirtualAllocEx(FProcess, nil, NativeUInt(Size), MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE));
   if Arena = 0 then begin
     Refusal := Format('%d MB for the timing arena could not be had in the program', [Size div (1024 * 1024)]);
     Exit(False);
   end;
   var Header: TTimingArenaHeader;
-  InitTimingArenaHeader(Header, Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots);
+  InitTimingArenaHeader(Header, Dims.MaxThreads, Dims.ShadowDepth, Dims.NodeCapacity, HashSlots, ThreadSlots,
+    Dims.RoutineCapacity, Dims.LineCapacity);
   if not WriteMemoryAt(Arena, @Header, SizeOf(Header)) then begin
     Refusal := 'the timing arena could not be written';
     Exit(False);
   end;
   if (not RunMethodCall(AttachVA, [Arena], [sakOrdinal], IntResult, FloatResult)) or
      ((IntResult and $FFFFFFFF) <> 1) or not ReadProcessMemoryAt(Arena, @Header, SizeOf(Header)) or
-     (Header.Attached <> 1) or (Header.EnterHandler = 0) or (Header.LeaveHandler = 0) then begin
+     (Header.Attached <> 1) or (Header.EnterHandler = 0) or (Header.LeaveHandler = 0) or
+     (Header.LineHandler = 0) then begin
     Refusal := 'the timing runtime did not attach to its arena';
     if FLastSyntheticCallError <> '' then
       Refusal := Refusal + ': ' + FLastSyntheticCallError;
@@ -13411,6 +13487,7 @@ begin
   FTimingRuntime.Dims         := Dims;
   FTimingRuntime.EnterHandler := Header.EnterHandler;
   FTimingRuntime.LeaveHandler := Header.LeaveHandler;
+  FTimingRuntime.LineHandler  := Header.LineHandler;
   FTimingRuntime.ReturnThunk  := Header.ReturnThunk;
   FTimingRuntime.LoadMilliseconds := Clock.Elapsed.TotalMilliseconds;
   TryResolveExportedRoutine(ModuleBase, 'ProfRtTicks', FTimingRuntime.TicksRoutine);
@@ -13454,18 +13531,27 @@ begin
   if not FIsStopped then
     Held := HoldEveryThread;
   try
-    if not FCounting.InstallTiming(Request.ResultKey, Base, Size, TargetLayout.Is64Bit, Request.Sites,
-             FTimingRuntime.EnterHandler, FTimingRuntime.LeaveHandler, CountingLiveState, Outcome) then begin
+    var Handlers: TTimingHandlers;
+    Handlers.Enter := FTimingRuntime.EnterHandler;
+    Handlers.Leave := FTimingRuntime.LeaveHandler;
+    Handlers.Line  := FTimingRuntime.LineHandler;
+    if not FCounting.InstallTiming(Request.ResultKey, Base, Size, TargetLayout.Is64Bit, Request.Sites, Handlers,
+             CountingLiveState, Outcome) then begin
       Refusal := Format('the module at $%x carries probes under another result key', [Base]);
       Exit(False);
     end;
   finally
     ReleaseHeldThreads(Held);
   end;
-  DapLog(Format('ArmTimingSites %s at $%x: %d asked, %d installed (%d jumps, %d call forms; %d under a ' +
-    'breakpoint), %d refused, %d trampoline bytes, %.1f ms', [Request.ResultKey, Base, Outcome.Requested,
-     Outcome.InstalledTotal, Outcome.Installed[cfJump], Outcome.Installed[cfCallForm], Outcome.UnderBreakpoint,
-     Outcome.RefusedTotal, Outcome.TrampolineBytes, Outcome.Milliseconds]));
+  var Why := '';
+  for var Refusal_ := Low(TCountingSiteRefusal) to High(TCountingSiteRefusal) do
+    if Outcome.Refused[Refusal_] > 0 then
+      Why := Why + Format('; %d %s', [Outcome.Refused[Refusal_], CountingSiteRefusalText(Refusal_)]);
+  DapLog(Format('ArmTimingSites %s at $%x: %d asked, %d installed (%d jumps, %d call forms, %d retargeted calls; ' +
+    '%d under a breakpoint), %d refused%s, %d trampoline bytes, %.1f ms', [Request.ResultKey, Base,
+     Outcome.Requested, Outcome.InstalledTotal, Outcome.Installed[cfJump], Outcome.Installed[cfCallForm],
+     Outcome.Installed[cfRetargetedCall], Outcome.UnderBreakpoint, Outcome.RefusedTotal, Why,
+     Outcome.TrampolineBytes, Outcome.Milliseconds]));
   Result := True;
 end;
 

@@ -58,7 +58,8 @@ const
     'branch coverage. Where the time goes: the same tools with mode "sampling" (one collection at a time), then ' +
     'profile_hotspots -> profile_tree / profile_callers -> profile_annotate_source; counts are samples, *_cpu ' +
     'only ticks in which the thread ran. Calls and time per routine: mode "timing" (it starts at a stop), then ' +
-    'profile_timings -> profile_tree. The debugger stays usable while a collection runs.';
+    'profile_timings -> profile_tree; per line too with level "line" (profile_annotate_source). The ' +
+    'debugger stays usable while a collection runs.';
 
   /// <summary>Default of <c>waitSeconds</c>: how long profile_run and
   /// profile_wait hold their answer.</summary>
@@ -151,14 +152,12 @@ const
   DEFAULT_UNCOVERED_ROWS = 50;
   DEFAULT_CONTEXT_LINES  = 2;
   DEFAULT_DIFF_FILES     = 20;
-  // The fields of a collection this version reads, and the ones the plan
-  // names for later: asking for one of those is refused by name rather than
-  // ignored, so that nobody believes exact counts or a sampler are in force.
-  KNOWN_FIELDS: array[0..9] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
-    'appendTo', 'reference', 'startPaused', 'exactCounts', 'intervalMs');
-  LATER_FIELDS: array[0..0] of string = ('level');
-  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference, startPaused, exactCounts ' +
-    'and intervalMs';
+  // The fields of a collection this version reads: any other is refused by
+  // name rather than ignored, so that nobody believes it is in force.
+  KNOWN_FIELDS: array[0..10] of string = ('mode', 'include', 'exclude', 'name', 'acceptBreakpointBytesLeftBehind',
+    'appendTo', 'reference', 'startPaused', 'exactCounts', 'intervalMs', 'level');
+  FIELDS_TEXT = 'a collection takes mode, include, exclude, name, appendTo, reference, startPaused, exactCounts, ' +
+    'intervalMs and level';
   DEFAULT_HOTSPOT_ROWS = 30;
   DEFAULT_FLAT_ROWS    = 50;
   DEFAULT_TREE_ROWS    = 30;
@@ -244,10 +243,6 @@ begin
     Exit(TProfilerHost.ValidateSpec(Spec, '', Error));
   for var Pair in Source do begin
     var Key := Pair.JsonString.Value;
-    if IsOneOf(Key, LATER_FIELDS) then begin
-      Error := Format('%s%s is not available in this version: %s.', [Where, Key, FIELDS_TEXT]);
-      Exit(False);
-    end;
     if not (IsOneOf(Key, KNOWN_FIELDS) or IsOneOf(Key, OtherArguments)) then begin
       Error := Format('Unknown field %s%s; %s.', [Where, Key, FIELDS_TEXT]);
       Exit(False);
@@ -257,6 +252,7 @@ begin
   if Spec.Mode.Trim = '' then
     Spec.Mode := PROFILE_SPEC_COVERAGE;
   Spec.Name := Source.GetValue<string>('name', '');
+  Spec.Level := Source.GetValue<string>('level', '');
   Spec.AppendTo := Source.GetValue<string>('appendTo', '');
   Spec.StartPaused := Source.GetValue<Boolean>('startPaused', False);
   Spec.ExactCounts := Source.GetValue<Boolean>('exactCounts', False);
@@ -302,7 +298,7 @@ function TryParseRunSpec(Args: TJSONObject; out Spec: TProfileSpec; out Error: s
 const
   RUN_TAKES = 'profile_run takes program / project / configFile, the launch arguments of launch_debuggee, the ' +
     'fields of a collection (mode, include, exclude, name, appendTo, reference, startPaused, exactCounts, ' +
-    'intervalMs), waitSeconds, ' +
+    'intervalMs, level), waitSeconds, ' +
     'durationSeconds and keepRunning';
 begin
   Spec := Default(TProfileSpec);
@@ -447,8 +443,20 @@ begin
   var Forms := TJSONObject.Create;
   Forms.AddPair('jump', TJSONNumber.Create(T.Forms[cfJump]));
   Forms.AddPair('callForm', TJSONNumber.Create(T.Forms[cfCallForm]));
+  Forms.AddPair('retargetedCall', TJSONNumber.Create(T.Forms[cfRetargetedCall]));
   Forms.AddPair('refused', TJSONNumber.Create(T.SitesRefused));
   Json.AddPair('sites', Forms);
+  Json.AddPair('level', T.Level);
+  if T.LineLevel then begin
+    var Lines := TJSONObject.Create;
+    Lines.AddPair('withSite', TJSONNumber.Create(T.LinesWithSite));
+    Lines.AddPair('openedByEntry', TJSONNumber.Create(T.LinesAtEntry));
+    Lines.AddPair('passedAtExit', TJSONNumber.Create(T.LinesAtExit));
+    Lines.AddPair('withoutEvent', TJSONNumber.Create(T.LinesWithoutSite));
+    Lines.AddPair('passes', TJSONNumber.Create(T.LinePasses));
+    Lines.AddPair('passesOutsideFrame', TJSONNumber.Create(T.LinesOutsideFrame));
+    Json.AddPair('lines', Lines);
+  end;
   Json.AddPair('threads', TJSONNumber.Create(T.Threads));
   Json.AddPair('enters', TJSONNumber.Create(T.Enters));
   Json.AddPair('exceptionLeaves', TJSONNumber.Create(T.ExceptionLeaves));
@@ -979,9 +987,8 @@ begin
         function(Store: TProfileStore; Info: TProfileSessionInfo; State: string): string
         begin
           if IsTimingSession(Store) then
-            raise ECoverageReportError.Create('A timing session holds time per routine, not per line (line-level ' +
-              'time is not available yet): profile_timings and profile_tree read it.');
-          if IsSamplingSession(Store) then
+            Result := TimingAnnotateText(Store, Info, State, Options)
+          else if IsSamplingSession(Store) then
             Result := SamplingAnnotateText(Store, Info, State, Options)
           else
             Result := CoverageAnnotateText(Store, Info, State, Options);

@@ -29,6 +29,14 @@
 // over the collection, and writes timing_stat and timing_tree (the shared
 // schema) and the threads, replacing what the last read wrote.
 //
+// Line level (`level: "line"`, increment 15, 64-bit targets): every timed
+// routine's lines get line sites too (TimingProbeForms.ChooseTimingSites), an
+// id per (routine, file, line), and the runtime's tables are written: each
+// routine's entry lines and entry adjustment, each line's routine. A read adds
+// line_stat (hits, self, total per file, line and routine). x64 functions only
+// .pdata knows (anonymous-method bodies) are timed as routines of their own,
+// named after their first line, at either level.
+//
 // The unit knows neither the session class nor a front end; nothing here
 // speaks JSON. Every public method runs on the thread that pumps the events.
 
@@ -81,6 +89,25 @@ type
     DroppedNoThread, DroppedNoNode, DroppedDepth, Reentries, UnmatchedLeaves, LostReturns: UInt64;
     /// <summary>Time stamp counter ticks per microsecond, as measured.</summary>
     TicksPerUs: Double;
+    /// <summary><c>routine</c> or <c>line</c>.</summary>
+    Level: string;
+    /// <summary>Line-level time was asked for.</summary>
+    LineLevel: Boolean;
+    /// <summary>Line records with a site of their own, opened by an entry, and
+    /// passed at an exit (the routine's <c>end</c>).</summary>
+    LinesWithSite, LinesAtEntry, LinesAtExit: Integer;
+    /// <summary>Confirmed records of timed routines with no event: their time
+    /// goes to the line before them.</summary>
+    LinesWithoutSite: Integer;
+    /// <summary>Passes of lines recorded, every thread together.</summary>
+    LinePasses: UInt64;
+    /// <summary>Line events whose routine was not the thread's top frame: the
+    /// pass counted, no time (a finally block the system unwinder ran, a
+    /// routine begun before the collection).</summary>
+    LinesOutsideFrame: UInt64;
+    /// <summary>x64: anonymous-method bodies (functions only .pdata knows)
+    /// timed.</summary>
+    AnonymousTimed: Integer;
   end;
 
   /// <summary>One timing collection.</summary>
@@ -90,6 +117,21 @@ type
       MethodId: Int64;
       Module: string;
       Rva: Cardinal;
+    end;
+    TLineInfo = record
+      MethodId: Int64;
+      FileId: Int64;
+      Line: Integer;
+      Routine: Cardinal;
+    end;
+    // A routine of a module about to be armed: its plan, and what the store
+    // knows it by.
+    TArmedRoutine = record
+      Plan: TTimingRoutinePlan;
+      FirstRecord: Cardinal;     // its first line record, module-relative
+      Unmapped: Boolean;         // x64: a function only .pdata knows
+      Id: Cardinal;
+      MethodId: Int64;
     end;
     TModuleEntry = class
       Name: string;
@@ -135,14 +177,34 @@ type
     FLast:      TArenaCopy;
     FHasLast:   Boolean;
     FLastEvents: UInt64;
+    FLineLevel: Boolean;
+    FLines:     TList<TLineInfo>;                  // line id - 1
+    FLineIds:   TDictionary<string, Cardinal>;     // routine + '|' + file + '|' + line -> id
+    FRoutineInfos: TList<TTimingRoutineInfo>;      // routine id; entry 0 unused
+    FTables:    TTimingArenaHeader;                // the offsets and capacities of the runtime's tables
+    FLinesWithSite, FLinesAtEntry, FLinesAtExit, FLinesWithoutSite: Integer;
+    FAnonymous: Integer;
+    FLinePasses: UInt64;
     procedure Log(const Text: string);
     function  Live: Boolean;
     function  Target: ITimingPatchTarget;
     procedure Fail(const Error: string);
     function  RuntimePath(Is64: Boolean): string;
     function  TryLoadRuntime(out Error: string): Boolean;
+    function  LineLevelRefusal(Is64: Boolean): string;
     procedure ConsiderAll;
     procedure Consider(const Module: TSessionModule);
+    function  PlanModule(Base: UInt64; IsMain: Boolean; Map: TModuleCodeMap; out Routines: TArray<TArmedRoutine>;
+      out WhyNot: string): Boolean;
+    procedure ArmModule(Entry: TModuleEntry; const Loaded: TSessionModule; Map: TModuleCodeMap;
+      var Routines: TArray<TArmedRoutine>);
+    function  RecordsToRegister(const Routines: TArray<TArmedRoutine>): TArray<Cardinal>;
+    procedure IdentifyRoutines(const ModuleName: string; Map: TModuleCodeMap; Registered: TStoreModule;
+      var Routines: TArray<TArmedRoutine>);
+    function  AnonymousMethodId(const ModuleName: string; Map: TModuleCodeMap; const Item: TArmedRoutine): Int64;
+    function  LineIdOf(Routine: Cardinal; Registered: TStoreModule; Rva: Cardinal; MethodId: Int64): Cardinal;
+    function  RequestsOf(const Routines: TArray<TArmedRoutine>; Registered: TStoreModule): TArray<TTimingSiteRequest>;
+    procedure WriteTables(const Routines: TArray<TArmedRoutine>; FirstNewLine: Cardinal);
     function  EntryFor(const Name: string; Base: UInt64): TModuleEntry;
     function  ReadArena(out Copy: TArenaCopy): Boolean;
     function  MeasureFrequency: Double;
@@ -157,8 +219,9 @@ type
     /// <param name="AcceptBytesLeftBehind">The owner accepted patches in a
     /// process attached to with killOnDetach false.</param>
     /// <param name="StartPaused">Nothing is recorded until resumed.</param>
+    /// <param name="LineLevel">Time every source line as well (64-bit targets).</param>
     constructor Create(const Environment: TCollectorEnvironment; Scope: TProfileScope; Store: TProfileStore;
-      const Run: TStoreRunInfo; AcceptBytesLeftBehind, StartPaused: Boolean);
+      const Run: TStoreRunInfo; AcceptBytesLeftBehind, StartPaused: Boolean; LineLevel: Boolean = False);
     destructor Destroy; override;
     /// <summary>Whether the machine's time stamp counter can time a
     /// collection: invariant (CPUID 80000007h, EDX bit 8), so that it runs at
@@ -210,7 +273,7 @@ type
 implementation
 
 uses
-  System.IOUtils, System.Math, Winapi.Windows, Disassembler;
+  System.IOUtils, System.Math, Winapi.Windows, Disassembler, MapFileReader;
 
 const
   RUNTIME_DLL_64 = 'DelphiProfRt64.dll';
@@ -273,7 +336,7 @@ end;
 { TTimingProfiler }
 
 constructor TTimingProfiler.Create(const Environment: TCollectorEnvironment; Scope: TProfileScope;
-  Store: TProfileStore; const Run: TStoreRunInfo; AcceptBytesLeftBehind, StartPaused: Boolean);
+  Store: TProfileStore; const Run: TStoreRunInfo; AcceptBytesLeftBehind, StartPaused, LineLevel: Boolean);
 begin
   inherited Create;
   FEnv := Environment;
@@ -282,15 +345,23 @@ begin
   FRun := Run;
   FAccept := AcceptBytesLeftBehind;
   FStartPaused := StartPaused;
+  FLineLevel := LineLevel;
   FModules := TObjectList<TModuleEntry>.Create(True);
   FRoutines := TList<TRoutineInfo>.Create;
   FRoutineIds := TDictionary<string, Cardinal>.Create;
+  FLines := TList<TLineInfo>.Create;
+  FLineIds := TDictionary<string, Cardinal>.Create;
+  FRoutineInfos := TList<TTimingRoutineInfo>.Create;
+  FRoutineInfos.Add(Default(TTimingRoutineInfo));
 end;
 
 destructor TTimingProfiler.Destroy;
 begin
   if Live then
     Finish(TCollectionEnd.SessionEnded);
+  FRoutineInfos.Free;
+  FLineIds.Free;
+  FLines.Free;
   FRoutineIds.Free;
   FRoutines.Free;
   FModules.Free;
@@ -388,6 +459,9 @@ begin
     Exit(False);
   end;
   var Is64 := T.TimingTargetIs64Bit;
+  Error := LineLevelRefusal(Is64);
+  if Error <> '' then
+    Exit(False);
   var Path := RuntimePath(Is64);
   Result := T.LoadTimingRuntime(Path, TTimingArenaDims.ForBitness(Is64), FRuntime, Error);
   if not Result then
@@ -395,14 +469,28 @@ begin
   // The collection's own beginning: a clear of whatever an earlier collection
   // in this process left, and the pause it starts in.
   var Header: TTimingArenaHeader;
-  if T.ReadTimingArena(0, @Header, SizeOf(Header)) then
+  FTables := Default(TTimingArenaHeader);
+  if T.ReadTimingArena(0, @Header, SizeOf(Header)) then begin
+    FTables := Header;
     WriteHeaderField(HEADER_EPOCH, Header.Epoch + 1);
+  end;
   WriteHeaderField(HEADER_PAUSED, Ord(FStartPaused));
   QueryPerformanceCounter(FQpc0);
   FTsc0 := ReadTsc;
   FWaiting := '';
   Log(Format('runtime %s loaded in %.1f ms; arena %d KB', [FRuntime.DllPath, FRuntime.LoadMilliseconds,
     FRuntime.ArenaSize div 1024]));
+end;
+
+// Line-level time is built for 64-bit targets only (owner decision 9: Win64
+// first); a 32-bit one is refused with the reason rather than timed per
+// routine behind the caller's back.
+function TTimingProfiler.LineLevelRefusal(Is64: Boolean): string;
+begin
+  Result := '';
+  if FLineLevel and not Is64 then
+    Result := 'line-level time ("level": "line") is built for 64-bit programs only, and this one is 32-bit: ' +
+      'leave level out to time it per routine';
 end;
 
 procedure TTimingProfiler.WriteHeaderField(Offset: Integer; Value: Cardinal);
@@ -421,6 +509,13 @@ begin
   end;
   if not TimeSourceUsable(Error) then
     Exit(False);
+  // Armed with a launch or an attach there is no process to ask yet: the
+  // program's file says its bitness.
+  if FLineLevel and AtLaunch and FileExists(FRun.ProgramPath) then begin
+    Error := LineLevelRefusal(ReadPEMachine(FRun.ProgramPath) <> IMAGE_FILE_MACHINE_I386);
+    if Error <> '' then
+      Exit(False);
+  end;
   try
     FRunId := FStore.BeginRun(FRun);
     FStore.SetSessionState('Collecting');
@@ -500,110 +595,349 @@ begin
         Entry.State := TCollectedModuleState.NotMeasurable;
       Exit;
     end;
-    var InScope := FScope.Evaluate(Map, Module.IsMain);
-    var Selected: TArray<Integer> := nil;
-    for var R := 0 to High(Map.Routines) do begin
-      var Routine := Map.Routines[R];
-      if Routine.LineCount = 0 then
-        Continue;
-      for var L := Routine.FirstLine to Routine.FirstLine + Routine.LineCount - 1 do
-        if (L <= High(InScope.Lines)) and InScope.Lines[L] then begin
-          Selected := Selected + [R];
-          Break;
-        end;
-    end;
-    Entry.Routines := Length(Selected);
-    if Length(Selected) = 0 then begin
-      Entry.State := TCollectedModuleState.OutOfScope;
-      Exit;
-    end;
-    var T := Target;
-    var Plans: TArray<TTimingRoutinePlan>;
-    var Options := TTimingSiteOptions.ForBitness(T.TimingTargetIs64Bit);
-    if not FEnv.Analysis.TimingPlans(Module.Base, Selected, Options, Plans, WhyNot) then begin
+    var Routines: TArray<TArmedRoutine>;
+    if not PlanModule(Module.Base, Module.IsMain, Map, Routines, WhyNot) then begin
       Entry.Note := WhyNot;
       Entry.State := TCollectedModuleState.Waiting;
       Exit;
     end;
-    // The routines in the store: each through its first line record, as a
-    // sampled frame is registered.
-    var Firsts: TArray<Cardinal> := nil;
-    for var I := 0 to High(Plans) do
-      if Plans[I].Timed then
-        Firsts := Firsts + [Map.Lines[Map.Routines[Selected[I]].FirstLine].Rva];
-    var Identity := TStoreModuleIdentity.FromFile(Loaded.Path, string.Join('+', Loaded.Formats));
-    var Registered := FStore.RegisterSampledModule(FRunId, Identity, Map, Firsts);
-    var Request := Default(TTimingArmRequest);
-    try
-      Request.ModuleBase := Module.Base;
-      Request.ResultKey := Name;
-      Request.AcceptBytesLeftBehindIfTheDebuggerDies := FAccept;
-      for var I := 0 to High(Plans) do begin
-        var Plan := Plans[I];
-        if not Plan.Timed then begin
-          Inc(FNotTimed);
-          Continue;
-        end;
-        var First := Map.Lines[Map.Routines[Selected[I]].FirstLine].Rva;
-        var Index := Registered.IndexOf(First);
-        if Index < 0 then begin
-          Inc(FNotTimed);
-          Continue;
-        end;
-        var Key := Name + '|' + IntToStr(Plan.RoutineRva);
-        var Id: Cardinal;
-        if not FRoutineIds.TryGetValue(Key, Id) then begin
-          var Info: TRoutineInfo;
-          Info.MethodId := Registered.MethodIdAt(Index);
-          Info.Module := Name;
-          Info.Rva := Plan.RoutineRva;
-          FRoutines.Add(Info);
-          Id := Cardinal(FRoutines.Count);
-          FRoutineIds.Add(Key, Id);
-        end;
-        var Site := Default(TTimingSiteRequest);
-        Site.Kind := tskEntry;
-        Site.Form := Plan.Entry.Form;
-        Site.SiteRva := Plan.Entry.SiteRva;
-        Site.SpanLength := Plan.Entry.SpanLength;
-        Site.Id := Id;
-        if Plan.ReplaceReturnAddress then begin
-          Site.Id := Id or TIMING_ID_REPLACE_RETURN;
-          Inc(FReplaced);
-        end;
-        Request.Sites := Request.Sites + [Site];
-        Inc(Entry.Timed);
-        if Plan.ReplaceReturnAddress then
-          Continue;
-        for var ExitPlan in Plan.Exits do begin
-          Site := Default(TTimingSiteRequest);
-          Site.Kind := tskExit;
-          Site.Form := ExitPlan.Form;
-          Site.SiteRva := ExitPlan.SiteRva;
-          Site.SpanLength := ExitPlan.SpanLength;
-          Site.Id := Id;
-          Request.Sites := Request.Sites + [Site];
-        end;
-      end;
-    finally
-      Registered.Free;
-    end;
-    var Outcome: TCountingArmOutcome;
-    var Refusal: string;
-    if not T.ArmTimingSites(Request, Outcome, Refusal) then begin
-      Entry.State := TCollectedModuleState.Refused;
-      Entry.Note := Refusal;
+    Entry.Routines := Length(Routines);
+    if Length(Routines) = 0 then begin
+      Entry.State := TCollectedModuleState.OutOfScope;
       Exit;
     end;
-    Inc(FRefused, Outcome.RefusedTotal);
-    for var Form := Low(TCountingForm) to High(TCountingForm) do
-      Inc(FForms[Form], Outcome.Installed[Form]);
-    Entry.State := TCollectedModuleState.Armed;
-    Log(Format('%s: %d routine(s) in scope, %d timed, %d site(s) installed, %d refused', [Name, Entry.Routines,
-      Entry.Timed, Outcome.InstalledTotal, Outcome.RefusedTotal]));
+    ArmModule(Entry, Loaded, Map, Routines);
   finally
     Entry.Milliseconds := GetTickCount64 - Clock;
   end;
+end;
+
+// Whether one of some line records of a code map is in scope.
+function AnyInScope(const MapLines: TArray<Integer>; const InScope: TArray<Boolean>): Boolean;
+begin
+  for var L in MapLines do
+    if (L >= 0) and (L <= High(InScope)) and InScope[L] then
+      Exit(True);
+  Result := False;
+end;
+
+// The routines of a module the scope selects, with their plans: a routine of
+// the code map one of whose line records is in scope, and on x64 a function
+// only .pdata knows (an anonymous-method body) one of whose records is.
+function TTimingProfiler.PlanModule(Base: UInt64; IsMain: Boolean; Map: TModuleCodeMap;
+  out Routines: TArray<TArmedRoutine>; out WhyNot: string): Boolean;
+begin
+  Routines := nil;
+  WhyNot := '';
+  var InScope := FScope.Evaluate(Map, IsMain);
+  var Selected: TArray<Integer> := nil;
+  for var R := 0 to High(Map.Routines) do begin
+    var Routine := Map.Routines[R];
+    if Routine.LineCount = 0 then
+      Continue;
+    for var L := Routine.FirstLine to Routine.FirstLine + Routine.LineCount - 1 do
+      if (L <= High(InScope.Lines)) and InScope.Lines[L] then begin
+        Selected := Selected + [R];
+        Break;
+      end;
+  end;
+  var Options := TTimingSiteOptions.ForBitness(Target.TimingTargetIs64Bit);
+  Options.LineSites := FLineLevel;
+  var Plans: TArray<TTimingRoutinePlan>;
+  var Unmapped: TArray<TTimingRoutinePlan>;
+  if not FEnv.Analysis.TimingPlans(Base, Selected, Options, Plans, WhyNot) then
+    Exit(False);
+  if not FEnv.Analysis.UnmappedTimingPlans(Base, Options, Unmapped, WhyNot) then
+    Exit(False);
+  // The plans make sure of the whole map, which rebuilds it when better debug
+  // information has arrived since: the map in hand is then gone, and the
+  // indexes the selection holds are another map's. The module is planned
+  // again at a later turn.
+  var Current: TModuleCodeMap;
+  var CanBecomeReady: Boolean;
+  if (not FEnv.Analysis.TryGetCodeMap(Base, Current, WhyNot, CanBecomeReady)) or (Current <> Map) or
+     (Length(Plans) <> Length(Selected)) then begin
+    WhyNot := 'its code map was rebuilt while its routines were planned';
+    Exit(False);
+  end;
+  for var I := 0 to High(Plans) do begin
+    var Item := Default(TArmedRoutine);
+    Item.Plan := Plans[I];
+    Item.FirstRecord := Map.Lines[Map.Routines[Selected[I]].FirstLine].Rva;
+    Routines := Routines + [Item];
+  end;
+  // The scope marks the records no routine holds apart (OutsideRoutines).
+  for var Plan in Unmapped do begin
+    if (Length(Plan.MapLines) = 0) or not AnyInScope(Plan.MapLines, InScope.OutsideRoutines) then
+      Continue;
+    var Item := Default(TArmedRoutine);
+    Item.Plan := Plan;
+    Item.FirstRecord := Map.Lines[Plan.MapLines[0]].Rva;
+    Item.Unmapped := True;
+    Routines := Routines + [Item];
+  end;
+  Result := True;
+end;
+
+// The line records the store must know: each timed routine's first, and at
+// line level every record that has an event.
+function TTimingProfiler.RecordsToRegister(const Routines: TArray<TArmedRoutine>): TArray<Cardinal>;
+begin
+  Result := nil;
+  for var Item in Routines do begin
+    if not Item.Plan.Timed then
+      Continue;
+    Result := Result + [Item.FirstRecord];
+    if not FLineLevel then
+      Continue;
+    if Item.Plan.HasEntryLine then
+      Result := Result + [Item.Plan.EntryLineRva];
+    if Item.Plan.HasSpanLine then
+      Result := Result + [Item.Plan.SpanLineRva];
+    for var ExitPlan in Item.Plan.Exits do
+      if ExitPlan.HasLine then
+        Result := Result + [ExitPlan.LineRva];
+    for var Line in Item.Plan.Lines do
+      Result := Result + [Line.LineRva];
+  end;
+end;
+
+// The method row of an anonymous-method body: the store names records outside
+// every routine after their unit and file only, which would merge every body
+// of a file into one routine. Each body gets a row of its own, named after its
+// first line.
+function TTimingProfiler.AnonymousMethodId(const ModuleName: string; Map: TModuleCodeMap;
+  const Item: TArmedRoutine): Int64;
+begin
+  var Rec := Map.Lines[Item.Plan.MapLines[0]];
+  var UnitName := Map.UnitName(Rec.UnitIndex);
+  var RoutineName := Format('anonymous method at line %d', [Rec.Line]);
+  var FullName := RoutineName;
+  if UnitName <> '' then
+    FullName := UnitName + '.' + RoutineName;
+  Result := FStore.EnsureMethod(ModuleName, UnitName, RoutineName, FullName, Item.Plan.RoutineRva, False);
+end;
+
+// The method row and the collection's id of every timed routine; a routine
+// keeps its id across loads of its module. A routine whose entry is on a call
+// and whose id the runtime's table cannot hold is left untimed: the runtime
+// could not tell its stack pointer at entry.
+procedure TTimingProfiler.IdentifyRoutines(const ModuleName: string; Map: TModuleCodeMap; Registered: TStoreModule;
+  var Routines: TArray<TArmedRoutine>);
+begin
+  for var I := 0 to High(Routines) do begin
+    var Item := Routines[I];
+    var Index := Registered.IndexOf(Item.FirstRecord);
+    if (not Item.Plan.Timed) or (Index < 0) then
+      Continue;
+    Item.MethodId := Registered.MethodIdAt(Index);
+    if Item.Unmapped then
+      Item.MethodId := AnonymousMethodId(ModuleName, Map, Item);
+    var Key := ModuleName + '|' + IntToStr(Item.Plan.RoutineRva);
+    var Id: Cardinal;
+    if not FRoutineIds.TryGetValue(Key, Id) then begin
+      var Info: TRoutineInfo;
+      Info.MethodId := Item.MethodId;
+      Info.Module := ModuleName;
+      Info.Rva := Item.Plan.RoutineRva;
+      FRoutines.Add(Info);
+      FRoutineInfos.Add(Default(TTimingRoutineInfo));
+      Id := Cardinal(FRoutines.Count);
+      FRoutineIds.Add(Key, Id);
+    end;
+    if (Item.Plan.Entry.Form = cfRetargetedCall) and (Id >= FTables.RoutineCapacity) then
+      Continue;
+    Item.Id := Id;
+    Routines[I] := Item;
+  end;
+end;
+
+// The collection's id of a line of a routine: one per (routine, file, line),
+// so that the records of one line share it. 0 when the record is not
+// registered or the runtime's table is full.
+function TTimingProfiler.LineIdOf(Routine: Cardinal; Registered: TStoreModule; Rva: Cardinal;
+  MethodId: Int64): Cardinal;
+begin
+  Result := 0;
+  var Index := Registered.IndexOf(Rva);
+  if Index < 0 then
+    Exit;
+  var Key := Format('%d|%d|%d', [Routine, Registered.FileIdAt(Index), Registered.LineAt(Index)]);
+  if FLineIds.TryGetValue(Key, Result) then
+    Exit;
+  if Cardinal(FLines.Count) + 1 >= FTables.LineCapacity then
+    Exit(0);
+  var Info: TLineInfo;
+  Info.MethodId := MethodId;
+  Info.FileId := Registered.FileIdAt(Index);
+  Info.Line := Registered.LineAt(Index);
+  Info.Routine := Routine;
+  FLines.Add(Info);
+  Result := Cardinal(FLines.Count);
+  FLineIds.Add(Key, Result);
+end;
+
+// The sites of the timed routines, with what each payload pushes, and each
+// routine's entry in the runtime's table (FRoutineInfos).
+function TTimingProfiler.RequestsOf(const Routines: TArray<TArmedRoutine>;
+  Registered: TStoreModule): TArray<TTimingSiteRequest>;
+
+  procedure Add(Kind: TTimingSiteKind; Form: TCountingForm; Site: Cardinal; Span: Integer; Id: Cardinal);
+  begin
+    var Request := Default(TTimingSiteRequest);
+    Request.Kind := Kind;
+    Request.Form := Form;
+    Request.SiteRva := Site;
+    Request.SpanLength := Span;
+    Request.Id := Id;
+    Result := Result + [Request];
+  end;
+
+  function LineOf(const Item: TArmedRoutine; Rva: Cardinal): Cardinal;
+  begin
+    Result := LineIdOf(Item.Id, Registered, Rva, Item.MethodId);
+  end;
+
+  // What an exit pushes: the routine's id, or at line level the line of its
+  // epilogue.
+  function ExitIdOf(const Item: TArmedRoutine; const ExitPlan: TTimingSitePlan): Cardinal;
+  begin
+    Result := Item.Id;
+    if not (FLineLevel and ExitPlan.HasLine) then
+      Exit;
+    Inc(FLinesAtExit);
+    var Line := LineOf(Item, ExitPlan.LineRva);
+    if Line <> 0 then
+      Result := TIMING_EXIT_LINE or Line;
+  end;
+
+begin
+  Result := nil;
+  for var Item in Routines do begin
+    if Item.Id = 0 then
+      Continue;
+    var Plan := Item.Plan;
+    var Info := Default(TTimingRoutineInfo);
+    var EntryId := Item.Id;
+    if Plan.Entry.Form = cfRetargetedCall then begin
+      EntryId := EntryId or TIMING_ID_ENTRY_ADJUSTED;
+      Info.EntryAdjust := Plan.Entry.EntryAdjust;
+    end;
+    if Plan.ReplaceReturnAddress then
+      EntryId := EntryId or TIMING_ID_REPLACE_RETURN;
+    if FLineLevel and Plan.HasEntryLine then begin
+      Info.EntryLine := LineOf(Item, Plan.EntryLineRva);
+      Inc(FLinesAtEntry);
+    end;
+    if FLineLevel and Plan.HasSpanLine then begin
+      Info.SpanLine := LineOf(Item, Plan.SpanLineRva);
+      Inc(FLinesAtEntry);
+    end;
+    FRoutineInfos[Integer(Item.Id)] := Info;
+    Add(tskEntry, Plan.Entry.Form, Plan.Entry.SiteRva, Plan.Entry.SpanLength, EntryId);
+    if Plan.ReplaceReturnAddress then
+      Continue;
+    for var ExitPlan in Plan.Exits do
+      Add(tskExit, ExitPlan.Form, ExitPlan.SiteRva, ExitPlan.SpanLength, ExitIdOf(Item, ExitPlan));
+    if not FLineLevel then
+      Continue;
+    Inc(FLinesWithoutSite, Plan.LinesWithoutSite);
+    for var LinePlan in Plan.Lines do begin
+      var Line := LineOf(Item, LinePlan.LineRva);
+      if Line = 0 then begin
+        Inc(FLinesWithoutSite);
+        Continue;
+      end;
+      if LinePlan.Form = cfRetargetedCall then
+        Line := Line or TIMING_LINE_RETARGETED;
+      Add(tskLine, LinePlan.Form, LinePlan.SiteRva, LinePlan.SpanLength, Line);
+      Inc(FLinesWithSite);
+    end;
+  end;
+end;
+
+// The runtime's tables for what this module added, written before any of its
+// sites: the entries of its routines (each routine's entry lines and entry
+// adjustment), and the routine of each line id given since FirstNewLine.
+procedure TTimingProfiler.WriteTables(const Routines: TArray<TArmedRoutine>; FirstNewLine: Cardinal);
+begin
+  var T := Target;
+  if T = nil then
+    Exit;
+  var FirstId: Cardinal := High(Cardinal);
+  var LastId: Cardinal := 0;
+  for var Item in Routines do
+    if Item.Id <> 0 then begin
+      FirstId := Min(FirstId, Item.Id);
+      LastId := Max(LastId, Item.Id);
+    end;
+  if FTables.RoutineCapacity > 0 then
+    LastId := Min(LastId, FTables.RoutineCapacity - 1);
+  if (FTables.RoutineInfoOffset <> 0) and (FTables.RoutineCapacity > 0) and (FirstId <= LastId) then begin
+    var Infos := Copy(FRoutineInfos.ToArray, Integer(FirstId), Integer(LastId - FirstId + 1));
+    T.WriteTimingArena(UInt64(FTables.RoutineInfoOffset) + UInt64(FirstId) * SizeOf(TTimingRoutineInfo),
+      @Infos[0], NativeUInt(Length(Infos)) * SizeOf(TTimingRoutineInfo));
+  end;
+  var LastLine := Cardinal(FLines.Count);
+  if (FTables.LineRoutinesOffset = 0) or (FirstNewLine > LastLine) then
+    Exit;
+  var Owners: TArray<Cardinal>;
+  SetLength(Owners, LastLine - FirstNewLine + 1);
+  for var Line := FirstNewLine to LastLine do
+    Owners[Line - FirstNewLine] := FLines[Integer(Line) - 1].Routine;
+  T.WriteTimingArena(UInt64(FTables.LineRoutinesOffset) + UInt64(FirstNewLine) * SizeOf(Cardinal), @Owners[0],
+    NativeUInt(Length(Owners)) * SizeOf(Cardinal));
+end;
+
+// Registers the routines in the store, gives them their ids, writes the
+// runtime's tables, then installs the sites.
+procedure TTimingProfiler.ArmModule(Entry: TModuleEntry; const Loaded: TSessionModule; Map: TModuleCodeMap;
+  var Routines: TArray<TArmedRoutine>);
+begin
+  var Identity := TStoreModuleIdentity.FromFile(Loaded.Path, string.Join('+', Loaded.Formats));
+  var Registered := FStore.RegisterSampledModule(FRunId, Identity, Map, RecordsToRegister(Routines));
+  var Request := Default(TTimingArmRequest);
+  var FirstNewLine := Cardinal(FLines.Count) + 1;
+  try
+    IdentifyRoutines(Entry.Name, Map, Registered, Routines);
+    Request.Sites := RequestsOf(Routines, Registered);
+  finally
+    Registered.Free;
+  end;
+  WriteTables(Routines, FirstNewLine);
+  Request.ModuleBase := Entry.Base;
+  Request.ResultKey := Entry.Name;
+  Request.AcceptBytesLeftBehindIfTheDebuggerDies := FAccept;
+  var Told := 0;
+  for var Item in Routines do begin
+    if Item.Id = 0 then begin
+      Inc(FNotTimed);
+      // The first few, for the log: why a routine in scope is not timed.
+      if Told < 20 then
+        Log(Format('%s: routine at rva $%x not timed: %s', [Entry.Name, Item.Plan.RoutineRva,
+          TimingSiteReasonText(Item.Plan.Reason)]));
+      Inc(Told);
+      Continue;
+    end;
+    Inc(Entry.Timed);
+    if Item.Plan.ReplaceReturnAddress then
+      Inc(FReplaced);
+    if Item.Unmapped then
+      Inc(FAnonymous);
+  end;
+  var Outcome: TCountingArmOutcome;
+  var Refusal: string;
+  if not Target.ArmTimingSites(Request, Outcome, Refusal) then begin
+    Entry.State := TCollectedModuleState.Refused;
+    Entry.Note := Refusal;
+    Exit;
+  end;
+  Inc(FRefused, Outcome.RefusedTotal);
+  for var Form := Low(TCountingForm) to High(TCountingForm) do
+    Inc(FForms[Form], Outcome.Installed[Form]);
+  Entry.State := TCollectedModuleState.Armed;
+  Log(Format('%s: %d routine(s) in scope, %d timed, %d site(s) installed, %d refused', [Entry.Name, Entry.Routines,
+    Entry.Timed, Outcome.InstalledTotal, Outcome.RefusedTotal]));
 end;
 
 procedure TTimingProfiler.ModuleLoaded(const ModuleName: string; Base: UInt64);
@@ -712,10 +1046,16 @@ type
     Calls, Total, Self_, ExceptionLeaves: UInt64;
     MinT, MaxT: UInt64;
   end;
+  // Three Int64: no padding, so the dictionary's default comparer, which
+  // compares the record's bytes, sees only the fields.
+  TLineKey = record
+    FileId, Line, MethodId: Int64;
+  end;
 var
   Copy: TArenaCopy;
   Epoch: Cardinal;
   PerNs: Double;
+  LineStats: TDictionary<TLineKey, TAgg>;
 
   // A node a clear left behind counts nothing.
   function Current(const N: TTimingNode): Boolean;
@@ -726,6 +1066,33 @@ var
   function Ns(Ticks: UInt64): Int64;
   begin
     Result := Round(Ticks / PerNs);
+  end;
+
+  function IsLineNode(const N: TTimingNode): Boolean;
+  begin
+    Result := (N.Routine <> TIMING_ROOT_ROUTINE) and (N.Routine and TIMING_LINE_NODE <> 0);
+  end;
+
+  // A line node of a thread, added to its line: every thread together, and
+  // the records of a line in two routines' ids kept apart by routine.
+  procedure AddLine(const N: TTimingNode);
+  begin
+    var Line := N.Routine and TIMING_LINE_ID_MASK;
+    if (not Current(N)) or (Line = 0) or (Line > Cardinal(FLines.Count)) then
+      Exit;
+    var Info := FLines[Integer(Line) - 1];
+    var Key: TLineKey;
+    Key.FileId := Info.FileId;
+    Key.Line := Info.Line;
+    Key.MethodId := Info.MethodId;
+    var Agg: TAgg;
+    if not LineStats.TryGetValue(Key, Agg) then
+      Agg := Default(TAgg);
+    Inc(Agg.Calls, N.Calls);
+    Inc(Agg.Self_, N.Self_);
+    Inc(Agg.Total, N.Total);
+    LineStats.AddOrSetValue(Key, Agg);
+    Inc(FLinePasses, N.Calls);
   end;
 
 begin
@@ -747,13 +1114,15 @@ begin
   var Count := Length(Copy.Nodes);
   var Stats := TDictionary<Int64, TAgg>.Create;
   var Tree := TList<TStoreTimingTreeNode>.Create;
+  LineStats := TDictionary<TLineKey, TAgg>.Create;
+  FLinePasses := 0;
   try
     // Roots add up their children; a node a clear left behind counts nothing.
     var RootTotal: TArray<UInt64>;
     SetLength(RootTotal, Count);
     for var I := 1 to Count - 1 do begin
       var N := Copy.Nodes[I];
-      if (N.Routine = TIMING_ROOT_ROUTINE) or not Current(N) then
+      if (N.Routine = TIMING_ROOT_ROUTINE) or IsLineNode(N) or not Current(N) then
         Continue;
       if (N.Parent > 0) and (N.Parent < Cardinal(Count)) and
          (Copy.Nodes[N.Parent].Routine = TIMING_ROOT_ROUTINE) then
@@ -769,6 +1138,10 @@ begin
         Row.MethodId := -1;
         Row.TotalNs := Ns(RootTotal[I]);
         Tree.Add(Row);
+        Continue;
+      end;
+      if IsLineNode(N) then begin
+        AddLine(N);
         Continue;
       end;
       if (N.Routine = 0) or (N.Routine > Cardinal(FRoutines.Count)) then
@@ -835,6 +1208,16 @@ begin
       Results.Stats := Results.Stats + [Row];
     end;
     Results.Tree := Tree.ToArray;
+    for var Pair in LineStats do begin
+      var Row: TStoreLineStat;
+      Row.SourceFileId := Pair.Key.FileId;
+      Row.Line := Integer(Pair.Key.Line);
+      Row.MethodId := Pair.Key.MethodId;
+      Row.Hits := Int64(Pair.Value.Calls);
+      Row.SelfNs := Ns(Pair.Value.Self_);
+      Row.TotalNs := Ns(Pair.Value.Total);
+      Results.Lines := Results.Lines + [Row];
+    end;
     var Qpc, Freq: Int64;
     QueryPerformanceCounter(Qpc);
     QueryPerformanceFrequency(Freq);
@@ -846,11 +1229,15 @@ begin
       'too deep %d, re-entries %d, exits without a frame %d, lost returns %d', [PerNs, H.ThreadCount, H.NodeCount,
       H.NodeCapacity, H.DroppedNoThread, H.DroppedNoNode, H.DroppedDepth, H.Reentries, H.UnmatchedLeaves,
       H.LostReturns], TFormatSettings.Invariant);
+    if FLineLevel then
+      SegmentNote := SegmentNote + Format('; level line: %d line pass(es), %d without their frame', [FLinePasses,
+        H.LinesOutsideFrame], TFormatSettings.Invariant);
     if Note <> '' then
       SegmentNote := Note + '; ' + SegmentNote;
     FStore.AddSegment(Kind, Int64(Result), SegmentNote);
     FLastEvents := Result;
   finally
+    LineStats.Free;
     Tree.Free;
     Stats.Free;
   end;
@@ -1023,10 +1410,21 @@ begin
   for var Entry in FModules do
     Inc(Result.RoutinesTimed, Entry.Timed);
   Result.TicksPerUs := FTicksPerNs * 1000;
+  Result.LineLevel := FLineLevel;
+  Result.Level := 'routine';
+  if FLineLevel then
+    Result.Level := 'line';
+  Result.LinesWithSite := FLinesWithSite;
+  Result.LinesAtEntry := FLinesAtEntry;
+  Result.LinesAtExit := FLinesAtExit;
+  Result.LinesWithoutSite := FLinesWithoutSite;
+  Result.LinePasses := FLinePasses;
+  Result.AnonymousTimed := FAnonymous;
   var Copy := FLast;
   if Live and FRuntime.Loaded and ReadArena(Copy) then
     FLast := Copy;
   var H := Copy.Header;
+  Result.LinesOutsideFrame := H.LinesOutsideFrame;
   Result.Threads := Length(Copy.Threads);
   Result.Nodes := H.NodeCount;
   Result.NodeCapacity := H.NodeCapacity;

@@ -16,11 +16,16 @@
 //   -clock     what one read of rdtsc and of QueryPerformanceCounter costs
 //              in this process (the runtime's time source and the other
 //              candidate).
+//   -line      (with -show or -run) line-level time ("level": "line",
+//              increment 15): -show runs at that level; -run adds a series at
+//              that level and what one line pass costs, from the difference
+//              between the line-level and the routine-level run over the line
+//              passes recorded.
 //
 // Usage:
 //   TimingCost -clock
-//   TimingCost -show [-src <dir>] [-include <entry>] <exe> [args...]
-//   TimingCost -run [-n <runs>] [-src <dir>] [-include <entry>] <exe> [args...]
+//   TimingCost -show [-line] [-src <dir>] [-include <entry>] <exe> [args...]
+//   TimingCost -run [-line] [-n <runs>] [-src <dir>] [-include <entry>] <exe> [args...]
 //
 // Examples:
 //   TimingCost -show ..\..\..\DebuggerTests\TestTarget\Win64\Debug\TimingSample.exe -calls
@@ -48,7 +53,8 @@ uses
   ProfileStore,
   ProfileSessions,
   TimingProfiler,
-  TimingReport;
+  TimingReport,
+  CountingProbeForms;
 
 const
   RUN_TIMEOUT_MS = 600000;
@@ -57,6 +63,7 @@ var
   GRuns: Integer = 3;
   GSourceRoot: string = '';
   GInclude: TArray<string>;
+  GLine: Boolean = False;
 
 function Invariant: TFormatSettings;
 begin
@@ -87,8 +94,8 @@ type
   end;
 
 // Runs the program under the debugger to its end; with Timed, under a timing
-// collection, whose counters and table come back.
-function RunDebugged(const Exe, Args: string; Timed: Boolean): TTimedRun;
+// collection (per line too with Line), whose counters and table come back.
+function RunDebugged(const Exe, Args: string; Timed: Boolean; Line: Boolean = False): TTimedRun;
 begin
   Result := Default(TTimedRun);
   var Options := OptionsOf(Exe, Args);
@@ -96,6 +103,8 @@ begin
     Options.Profile.Mode := PROFILE_SPEC_TIMING;
     Options.Profile.Name := 'TimingCost';
     Options.Profile.Include := GInclude;
+    if Line then
+      Options.Profile.Level := PROFILE_LEVEL_LINE;
   end;
   var Session := TDebugSession.Create;
   try
@@ -175,6 +184,12 @@ begin
   Writeln(Format('  not recorded: no thread slot %d, no node %d, too deep %d, re-entries %d, exits without a frame ' +
     '%d, lost returns %d; %.1f ticks per us', [S.DroppedNoThread, S.DroppedNoNode, S.DroppedDepth, S.Reentries,
     S.UnmatchedLeaves, S.LostReturns, S.TicksPerUs], Invariant));
+  Writeln(Format('  anonymous-method bodies timed %d; forms: %d jump, %d call form, %d retargeted call',
+    [S.AnonymousTimed, S.Forms[cfJump], S.Forms[cfCallForm], S.Forms[cfRetargetedCall]]));
+  if S.LineLevel then
+    Writeln(Format('  lines: %d with a site, %d opened by an entry, %d passed at an exit, %d without an event; ' +
+      '%d pass(es), %d outside their frame', [S.LinesWithSite, S.LinesAtEntry, S.LinesAtExit, S.LinesWithoutSite,
+      S.LinePasses, S.LinesOutsideFrame]));
 end;
 
 function ReadTsc: Int64;
@@ -218,7 +233,7 @@ end;
 
 procedure Show(const Exe, Args: string);
 begin
-  var Run := RunDebugged(Exe, Args, True);
+  var Run := RunDebugged(Exe, Args, True, GLine);
   Writeln(Format('%s %s: %.0f ms, exit code %d', [ExtractFileName(Exe), Args, Run.Ms, Run.ExitCode], Invariant));
   if Run.Error.Trim <> '' then
     Writeln('  error: ', Run.Error);
@@ -252,6 +267,23 @@ begin
       (M2 - M1) * 1e6 / Calls], Invariant));
   Writeln('  the last timed run:');
   PrintStatus(Last.Status);
+  if not GLine then
+    Exit;
+  var Lined: TArray<Double>;
+  var LastLined: TTimedRun;
+  for var I := 1 to GRuns do begin
+    LastLined := RunDebugged(Exe, Args, True, True);
+    Lined := Lined + [LastLined.Ms];
+  end;
+  var M3 := Median(Lined);
+  Writeln(Format('  timed per line %.0f ms (exit %d, %.1fx debugged, %.2fx timed per routine)', [M3,
+    LastLined.ExitCode, M3 / Max(M1, 1), M3 / Max(M2, 1)], Invariant));
+  var Passes := LastLined.Status.LinePasses;
+  if Passes > 0 then
+    Writeln(Format('  %d line passes: %.1f ns per pass over the run timed per routine', [Passes,
+      (M3 - M2) * 1e6 / Passes], Invariant));
+  Writeln('  the last run timed per line:');
+  PrintStatus(LastLined.Status);
 end;
 
 begin
@@ -273,12 +305,16 @@ begin
         GSourceRoot := ExpandFileName(ParamStr(I + 1))
       else if SameText(ParamStr(I), '-include') then
         GInclude := GInclude + [ParamStr(I + 1)]
-      else
+      else if SameText(ParamStr(I), '-line') then begin
+        GLine := True;
+        Inc(I);
+        Continue;
+      end else
         Break;
       Inc(I, 2);
     end;
     if I > ParamCount then begin
-      Writeln('Usage: TimingCost -show|-run [-n <runs>] [-src <dir>] [-include <entry>] <exe> [args...]');
+      Writeln('Usage: TimingCost -show|-run [-line] [-n <runs>] [-src <dir>] [-include <entry>] <exe> [args...]');
       Halt(2);
     end;
     var Exe := ExpandFileName(ParamStr(I));

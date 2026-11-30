@@ -61,6 +61,31 @@ type
     // runs, the debugger detaches: the program ends by itself with exit code 0
     // (on x86 with return addresses still replaced as it goes).
     [Test] procedure DetachWithTheRuntimeLoaded_TheProgramEndsNormally;
+
+    // Increment 15, level "line", x64, -lines with SpinWork out of the scope:
+    // every named line's passes equal the program's own counts (the line after
+    // the raising call none; the routine's begin and end each once a call);
+    // the raising line and the call it was left from have time; the line that
+    // recurses has a total within its routine's outermost total.
+    [Test] procedure LineLevel_HitsEqualTheProgramsOwn_ExceptionsAndRecursion;
+    // The same run: the self of the line with three units of work stands 1 to
+    // 3 against the line with one, within 30 %; every line's total is at least
+    // its self; the line that calls a timed busy routine has a total over five
+    // times its self.
+    [Test] procedure LineLevel_SelfAndTotal_StandAsTheirWork;
+    // A 32-bit program: level "line" is refused at the launch, with the
+    // reason; routine level on the same program is not.
+    [Test] procedure LineLevel_On32Bit_IsRefusedWithItsReason;
+    // -lines at routine level: x64 times CallsAtOnce (a routine without a
+    // frame that calls at once, entered through its call) and the anonymous
+    // method's body (known from .pdata only), each with the program's count.
+    // Control: x86, which has neither, leaves CallsAtOnce untimed.
+    [Test] procedure FramelessRoutineThatCallsAtOnce_AndAnAnonymousMethod_AreTimed;
+    // x64, -spin: stopped at the runtime's clock, the thread's machine
+    // counter is inside the runtime, and its call stack is the program's:
+    // TimingSample's frames, none in the runtime. Control: the counter alone
+    // names the runtime.
+    [Test] procedure AStopInsideTheRuntime_ShowsTheProgramsFrames;
   end;
 
 implementation
@@ -88,11 +113,24 @@ const
   // BusyThree against BusyOne: 1 to 3, within 30 %.
   RATIO_LOW  = 2.1;
   RATIO_HIGH = 3.9;
+  // -lines (TimingSample.dpr).
+  LINE_ROUNDS = 100;
+  LINE_LOOP = 7;
+  LINE_CATCH_CALLS = 15;
+  LINE_RECURSE_CALLS = 4;
+  LINE_RECURSE_DEPTH = 6;
+  CALLS_AT_ONCE = 12;
+  ANON_CALLS = 9;
 
 type
   TTiming = record
     Found: Boolean;
     Calls, TotalNs, SelfNs, Exc: Int64;
+  end;
+
+  TLineTiming = record
+    Found: Boolean;
+    Hits, SelfNs, TotalNs: Int64;
   end;
 
   TBinary = record
@@ -220,15 +258,55 @@ begin
   end;
 end;
 
+// The line of TimingSample.dpr that carries `// LINE:<Name>`; 0 when none.
+function MarkerLine(const Name: string): Integer;
+begin
+  var Source := TStringList.Create;
+  try
+    Source.LoadFromFile(TargetDir + SAMPLE_NAME + '.dpr');
+    for var I := 0 to Source.Count - 1 do
+      if Source[I].TrimRight.EndsWith('// LINE:' + Name) then
+        Exit(I + 1);
+  finally
+    Source.Free;
+  end;
+  Result := 0;
+end;
+
+// The line_stat figures of a line of TimingSample.dpr, every routine together.
+function LineOf(Store: TProfileStore; Line: Integer): TLineTiming;
+begin
+  Result := Default(TLineTiming);
+  var Query := Store.Database.Prepare('SELECT COUNT(*), COALESCE(SUM(ls.hits), 0), COALESCE(SUM(ls.self_ns), 0), ' +
+    'COALESCE(SUM(ls.total_ns), 0) FROM line_stat ls JOIN source_file f ON f.id = ls.source_file_id WHERE ' +
+    'f.name LIKE :file AND ls.line = :line');
+  try
+    Query.BindText(':file', SAMPLE_NAME + '.dpr');
+    Query.BindInt64(':line', Line);
+    if Query.Step then begin
+      Result.Found   := Query.ColumnInt64(0) > 0;
+      Result.Hits    := Query.ColumnInt64(1);
+      Result.SelfNs  := Query.ColumnInt64(2);
+      Result.TotalNs := Query.ColumnInt64(3);
+    end;
+  finally
+    Query.Free;
+  end;
+end;
+
 // Launches with a timing collection armed (the launch stops at the entry to
 // load the runtime and goes on by itself), runs to the end, checks that both
 // ended well, and gives the store (caller frees), or nil with the problem.
-function RunTimed(const Binary: TBinary; const Args: string; out Problem: string): TProfileStore;
+// Level and Exclude go into the collection.
+function RunTimed(const Binary: TBinary; const Args: string; out Problem: string; const Level: string = '';
+  const Exclude: TArray<string> = nil): TProfileStore;
 begin
   Result := nil;
   var Caption := Binary.Caption + ' ' + Args;
   var Options := OptionsOf(Binary, Args);
   Options.Profile := TimingSpec(Caption);
+  Options.Profile.Level := Level;
+  Options.Profile.Exclude := Exclude;
   var Session := TDebugSession.Create;
   try
     Assert.IsTrue(Session.Launch(Options), Caption + ': Launch returned False');
@@ -501,6 +579,259 @@ begin
       end;
       CloseHandle(PI.hProcess);
     end;
+  end;
+  AssertNoProblems;
+end;
+
+// -lines at level "line" on the 64-bit fixture, SpinWork out of the scope.
+function RunLineLevel(out Problem: string): TProfileStore;
+begin
+  Result := RunTimed(BinaryOf(True), Format('-lines %d', [LINE_ROUNDS]), Problem, PROFILE_LEVEL_LINE,
+    ['routine:SpinWork']);
+end;
+
+procedure TTimingProfilerTests.LineLevel_HitsEqualTheProgramsOwn_ExceptionsAndRecursion;
+const
+  C = 'TimingSample Win64 -lines';
+
+  procedure ExpectHits(Store: TProfileStore; const Name: string; Line: Integer; Hits: Int64);
+  begin
+    var Figures := LineOf(Store, Line);
+    Check(Line > 0, Format('%s: no line marked %s', [C, Name]));
+    Check(Figures.Hits = Hits, Format('%s: line %d (%s) has %d hits, the program counted %d', [C, Line, Name,
+      Figures.Hits, Hits]));
+  end;
+
+begin
+  var Problem: string;
+  var Store := RunLineLevel(Problem);
+  try
+    Check(Problem = '', Problem);
+    if Store = nil then begin
+      AssertNoProblems;
+      Exit;
+    end;
+    ExpectHits(Store, 'LW_COUNT', MarkerLine('LW_COUNT'), LINE_ROUNDS);
+    ExpectHits(Store, 'LW_ONE', MarkerLine('LW_ONE'), LINE_ROUNDS);
+    ExpectHits(Store, 'LW_THREE', MarkerLine('LW_THREE'), LINE_ROUNDS);
+    ExpectHits(Store, 'LW_LOOP_BODY', MarkerLine('LW_LOOP_BODY'), LINE_ROUNDS * LINE_LOOP);
+    ExpectHits(Store, 'LW_CALL', MarkerLine('LW_CALL'), LINE_ROUNDS);
+    // LineWork's begin (opened by the entry) and end (passed at the exit).
+    ExpectHits(Store, 'begin of LineWork', MarkerLine('LW_COUNT') - 1, LINE_ROUNDS);
+    ExpectHits(Store, 'end of LineWork', MarkerLine('LW_CALL') + 1, LINE_ROUNDS);
+    ExpectHits(Store, 'LR_COUNT', MarkerLine('LR_COUNT'), LINE_CATCH_CALLS);
+    ExpectHits(Store, 'LR_RAISE', MarkerLine('LR_RAISE'), LINE_CATCH_CALLS);
+    ExpectHits(Store, 'LC_CALL', MarkerLine('LC_CALL'), LINE_CATCH_CALLS);
+    ExpectHits(Store, 'LC_AFTER', MarkerLine('LC_AFTER'), 0);
+    ExpectHits(Store, 'LC_HANDLER', MarkerLine('LC_HANDLER'), LINE_CATCH_CALLS);
+    ExpectHits(Store, 'LR_SELF', MarkerLine('LR_SELF'), LINE_RECURSE_CALLS * LINE_RECURSE_DEPTH);
+    ExpectHits(Store, 'ANON_BODY', MarkerLine('ANON_BODY'), ANON_CALLS);
+    // The line an exception left is closed when the handler's line runs; the
+    // call it was left from holds it.
+    var Raised := LineOf(Store, MarkerLine('LR_RAISE'));
+    var Call := LineOf(Store, MarkerLine('LC_CALL'));
+    Check(Raised.TotalNs > 0, Format('%s: the raising line has no time (%d ns)', [C, Raised.TotalNs]));
+    Check(Call.TotalNs >= Raised.TotalNs, Format('%s: the line the exception left from has %d ns, less than the ' +
+      'raising line''s %d', [C, Call.TotalNs, Raised.TotalNs]));
+    // The recursing line: its outermost activations only.
+    var Recursing := LineOf(Store, MarkerLine('LR_SELF'));
+    var Routine := TimingOf(Store, 'LineRecurse');
+    Check(Routine.Found and (Recursing.TotalNs <= Routine.TotalNs) and (Recursing.TotalNs * 2 >= Routine.TotalNs),
+      Format('%s: the recursing line''s total %d ns is not within its routine''s outermost total %d ns (and over ' +
+      'half of it)', [C, Recursing.TotalNs, Routine.TotalNs]));
+  finally
+    Store.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TTimingProfilerTests.LineLevel_SelfAndTotal_StandAsTheirWork;
+const
+  C = 'TimingSample Win64 -lines';
+begin
+  var Problem: string;
+  var Store := RunLineLevel(Problem);
+  try
+    Check(Problem = '', Problem);
+    if Store = nil then begin
+      AssertNoProblems;
+      Exit;
+    end;
+    var One := LineOf(Store, MarkerLine('LW_ONE'));
+    var Three := LineOf(Store, MarkerLine('LW_THREE'));
+    var Ratio := 0.0;
+    if One.SelfNs > 0 then
+      Ratio := Three.SelfNs / One.SelfNs;
+    Check((Ratio >= RATIO_LOW) and (Ratio <= RATIO_HIGH), Format('%s: self of the three-unit line / the one-unit ' +
+      'line = %.2f (%d / %d ns), expected 3 within 30 %%', [C, Ratio, Three.SelfNs, One.SelfNs]));
+    var Below := Store.Database.ScalarInt64('SELECT COUNT(*) FROM line_stat WHERE total_ns < self_ns');
+    Check(Below = 0, Format('%s: %d line(s) with a total below their self', [C, Below]));
+    var Call := LineOf(Store, MarkerLine('LW_CALL'));
+    Check(Call.TotalNs > 5 * Call.SelfNs, Format('%s: the line that calls a timed busy routine has total %d ns, ' +
+      'self %d ns: the callee is not left out of its self', [C, Call.TotalNs, Call.SelfNs]));
+    var Callee := TimingOf(Store, 'LineCallee');
+    Check(Callee.Found and (Call.TotalNs >= Callee.TotalNs), Format('%s: the calling line''s total %d ns does not ' +
+      'hold its callee''s %d ns', [C, Call.TotalNs, Callee.TotalNs]));
+  finally
+    Store.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TTimingProfilerTests.LineLevel_On32Bit_IsRefusedWithItsReason;
+begin
+  var Binary := BinaryOf(False);
+  var Options := OptionsOf(Binary, '-spin 100');
+  Options.Profile := TimingSpec(Binary.Caption + ' line');
+  Options.Profile.Level := PROFILE_LEVEL_LINE;
+  var Refusal := '';
+  var Session := TDebugSession.Create;
+  try
+    try
+      Session.Launch(Options);
+    except
+      on E: Exception do
+        Refusal := E.Message;
+    end;
+  finally
+    EndSession(Session);
+  end;
+  Check(Refusal.Contains('64-bit') and Refusal.Contains('32-bit'), 'a line-level collection on a 32-bit program: ' +
+    'refused with "' + Refusal + '", expected the reason');
+  // Routine level on the same program: timed to its end. (Run to the end, not
+  // terminated at once: a process ended before its first event leaves its
+  // events to the next session on this thread.)
+  var Problem: string;
+  var Store := RunTimed(Binary, '-spin 100', Problem, PROFILE_LEVEL_ROUTINE);
+  try
+    Check(Problem = '', 'the same program at routine level: ' + Problem);
+  finally
+    Store.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TTimingProfilerTests.FramelessRoutineThatCallsAtOnce_AndAnAnonymousMethod_AreTimed;
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := BinaryOf(Is64);
+    var Problem: string;
+    var Store := RunTimed(Binary, '-lines 5', Problem);
+    try
+      Check(Problem = '', Problem);
+      if Store = nil then
+        Continue;
+      var C := Binary.Caption;
+      var AtOnce := TimingOf(Store, 'CallsAtOnce');
+      var Anonymous := Default(TTiming);
+      var Query := Store.Database.Prepare('SELECT t.calls FROM timing_stat t JOIN method m ON m.id = t.method_id ' +
+        'WHERE m.full_name LIKE ''%anonymous method at line%''');
+      try
+        if Query.Step then begin
+          Anonymous.Found := True;
+          Anonymous.Calls := Query.ColumnInt64(0);
+        end;
+      finally
+        Query.Free;
+      end;
+      if not Is64 then begin
+        // The control: x86 enters no routine through a call.
+        Check(not AtOnce.Found, C + ': CallsAtOnce is timed on x86, which has no entry on a call');
+        Continue;
+      end;
+      var Timed := '';
+      var Listing := Store.Database.Prepare('SELECT m.full_name, t.calls FROM timing_stat t JOIN method m ON m.id = ' +
+        't.method_id ORDER BY m.full_name');
+      try
+        while Listing.Step do
+          Timed := Timed + Format(' %s=%d', [Listing.ColumnText(0), Listing.ColumnInt64(1)]);
+      finally
+        Listing.Free;
+      end;
+      Check(AtOnce.Found and (AtOnce.Calls = CALLS_AT_ONCE), Format('%s: CallsAtOnce %d calls, expected %d; timed:%s',
+        [C, AtOnce.Calls, CALLS_AT_ONCE, Timed]));
+      Check(Anonymous.Found and (Anonymous.Calls = ANON_CALLS), Format('%s: the anonymous method %d calls, expected ' +
+        '%d', [C, Anonymous.Calls, ANON_CALLS]));
+    finally
+      Store.Free;
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TTimingProfilerTests.AStopInsideTheRuntime_ShowsTheProgramsFrames;
+const
+  C = 'TimingSample Win64 -spin';
+begin
+  var Binary := BinaryOf(True);
+  var Options := OptionsOf(Binary, '-spin 3000');
+  Options.Profile := TimingSpec(C);
+  Options.StopAtEntry := True;
+  var Session := TDebugSession.Create;
+  try
+    Assert.IsTrue(Session.Launch(Options), C + ': Launch returned False');
+    PumpUntilStopped(Session);
+    var Status := Session.Profiler.Status.Timing;
+    Check(Status.RuntimeLoaded and (Status.TicksRoutine <> 0), C + ': the runtime is not loaded at the entry stop');
+    if not (Status.RuntimeLoaded and (Status.TicksRoutine <> 0)) then begin
+      AssertNoProblems;
+      Exit;
+    end;
+    PumpFor(Session, 300);
+    var Bp := Session.SetAddressBreakpoint(Status.TicksRoutine, '', '', '');
+    Session.ContinueExecution;
+    PumpUntilStopped(Session);
+    Check(Session.State = dsStopped, C + ': the breakpoint inside the runtime did not stop');
+    if Session.State = dsStopped then begin
+      // The control: the machine stands inside the runtime.
+      var Rip: UInt64 := 0;
+      for var Reg in Session.GetRegisters do
+        if SameText(Reg.Name, 'rip') then
+          Rip := Reg.Value;
+      Check(Rip = Status.TicksRoutine, Format('%s: the thread is at $%x, not at the runtime''s clock $%x', [C, Rip,
+        Status.TicksRoutine]));
+      // The first event after the entry stop is the program's own entry: the
+      // main block's entry site. Frame 0 is that site, in the program.
+      var Frames := Session.GetCallStack;
+      var Shown := '';
+      var InRuntime := 0;
+      for var Frame in Frames do begin
+        Shown := Shown + Format(' [%s %s $%x]', [Frame.ModuleName, Frame.FunctionName, Frame.IP]);
+        if SameText(Frame.ModuleName, 'DelphiProfRt64.dll') or ((Frame.IP >= Status.RuntimeBase) and
+           (Frame.IP < Status.RuntimeBase + $100000)) then
+          Inc(InRuntime);
+      end;
+      Check((Length(Frames) > 0) and (InRuntime = 0), Format('%s: the call stack of a thread stopped inside the ' +
+        'runtime is not the program''s:%s', [C, Shown]));
+      if Length(Frames) > 0 then
+        Check(SameText(Frames[0].ModuleName, 'timingsample.exe') and (Frames[0].FunctionName <> '') and
+          (Frames[0].SourceLine > 0), Format('%s: frame 0 is not a line of the program (%s)', [C, Shown]));
+      // A later event: Twice's, reached from RunSpin. Its frames name both.
+      Session.ContinueExecution;
+      PumpUntilStopped(Session);
+      var Names := '';
+      for var Round := 1 to 60 do begin
+        if Session.State <> dsStopped then
+          Break;
+        Names := '';
+        for var Frame in Session.GetCallStack do
+          if not SameText(Frame.ModuleName, 'DelphiProfRt64.dll') then
+            Names := Names + ' ' + Frame.FunctionName
+          else
+            Names := Names + ' <runtime>';
+        if Names.Contains('Twice') then
+          Break;
+        Session.ContinueExecution;
+        PumpUntilStopped(Session);
+      end;
+      Check(Names.Contains('Twice') and Names.Contains('RunSpin') and not Names.Contains('<runtime>'), Format('%s: ' +
+        'no stop inside the runtime showed Twice under RunSpin:%s', [C, Names]));
+      Session.RemoveAddressBreakpoint(Bp.Id);
+    end;
+    PumpToTheEnd(Session);
+    Check(EndedWell(Session, C) = '', EndedWell(Session, C));
+  finally
+    EndSession(Session);
   end;
   AssertNoProblems;
 end;

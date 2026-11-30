@@ -27,6 +27,26 @@
 // x86 only: an entry whose id carries TIMING_ID_REPLACE_RETURN replaces the
 // routine's return address with the thunk (ProfRtStubs.pas), and the thunk
 // (RtReturnThunk) closes the frame and gives the original address back.
+//
+// x64 only: an entry whose id carries TIMING_ID_ENTRY_ADJUSTED was reached from
+// the routine's first call, retargeted (a routine without a frame that calls
+// at once): the routine's own entry stack pointer is the site's plus the
+// routine's EntryAdjust.
+//
+// Line-level time (increment 15). A LINE event (RtLine) is reached from a site
+// in the line's first straight-line block. Each open frame keeps the line it is
+// in and since when; a line event in the frame's routine closes that line and
+// opens the new one, and the frame's exit (or an exception leave) closes its
+// last line. A line's figures, per thread, in a line node: passes; self, the
+// time from its event to the next event of the same frame less the time spent
+// in timed callees meanwhile; total, the same with the callees, counted only
+// for the outermost activation of the line on the thread (a line that recurses
+// into its own routine is not counted twice). The record at a routine's first
+// byte -- and the last other record before the end of its entry site -- has no
+// site of its own: the entry opens it (TTimingRoutineInfo). A line event whose
+// routine is not the thread's top frame (no frame was opened for it: deeper
+// than the shadow stack, begun before the collection, a finally block run by
+// the system unwinder) counts the pass and no time.
 
 {$RANGECHECKS OFF}
 {$OVERFLOWCHECKS OFF}
@@ -48,6 +68,15 @@ type
     NoUnwindReconcile: Boolean;
     /// <summary>A thread already inside the runtime records again.</summary>
     NoReentryGuard: Boolean;
+    /// <summary>A line's total adds every activation, the inner ones of a
+    /// recursion too.</summary>
+    LineTotalEveryActivation: Boolean;
+    /// <summary>A line's self keeps the time of timed callees.</summary>
+    LineSelfKeepsCallees: Boolean;
+    /// <summary>A frame closes without closing its open line.</summary>
+    NoLineCloseAtExit: Boolean;
+    /// <summary>A line event counts against the top frame whatever its routine.</summary>
+    LineIgnoresRoutine: Boolean;
   end;
 
 var
@@ -70,6 +99,12 @@ procedure RtEnter(Id: Cardinal; SiteSP, TrampRet: NativeUInt);
 /// <param name="SiteSP">The program's stack pointer at the <c>ret</c>.</param>
 /// <param name="TrampRet">The return address into the trampoline.</param>
 procedure RtLeave(Id: Cardinal; SiteSP, TrampRet: NativeUInt);
+
+/// <summary>A line site was reached.</summary>
+/// <param name="Id">The line, and TIMING_LINE_RETARGETED.</param>
+/// <param name="SiteSP">The stack pointer at the site's payload.</param>
+/// <param name="TrampRet">The return address into the trampoline.</param>
+procedure RtLine(Id: Cardinal; SiteSP, TrampRet: NativeUInt);
 
 /// <summary>A routine whose return address was replaced has returned into the
 /// thunk.</summary>
@@ -148,6 +183,37 @@ begin
   Result := Cardinal((NativeUInt(T) - (NativeUInt(H) + H.ThreadsOffset)) div SizeOf(TTimingThread));
 end;
 
+// The debugger's entry for a routine; nil when there is none.
+function RoutineInfoAt(H: PTimingArenaHeader; Routine: Cardinal): PTimingRoutineInfo; inline;
+begin
+  Result := nil;
+  if (H.RoutineInfoOffset <> 0) and (Routine < H.RoutineCapacity) then
+    Result := PTimingRoutineInfo(PByte(H) + H.RoutineInfoOffset + NativeUInt(Routine) * SizeOf(TTimingRoutineInfo));
+end;
+
+// The routine a line belongs to; 0 when the table does not say.
+function LineRoutineOf(H: PTimingArenaHeader; Line: Cardinal): Cardinal; inline;
+begin
+  Result := 0;
+  if (H.LineRoutinesOffset <> 0) and (Line < H.LineCapacity) then
+    Result := PCardinalArray(PByte(H) + H.LineRoutinesOffset)[Line];
+end;
+
+// What a node recorded belongs to an earlier clear: it starts again from zero.
+// The open activations of a line node are not figures and stay.
+procedure ResetIfStale(H: PTimingArenaHeader; N: PTimingNode); inline;
+begin
+  if N.Epoch = H.Epoch then
+    Exit;
+  N.Calls := 0;
+  N.Total := 0;
+  N.Self_ := 0;
+  N.MinT := High(UInt64);
+  N.MaxT := 0;
+  N.ExceptionLeaves := 0;
+  N.Epoch := H.Epoch;
+end;
+
 // A node claimed and filled; 0 when the arena has none left.
 function ClaimNode(H: PTimingArenaHeader; Parent, Routine, ThreadIndex, Depth: Cardinal): Cardinal;
 begin
@@ -171,10 +237,11 @@ begin
   Result := Index;
 end;
 
-// The node of (Parent, Routine): found, or claimed and published in the hash.
-// Two threads never look for the same key (a parent belongs to one thread), so
-// a slot taken under us by another thread is another key: probing goes on.
-function FindOrAddNode(H: PTimingArenaHeader; Parent, Routine, ThreadIndex: Cardinal): Cardinal;
+// The node of (Parent, Routine): found, or claimed with Depth and published in
+// the hash. Two threads never look for the same key (a parent belongs to one
+// thread), so a slot taken under us by another thread is another key: probing
+// goes on.
+function FindOrAddNode(H: PTimingArenaHeader; Parent, Routine, ThreadIndex, Depth: Cardinal): Cardinal;
 begin
   var Slots := PCardinalArray(PByte(H) + H.NodeHashOffset);
   var Mask := H.NodeHashMask;
@@ -184,7 +251,7 @@ begin
     var V := Slots[I];
     if V = 0 then begin
       if Mine = 0 then begin
-        Mine := ClaimNode(H, Parent, Routine, ThreadIndex, NodeAt(H, Parent).Depth + 1);
+        Mine := ClaimNode(H, Parent, Routine, ThreadIndex, Depth);
         if Mine = 0 then
           Exit(0);
       end;
@@ -252,20 +319,86 @@ begin
   Result := nil;
 end;
 
-// Closes the thread's top frame at Now. A frame opened while paused, or
-// before the last clear, records nothing; every frame tells its parent how
-// long it took.
+// A pass of a line on the thread: the line's node, found or claimed, with the
+// pass counted unless the collection is paused; 0 when there is no node.
+function LinePass(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex, Line: Cardinal): Cardinal;
+begin
+  Result := 0;
+  if (Line = 0) or (T.RootNode = 0) then
+    Exit;
+  Result := FindOrAddNode(H, T.RootNode, TIMING_LINE_NODE or Line, ThreadIndex, 0);
+  if (Result = 0) or (H.Paused <> 0) then
+    Exit;
+  var N := NodeAt(H, Result);
+  ResetIfStale(H, N);
+  Inc(N.Calls);
+end;
+
+// Opens a line in a frame at Now: a pass, and the line's activation begins.
+procedure OpenLine(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex: Cardinal; F: PTimingFrame;
+  Line: Cardinal; Now: UInt64);
+begin
+  F.LineNode := LinePass(H, T, ThreadIndex, Line);
+  if F.LineNode = 0 then
+    Exit;
+  Inc(NodeAt(H, F.LineNode).Depth);
+  F.LineT0 := Now;
+  F.LineChild := 0;
+  F.LineEpoch := H.Epoch;
+  F.Flags := F.Flags and not Cardinal(TIMING_FRAME_LINE_PAUSED);
+  if H.Paused <> 0 then
+    F.Flags := F.Flags or TIMING_FRAME_LINE_PAUSED;
+end;
+
+// Closes the frame's open line at Now: its self (less the time of timed
+// callees) and, for the outermost activation of the line on the thread, its
+// total. A line opened while paused, or before the last clear, records
+// nothing.
+procedure CloseLine(H: PTimingArenaHeader; F: PTimingFrame; Now: UInt64; Exceptional: Boolean);
+begin
+  var Index := F.LineNode;
+  if Index = 0 then
+    Exit;
+  F.LineNode := 0;
+  var N := NodeAt(H, Index);
+  if N.Depth > 0 then
+    Dec(N.Depth);
+  if (F.Flags and TIMING_FRAME_LINE_PAUSED <> 0) or (H.Paused <> 0) or (F.LineEpoch <> H.Epoch) then
+    Exit;
+  ResetIfStale(H, N);
+  var Duration: UInt64 := 0;
+  if Now > F.LineT0 then
+    Duration := Now - F.LineT0;
+  var Own := Duration;
+  if not RtSeamsForTests.LineSelfKeepsCallees then begin
+    Own := 0;
+    if Duration > F.LineChild then
+      Own := Duration - F.LineChild;
+  end;
+  N.Self_ := N.Self_ + Own;
+  if (N.Depth = 0) or RtSeamsForTests.LineTotalEveryActivation then
+    N.Total := N.Total + Duration;
+  if Exceptional then
+    Inc(N.ExceptionLeaves);
+end;
+
+// Closes the thread's top frame at Now, and its open line. A frame opened
+// while paused, or before the last clear, records nothing; every frame tells
+// its parent, and the parent's open line, how long it took.
 procedure CloseTop(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex: Cardinal; Now: UInt64;
   Exceptional: Boolean);
 begin
   Dec(T.Depth);
   var F := FrameAt(H, ThreadIndex, T.Depth);
+  if not RtSeamsForTests.NoLineCloseAtExit then
+    CloseLine(H, F, Now, Exceptional);
   var Duration: UInt64 := 0;
   if Now > F.T0 then
     Duration := Now - F.T0;
   if T.Depth > 0 then begin
     var Parent := FrameAt(H, ThreadIndex, T.Depth - 1);
     Parent.Child := Parent.Child + Duration;
+    Parent.LineChild := Parent.LineChild + Duration;
   end;
   if Exceptional then
     Inc(T.ExceptionLeaves)
@@ -274,15 +407,7 @@ begin
   if (F.Node = 0) or (F.Flags and TIMING_FRAME_PAUSED <> 0) or (H.Paused <> 0) or (F.Epoch <> H.Epoch) then
     Exit;
   var N := NodeAt(H, F.Node);
-  if N.Epoch <> H.Epoch then begin
-    N.Calls := 0;
-    N.Total := 0;
-    N.Self_ := 0;
-    N.MinT := High(UInt64);
-    N.MaxT := 0;
-    N.ExceptionLeaves := 0;
-    N.Epoch := H.Epoch;
-  end;
+  ResetIfStale(H, N);
   var Own: UInt64 := 0;
   if Duration > F.Child then
     Own := Duration - F.Child;
@@ -318,6 +443,21 @@ begin
   Result := T;
 end;
 
+// The lines the entry opens: the record at the routine's first byte, then the
+// last other record before the end of the entry site (each a pass; the first
+// closed at once).
+procedure OpenEntryLines(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex: Cardinal; F: PTimingFrame;
+  Info: PTimingRoutineInfo);
+begin
+  if (Info = nil) or (Info.EntryLine = 0) then
+    Exit;
+  OpenLine(H, T, ThreadIndex, F, Info.EntryLine, 0);
+  if Info.SpanLine = 0 then
+    Exit;
+  CloseLine(H, F, 0, False);
+  OpenLine(H, T, ThreadIndex, F, Info.SpanLine, 0);
+end;
+
 procedure RtEnter(Id: Cardinal; SiteSP, TrampRet: NativeUInt);
 var
   H: PTimingArenaHeader;
@@ -326,10 +466,16 @@ begin
   if T = nil then
     Exit;
   var ThreadIndex := ThreadIndexOf(H, T);
+  var Routine := Id and TIMING_ID_MASK;
+  var Info := RoutineInfoAt(H, Routine);
+  // The routine's stack pointer at entry: the address of its return address.
+  var EntrySP := SiteSP;
+  if (Id and TIMING_ID_ENTRY_ADJUSTED <> 0) and (Info <> nil) then
+    EntrySP := SiteSP + Info.EntryAdjust;
   // Frames at or above this stack pointer are gone: an exception unwound them.
   if (T.Depth > 0) and not RtSeamsForTests.NoUnwindReconcile then begin
     var Now := RtTicks;
-    while (T.Depth > 0) and (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP <= SiteSP) do
+    while (T.Depth > 0) and (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP <= EntrySP) do
       CloseTop(H, T, ThreadIndex, Now, True);
   end;
   if T.Depth >= H.ShadowDepth then begin
@@ -341,29 +487,75 @@ begin
   var Parent := T.RootNode;
   if T.Depth > 0 then
     Parent := FrameAt(H, ThreadIndex, T.Depth - 1).Node;
-  var Routine := Id and TIMING_ID_MASK;
   var Node: Cardinal := 0;
   if Parent <> 0 then
-    Node := FindOrAddNode(H, Parent, Routine, ThreadIndex);
+    Node := FindOrAddNode(H, Parent, Routine, ThreadIndex, NodeAt(H, Parent).Depth + 1);
   var F := FrameAt(H, ThreadIndex, T.Depth);
-  F.EntrySP := SiteSP;
+  F.EntrySP := EntrySP;
   F.Child := 0;
   F.Node := Node;
   F.Routine := Routine;
   F.Epoch := H.Epoch;
   F.Flags := 0;
   F.OriginalReturn := 0;
+  F.LineNode := 0;
   if H.Paused <> 0 then
     F.Flags := TIMING_FRAME_PAUSED;
   if (Id and TIMING_ID_REPLACE_RETURN <> 0) and (H.ReturnThunk <> 0) then begin
-    F.OriginalReturn := PNativeUInt(SiteSP)^;
-    PNativeUInt(SiteSP)^ := NativeUInt(H.ReturnThunk);
+    F.OriginalReturn := PNativeUInt(EntrySP)^;
+    PNativeUInt(EntrySP)^ := NativeUInt(H.ReturnThunk);
     F.Flags := F.Flags or TIMING_FRAME_REPLACED;
   end;
+  OpenEntryLines(H, T, ThreadIndex, F, Info);
   Inc(T.Depth);
   Inc(T.Enters);
-  // The routine's own time starts after the bookkeeping.
+  // The routine's own time, and its first line's, start after the bookkeeping.
   F.T0 := RtTicks;
+  F.LineT0 := F.T0;
+  T.InRuntime := 0;
+end;
+
+// The frame a line event belongs to: the thread's top frame, when it is a
+// frame of the line's routine; nil otherwise.
+function LineFrame(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex, Line: Cardinal): PTimingFrame;
+begin
+  Result := nil;
+  if T.Depth = 0 then
+    Exit;
+  var Top := FrameAt(H, ThreadIndex, T.Depth - 1);
+  if RtSeamsForTests.LineIgnoresRoutine or (LineRoutineOf(H, Line) = Top.Routine) then
+    Result := Top;
+end;
+
+procedure RtLine(Id: Cardinal; SiteSP, TrampRet: NativeUInt);
+var
+  H: PTimingArenaHeader;
+begin
+  var T := BeginEvent(H, SiteSP, TrampRet);
+  if T = nil then
+    Exit;
+  var Now := RtTicks;
+  var ThreadIndex := ThreadIndexOf(H, T);
+  // A retargeted call has pushed its return address.
+  var ProgramSP := SiteSP;
+  if Id and TIMING_LINE_RETARGETED <> 0 then
+    ProgramSP := SiteSP + SizeOf(NativeUInt);
+  var Line := Id and TIMING_LINE_ID_MASK;
+  // Callees an exception unwound past their exits.
+  while (not RtSeamsForTests.NoUnwindReconcile) and (T.Depth > 0) and
+        (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP < ProgramSP) do
+    CloseTop(H, T, ThreadIndex, Now, True);
+  var F := LineFrame(H, T, ThreadIndex, Line);
+  if F = nil then begin
+    Inc(H.LinesOutsideFrame);
+    LinePass(H, T, ThreadIndex, Line);
+    T.InRuntime := 0;
+    Exit;
+  end;
+  CloseLine(H, F, Now, False);
+  OpenLine(H, T, ThreadIndex, F, Line, 0);
+  // The line's own time starts after the bookkeeping.
+  F.LineT0 := RtTicks;
   T.InRuntime := 0;
 end;
 
@@ -388,10 +580,18 @@ begin
   while (not RtSeamsForTests.NoUnwindReconcile) and (T.Depth > 0) and
         (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP < SiteSP) do
     CloseTop(H, T, ThreadIndex, Now, True);
-  if (T.Depth > 0) and (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP = SiteSP) then
-    CloseTop(H, T, ThreadIndex, Now, False)
-  else
+  if (T.Depth = 0) or (FrameAt(H, ThreadIndex, T.Depth - 1).EntrySP <> SiteSP) then begin
     Inc(H.UnmatchedLeaves);
+    T.InRuntime := 0;
+    Exit;
+  end;
+  // The line of the epilogue (the routine's `end`): a pass, closed with the frame.
+  if Id and TIMING_EXIT_LINE <> 0 then begin
+    var F := FrameAt(H, ThreadIndex, T.Depth - 1);
+    CloseLine(H, F, Now, False);
+    OpenLine(H, T, ThreadIndex, F, Id and TIMING_LINE_ID_MASK, Now);
+  end;
+  CloseTop(H, T, ThreadIndex, Now, False);
   T.InRuntime := 0;
 end;
 

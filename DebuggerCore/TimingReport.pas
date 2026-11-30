@@ -76,10 +76,22 @@ function TimingTreeText(Store: TProfileStore; const Info: TProfileSessionInfo; c
 /// <param name="State">Its state, lowercase.</param>
 function TimingReportText(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string): string;
 
+/// <summary>A source file with each line's hits, self and total time
+/// (<c>line_stat</c>), for a timing session collected with level "line".</summary>
+/// <param name="Store">The session's store.</param>
+/// <param name="Info">The session.</param>
+/// <param name="State">Its state, lowercase.</param>
+/// <param name="Options">File, routine filter, context; <c>OnlyUncovered</c>
+/// is refused.</param>
+/// <exception cref="ECoverageReportError">No file given, onlyUncovered, a
+/// session timed per routine only, or a file the session does not know.</exception>
+function TimingAnnotateText(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string;
+  const Options: TCoverageAnnotateOptions): string;
+
 implementation
 
 uses
-  System.Classes, SqliteApi;
+  System.Classes, System.Math, System.Generics.Collections, SqliteApi;
 
 const
   EOL = #13#10;
@@ -265,6 +277,128 @@ begin
     if Run.Note <> '' then
       Line := Line + Format(' (%s)', [Run.Note]);
     Text.Append(Line).Append(EOL);
+  end;
+end;
+
+type
+  TLineFigures = record
+    Hits, SelfNs, TotalNs: Int64;
+  end;
+
+// The figures of every line of a file, every routine together; the lines of
+// the routines a filter names (their extent when the store knows it) go into
+// Wanted. Returns how many routines matched.
+function LineFigures(Store: TProfileStore; FileId: Int64; const RoutinePattern: string;
+  Lines: TDictionary<Integer, TLineFigures>; Wanted: TDictionary<Integer, Boolean>): Integer;
+begin
+  var Matched := TDictionary<Int64, Boolean>.Create;
+  var Query := Store.Database.Prepare('SELECT ls.line, ls.hits, ls.self_ns, ls.total_ns, ls.method_id, ' +
+    'm.full_name, COALESCE(m.source_start_line, 0), COALESCE(m.source_end_line, 0) FROM line_stat ls JOIN method m ' +
+    'ON m.id = ls.method_id WHERE ls.source_file_id = :f');
+  try
+    Query.BindInt64(':f', FileId);
+    while Query.Step do begin
+      var Line := Integer(Query.ColumnInt64(0));
+      var Sum: TLineFigures;
+      if not Lines.TryGetValue(Line, Sum) then
+        Sum := Default(TLineFigures);
+      Inc(Sum.Hits, Query.ColumnInt64(1));
+      Inc(Sum.SelfNs, Query.ColumnInt64(2));
+      Inc(Sum.TotalNs, Query.ColumnInt64(3));
+      Lines.AddOrSetValue(Line, Sum);
+      if (Wanted = nil) or not NameMatches(RoutinePattern, Query.ColumnText(5)) then
+        Continue;
+      Wanted.AddOrSetValue(Line, True);
+      if Matched.ContainsKey(Query.ColumnInt64(4)) then
+        Continue;
+      Matched.Add(Query.ColumnInt64(4), True);
+      for var L := Integer(Query.ColumnInt64(6)) to Integer(Query.ColumnInt64(7)) do
+        Wanted.AddOrSetValue(L, True);
+    end;
+    Result := Matched.Count;
+  finally
+    Query.Free;
+    Matched.Free;
+  end;
+end;
+
+function TimingAnnotateText(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string;
+  const Options: TCoverageAnnotateOptions): string;
+const
+  NO_LINES = 'Session %s holds time per routine only: it was collected without "level": "line". profile_timings ' +
+    'and profile_tree read it; for time per line, collect again with "mode": "timing", "level": "line".';
+begin
+  if Options.SourceFile.Trim = '' then
+    raise ECoverageReportError.Create('sourceFile is required: a file name or path of the session.');
+  if Options.OnlyUncovered then
+    raise ECoverageReportError.Create('onlyUncovered is for coverage sessions; this is a timing session.');
+  if Store.Database.ScalarInt64('SELECT COUNT(*) FROM line_stat') = 0 then
+    raise ECoverageReportError.CreateFmt(NO_LINES, [Info.Id]);
+  var SourceFile := TheSourceFile(Store, Options.SourceFile);
+  var Lines := TDictionary<Integer, TLineFigures>.Create;
+  var Wanted: TDictionary<Integer, Boolean> := nil;
+  var Source := TStringList.Create;
+  var Text := TStringBuilder.Create;
+  try
+    if Options.RoutinePattern.Trim <> '' then
+      Wanted := TDictionary<Integer, Boolean>.Create;
+    var Matched := LineFigures(Store, SourceFile.Id, Options.RoutinePattern, Lines, Wanted);
+    var SourceNote := LoadSourceText(SourceFile, Source);
+    var LastLine := Source.Count;
+    var FileSelf: Int64 := 0;
+    var FileHits: Int64 := 0;
+    for var Pair in Lines do begin
+      LastLine := Max(LastLine, Pair.Key);
+      Inc(FileSelf, Pair.Value.SelfNs);
+      Inc(FileHits, Pair.Value.Hits);
+    end;
+    if Wanted <> nil then
+      for var L in Wanted.Keys.ToArray do
+        for var Near := Max(1, L - Max(0, Options.Context)) to L + Max(0, Options.Context) do
+          Wanted.AddOrSetValue(Near, True);
+    Text.AppendFormat('%s  session=%s state=%s level=line', [SourceFile.DisplayPath, Info.Id, State]).Append(EOL);
+    Text.Append('time per line (elapsed, rdtsc, probe cost included): hits = passes; self = from the line''s pass ' +
+      'to the next line of the same activation, timed callees left out; total = the same with them, the ' +
+      'outermost activation of the line only (recursion not counted twice); blank = no event (its time is in the ' +
+      'line before)').Append(EOL);
+    Text.Append(Format('%d pass(es), %.3f ms of self time in this file', [FileHits, FileSelf / 1e6],
+      Invariant)).Append(EOL);
+    if SourceNote <> '' then
+      Text.Append(SourceNote).Append(EOL);
+    if Wanted <> nil then
+      Text.AppendFormat('routine "%s": %d timed routine(s) of this file match', [Options.RoutinePattern.Trim,
+        Matched]).Append(EOL);
+    Text.AppendFormat('%6s %10s %11s %11s  %s', ['line', 'hits', 'self_ms', 'total_ms', 'source']).Append(EOL);
+    var Printed := 0;
+    var Previous := 0;
+    for var L := 1 to LastLine do begin
+      var Figures: TLineFigures;
+      var HasFigures := Lines.TryGetValue(L, Figures);
+      if (Wanted <> nil) and not Wanted.ContainsKey(L) then
+        Continue;
+      if (Source.Count = 0) and not HasFigures then
+        Continue;
+      if (Previous <> 0) and (L <> Previous + 1) and (Source.Count > 0) then
+        Text.Append('   ...').Append(EOL);
+      Previous := L;
+      var Code := '';
+      if L <= Source.Count then
+        Code := Source[L - 1];
+      if HasFigures then
+        Text.Append(Format('%6d %10d %11.3f %11.3f  %s', [L, Figures.Hits, Figures.SelfNs / 1e6,
+          Figures.TotalNs / 1e6, Code], Invariant).TrimRight).Append(EOL)
+      else
+        Text.Append(Format('%6d %10s %11s %11s  %s', [L, '', '', '', Code]).TrimRight).Append(EOL);
+      Inc(Printed);
+    end;
+    if Printed = 0 then
+      Text.Append('(no line to show: nothing matches)').Append(EOL);
+    Result := Text.ToString.TrimRight;
+  finally
+    Text.Free;
+    Source.Free;
+    Wanted.Free;
+    Lines.Free;
   end;
 end;
 

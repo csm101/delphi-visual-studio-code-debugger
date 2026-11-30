@@ -1,6 +1,6 @@
 # Profiler and code coverage — plan
 
-Decided 2026-11-26. Built so far (2026-11-30): increments 0 to 14; each
+Decided 2026-11-26. Built so far (2026-11-30): increments 0 to 15, the last on Win64 only; each
 has its "Verified in increment N" section below, which says what was built
 differently from the design text.
 
@@ -1964,6 +1964,37 @@ What was built differently from the sections above:
 
 Not done: the "a stage 1 database still opens" test; counts of a package and
 of an attach-armed collection through MCP.
+
+## Verified in increment 15: line-level time (Win64)
+
+2026-11-30, on Win64 only (decision 9); a 32-bit program asked for line level
+is refused with the reason. `level: "line"` on a timing `profile`; per-line
+`hits`, `self_ns`, `total_ns` in `line_stat`; `profile_annotate_source` on a
+timing session shows them. Tests in `TEST_CATALOG.md`, "AW" (11).
+
+- Every confirmed line record of a timed routine gets a cheap counting form
+  (retargeted call, now built for timing too, jump or call form); the
+  `$CC`-entered form is never used for time. The `begin` and `end` lines,
+  inside the entry and exit spans, are opened by the entry event and pushed
+  by the exit.
+- self: from the line's event to the next event of the same frame, minus
+  timed callees. total: the same with callees, added when the line's open
+  activations on the thread drop to zero (a recursing line is counted once,
+  never above its routine's total). A line no cheap form fits has no event:
+  its time goes to the line before. A line event of another routine than the
+  top frame (a `finally` block the unwinder runs) counts the pass with no
+  time.
+- Cost: 33 ns per line pass on the fixture; `PrebuildIdx -verify` with every
+  line timed 29 times slower (3 billion passes; still verifies). Line level is
+  a tool for a narrow scope.
+- The Win64 limits of increment 14 are closed: a thread stopped inside the
+  runtime shows the program's frames (the stubs keep `rbp` at a fixed place);
+  frameless routines that call at once get an entry site on that call;
+  anonymous-method bodies are timed through `.pdata`.
+- Not built: `coverage_summary` over a line-level timing session. Win32
+  remains: line timing, the walk from a stop inside the runtime, frameless
+  call-at-once entries, anonymous methods (MAP-only entries), the return
+  thunk in x86 call stacks.
 
 ## Verified in increment 14: routine-level timing
 

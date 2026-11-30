@@ -518,6 +518,12 @@ type
     // leaves, the tree expands, the report and the status describe the run,
     // and a coverage or sampling tool asked about it says which tools read it.
     [Test] procedure ProfileRun_Timing_TheTimingToolsAnswerFromTheSession;
+    // Increment 15: profile_run with mode "timing", level "line" on
+    // TimingSample -lines (x64): profile_annotate_source shows each line's
+    // hits (the program's own counts), self and total; the status reports the
+    // level and the lines. Control: the same tool on a session timed per
+    // routine says it holds no time per line.
+    [Test] procedure ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal;
   end;
 
 implementation
@@ -5641,7 +5647,9 @@ const
   // What the twenty-seven tools and the six `profile` properties add to tools/list,
   // and what `instructions` adds to initialize, in characters of JSON: an agent
   // reads all of it at the start of every session, whether it profiles or not.
-  // Measured at 16874 and 2129 (increment 14: profile_timings, mode "timing" in
+  // Measured at 17135 and 2187 (increment 15: level on profile_start and
+  // profile_run, line timing in the annotate description and the
+  // instructions; increment 14: 16874 and 2129, profile_timings, mode "timing" in
   // the descriptions and the instructions; increment 13: 16247 and 2026, six
   // sampling tools, mode and intervalMs on profile_start and profile_run,
   // sampling in the instructions; increment 11: 13142 and 1776; increment 8: 12896 and 1688; increment 7,
@@ -6703,7 +6711,8 @@ begin
     RefusedLaunch('{"mode":"sampling","intervalMs":5000}', 'intervalMs must be in 1..1000');
     RefusedLaunch('{"mode":"speed"}', 'unknown profile mode "speed"');
     RefusedLaunch('{"mode":"coverage","reference":["x.bpl"]}', 'reference: no such file');
-    RefusedLaunch('{"mode":"coverage","level":"routine"}', 'profile.level is not available in this version');
+    RefusedLaunch('{"mode":"coverage","level":"routine"}', 'level is a field of a timing collection');
+    RefusedLaunch('{"mode":"timing","level":"statement"}', 'unknown level "statement"');
     RefusedLaunch('{"mode":"coverage","bogus":1}', 'Unknown field profile.bogus');
     RefusedLaunch('{"mode":"coverage","include":["nokind:zzz"]}', 'nokind:zzz');
     RefusedLaunch('{"mode":"coverage","include":"unit:A","exclude":[7]}', 'profile.exclude must hold strings only');
@@ -7600,7 +7609,7 @@ begin
     Refused('profile_run', '{"program":' + Exe + ',"bogus":1}', 'Unknown argument bogus. profile_run takes program');
     Refused('profile_run', '{"program":' + Exe + ',"profile":{"mode":"coverage"}}', 'pass the fields of the ' +
       'collection as arguments');
-    Refused('profile_run', '{"program":' + Exe + ',"level":"routine"}', 'level is not available');
+    Refused('profile_run', '{"program":' + Exe + ',"level":"routine"}', 'level is a field of a timing collection');
     Refused('profile_run', '{"program":' + Exe + ',"mode":"instrumenting"}', 'mode "instrumenting" is not available yet');
     Refused('profile_run', '{"program":' + Exe + ',"waitSeconds":9999}', 'waitSeconds must be an integer in 0..600');
     Refused('profile_run', '{"program":' + Exe + ',"durationSeconds":-1}', 'durationSeconds must be 0');
@@ -9139,6 +9148,10 @@ begin
 
       Check(CovToolError(C, 'coverage_summary', CovSessionArg(SessionId)).Contains('is a timing session'), Caption +
         ': coverage_summary on a timing session');
+      var Annotate := CovSessionArg(SessionId);
+      Annotate.AddPair('sourceFile', 'TimingSample.dpr');
+      Check(CovToolError(C, 'profile_annotate_source', Annotate).Contains('holds time per routine only'), Caption +
+        ': profile_annotate_source on a session timed per routine');
       Check(CovToolError(C, 'profile_hotspots', CovSessionArg(SessionId)).Contains('is a timing session'), Caption +
         ': profile_hotspots on a timing session');
       var Status := CovToolJson(C, 'profile_status', nil);
@@ -9146,6 +9159,56 @@ begin
         Check((Status.GetValue<string>('mode', '') = 'timing') and (Status.GetValue<string>('state', '') = 'ready')
           and Status.GetValue<Boolean>('runtimeLoaded', False) and (Status.GetValue<Int64>('enters', 0) > 0),
           Caption + ': profile_status after the run: ' + Status.ToJSON);
+      finally
+        Status.Free;
+      end;
+    end;
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpTimingTests.ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal;
+const
+  ROUNDS = 30;
+  LINE_LOOP = 7;
+  Caption = 'TimingSample win64 -lines, level line';
+begin
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    var Args := CovJson('{"mode":"timing","level":"line","exclude":["routine:SpinWork"],"waitSeconds":60}');
+    Args.AddPair('program', CovFixture('TimingSample.exe', True));
+    Args.AddPair('sourceRoot', CovTargetDir);
+    Args.AddPair('args', Format('-lines %d', [ROUNDS]));
+    var Run := CovToolJson(C, 'profile_run', Args);
+    var SessionId := '';
+    try
+      Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
+      Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
+      SessionId := Run.GetValue<string>('sessionId', '');
+    finally
+      Run.Free;
+    end;
+    if SessionId <> '' then begin
+      var Annotate := CovSessionArg(SessionId);
+      Annotate.AddPair('sourceFile', 'TimingSample.dpr');
+      Annotate.AddPair('routine', 'LineWork');
+      var Text := CovTool(C, 'profile_annotate_source', Annotate);
+      Check(Text.Contains('level=line') and Text.Contains('self_ms') and Text.Contains('total_ms'), Caption +
+        ': the annotated source''s header:' + sLineBreak + Text);
+      // line, hits, self_ms, total_ms, source.
+      Check(SampField(SampTableRow(Text, 'LINE:LW_ONE'), 1) = ROUNDS, Format('%s: LW_ONE does not have %d hits:%s%s',
+        [Caption, ROUNDS, sLineBreak, Text]));
+      Check(SampField(SampTableRow(Text, 'LINE:LW_LOOP_BODY'), 1) = ROUNDS * LINE_LOOP, Format('%s: LW_LOOP_BODY ' +
+        'does not have %d hits:%s%s', [Caption, ROUNDS * LINE_LOOP, sLineBreak, Text]));
+      var Status := CovToolJson(C, 'profile_status', nil);
+      try
+        var Lines := Status.GetValue('lines') as TJSONObject;
+        Check((Status.GetValue<string>('level', '') = 'line') and (Lines <> nil) and
+          (Lines.GetValue<Int64>('withSite', 0) > 0) and (Lines.GetValue<Int64>('passes', 0) > 0),
+          Caption + ': profile_status of a run timed per line: ' + Status.ToJSON);
       finally
         Status.Free;
       end;

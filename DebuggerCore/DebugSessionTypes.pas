@@ -454,6 +454,9 @@ type
     /// <summary>Sampling: milliseconds between two ticks of the sampler; 0
     /// takes the default (1 ms).</summary>
     IntervalMs: Integer;
+    /// <summary>Timing: <c>routine</c> (empty means it) or <c>line</c>, time
+    /// per source line as well (64-bit targets).</summary>
+    Level: string;
     /// <summary>Whether a collection is asked for.</summary>
     function Requested: Boolean;
   end;

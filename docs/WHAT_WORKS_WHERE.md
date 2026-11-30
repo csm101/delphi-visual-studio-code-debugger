@@ -108,6 +108,10 @@ same holds for B: `dcc32` builds the identical sources.
 | Routine timing: an evaluation on a thread stopped inside the runtime; a detach with the runtime loaded | yes | yes | — | — |
 | Routine timing through the MCP server (`profile_timings`, `profile_tree`, `profile_report`) | yes | yes | — | — |
 | Routine timing of a package loaded at run time | — | — | — | — |
+| Routine timing of a routine without a frame that calls at once; of an anonymous method's body | yes | no\* | — | — |
+| Routine timing: a thread stopped inside the runtime shows the program's call stack | yes | no | — | — |
+| Line-level time (`level: "line"`): hits equal to the program's own, self and total in their ratio of work, exceptions, recursion | yes | no\* | — | — |
+| Line-level time through the MCP server (`profile_annotate_source`) | yes | no\* | — | — |
 | A detach while a step over runs (the trap flag taken back) | yes | yes | — | — |
 
 Notes on the starred cells:
@@ -148,6 +152,12 @@ Notes on the starred cells:
   32-bit module without a MAP leaves it unmeasured: nothing in TD32 proves its
   entry. On x64 `.pdata` does, and the body is listed under
   `(outside routines)`.
+* **Timing, x86 (owner decision 9: Win64 first).** Not built for x86 yet: an
+  entry on the first call of a routine without a frame, the timing of an
+  anonymous method's body (only a MAP names its entry), a thread stopped inside
+  the runtime shown as the program, and line-level time, which a 32-bit target
+  refuses at the launch with the reason
+  (`LineLevel_On32Bit_IsRefusedWithItsReason`).
 * **Coverage against a reference, x86.** The arithmetic holds on both
   bitnesses (`Reference_TheTotalGrowsByExactlyTheLinesOfTheUnitNoProgramLinks`
   counts by source file). What differs is one line per unit: dcc32 gives a

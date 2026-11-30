@@ -297,6 +297,18 @@ type
     /// <returns>False when the module cannot be analysed now.</returns>
     function TimingPlans(ModuleBase: UInt64; const Routines: TArray<Integer>; const Options: TTimingSiteOptions;
       out Plans: TArray<TTimingRoutinePlan>; out WhyNot: string): Boolean;
+    /// <summary>x64: how each function only <c>.pdata</c> knows -- the body of
+    /// an anonymous method, whose line records lie outside every routine of the
+    /// code map -- is timed. Its entry is proven by <c>.pdata</c>, as for
+    /// coverage.</summary>
+    /// <param name="ModuleBase">Load address of the module.</param>
+    /// <param name="Options">What the choice may use.</param>
+    /// <param name="Plans">One per such function, by ascending address; each
+    /// plan's <c>MapLines</c> names its records.</param>
+    /// <param name="WhyNot">When the result is False: why not now.</param>
+    /// <returns>False when the module cannot be analysed now.</returns>
+    function UnmappedTimingPlans(ModuleBase: UInt64; const Options: TTimingSiteOptions;
+      out Plans: TArray<TTimingRoutinePlan>; out WhyNot: string): Boolean;
     /// <summary>Whether the analysis of a module was built without its second
     /// routine provider because that one was still indexing, and still is.</summary>
     /// <remarks>Cheap: builds nothing. Once it answers False, the next
@@ -1294,6 +1306,50 @@ begin
         end;
         Found.Add(ChooseTimingSites(Mode, Analysis, Code, State.Base + Analysis.StartRva,
           State.Map.Routines[R].FromSecondProvider, Options));
+      end;
+      Plans := Found.ToArray;
+    finally
+      Found.Free;
+    end;
+    Result := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TLiveCodeAnalysis.UnmappedTimingPlans(ModuleBase: UInt64; const Options: TTimingSiteOptions;
+  out Plans: TArray<TTimingRoutinePlan>; out WhyNot: string): Boolean;
+begin
+  Plans := nil;
+  WhyNot := '';
+  FLock.Enter;
+  try
+    var State := StateFor(ModuleBase);
+    if (State = nil) or (State.Base <> ModuleBase) then begin
+      WhyNot := 'no module with a readable image is loaded at that address';
+      Exit(False);
+    end;
+    if not EnsureWholeMap(State) then begin
+      WhyNot := 'its debug information cannot supply line records together with routine ranges';
+      Exit(False);
+    end;
+    if not State.Analyzer.Available then begin
+      WhyNot := 'the decoder is not available: ' + State.Analyzer.StatusText;
+      Exit(False);
+    end;
+    if not State.Is64 then
+      Exit(True);
+    var Found := TList<TTimingRoutinePlan>.Create;
+    try
+      for var U := 0 to High(State.Analyzer.UnmappedFunctions) do begin
+        var Analysis := State.Analyzer.AnalyzeUnmapped(U);
+        var Code: TBytes := nil;
+        if Analysis.EndRva > Analysis.StartRva then begin
+          SetLength(Code, Analysis.EndRva - Analysis.StartRva);
+          if FReader(State.Base + Analysis.StartRva, @Code[0], Length(Code)) <> NativeUInt(Length(Code)) then
+            Code := nil;
+        end;
+        Found.Add(ChooseTimingSites(dmmLong64, Analysis, Code, State.Base + Analysis.StartRva, False, Options));
       end;
       Plans := Found.ToArray;
     finally

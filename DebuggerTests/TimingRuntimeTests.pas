@@ -47,6 +47,30 @@ type
     // before reads as nothing, and an activation begun before it is not
     // recorded when it ends.
     [Test] procedure PauseAndClear_RecordNothingOfWhatTheyExclude;
+
+    // Line-level time (increment 15). A line that calls a timed routine: its
+    // total holds the callee's time, its self does not. Control: self that
+    // keeps the callees' time equals the total.
+    [Test] procedure LineSelf_LeavesOutTimedCallees_TotalKeepsThem;
+    // A line that recurses into its own routine: three passes, and a total
+    // that counts the outermost activation only, so it is not above the
+    // routine's own outermost total. Control: a total of every activation is.
+    [Test] procedure ALineThatRecurses_CountsItsOutermostActivationOnce;
+    // A frame's open line is closed with the frame: at its exit, and at an
+    // exception leave (closed by the next event of an outer frame). Control:
+    // frames closed without their line leave both lines with no time.
+    [Test] procedure TheLastLine_ClosesAtTheExit_AndAtAnExceptionLeave;
+    // A line event of a routine that is not the thread's top frame (a finally
+    // block the system unwinder runs, a routine begun before the collection)
+    // counts its pass and no time, and leaves the top frame's line open.
+    // Control: taken against the top frame, it cuts that line short.
+    [Test] procedure ALineOfAnotherRoutine_CountsAPassAndNoTime;
+    // The entry opens the routine's first line and the last other one inside
+    // its span; an entry on a call (x64, a routine without a frame that calls
+    // at once) finds the routine's stack pointer through its EntryAdjust; an
+    // exit with a line records that line's pass. Control: without the
+    // adjustment the exit finds no frame of its own.
+    [Test] procedure EntryLines_TheEntryOnACall_AndTheExitLine;
   end;
 
 implementation
@@ -61,6 +85,8 @@ const
   NODE_CAPACITY = 1024;
   HASH_SLOTS = 2048;
   THREAD_SLOTS = 32;
+  ROUTINE_CAPACITY = 64;
+  LINE_CAPACITY = 64;
   ID_A = 1;
   ID_B = 2;
   ID_C = 3;
@@ -78,12 +104,26 @@ procedure NewArena;
 begin
   if GArenaMemory <> nil then
     VirtualFree(GArenaMemory, 0, MEM_RELEASE);
-  var Size := TimingArenaSize(MAX_THREADS, SHADOW_DEPTH, NODE_CAPACITY, HASH_SLOTS, THREAD_SLOTS);
+  var Size := TimingArenaSize(MAX_THREADS, SHADOW_DEPTH, NODE_CAPACITY, HASH_SLOTS, THREAD_SLOTS, ROUTINE_CAPACITY,
+    LINE_CAPACITY);
   GArenaMemory := VirtualAlloc(nil, NativeUInt(Size), MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
   Assert.IsNotNull(GArenaMemory, 'no memory for the arena');
-  InitTimingArenaHeader(Arena^, MAX_THREADS, SHADOW_DEPTH, NODE_CAPACITY, HASH_SLOTS, THREAD_SLOTS);
+  InitTimingArenaHeader(Arena^, MAX_THREADS, SHADOW_DEPTH, NODE_CAPACITY, HASH_SLOTS, THREAD_SLOTS, ROUTINE_CAPACITY,
+    LINE_CAPACITY);
   Arena.ReturnThunk := FAKE_THUNK;
   Assert.IsTrue(RtAttach(Arena), 'the runtime refused the arena');
+end;
+
+// The debugger's tables: the routine a line belongs to, a routine's entry.
+procedure SetLineRoutine(Line, Routine: Cardinal);
+begin
+  PCardinal(PByte(Arena) + Arena.LineRoutinesOffset + NativeUInt(Line) * SizeOf(Cardinal))^ := Routine;
+end;
+
+function RoutineInfo(Routine: Cardinal): PTimingRoutineInfo;
+begin
+  Result := PTimingRoutineInfo(PByte(Arena) + Arena.RoutineInfoOffset + NativeUInt(Routine) *
+    SizeOf(TTimingRoutineInfo));
 end;
 
 function NodeAt(Index: Cardinal): PTimingNode;
@@ -127,6 +167,15 @@ begin
     if ThreadAt(I).Tid = GetCurrentThreadId then
       Exit(ThreadAt(I));
   Result := nil;
+end;
+
+// The figures of a line on this thread; zeros when it has no node.
+function LineFigures(Line: Cardinal): TTimingNode;
+begin
+  Result := Default(TTimingNode);
+  var Index := NodeOf(TIMING_LINE_NODE or Line);
+  if Index <> 0 then
+    Result := NodeAt(Index)^;
 end;
 
 procedure Spin;
@@ -351,6 +400,189 @@ begin
   RtEnter(ID_A, 10000, 0);
   RtLeave(ID_A, 10000, 0);
   Assert.AreEqual<UInt64>(1, CallsOf(NodeOf(ID_A)), 'after the clear A counts from zero');
+end;
+
+const
+  LINE_1 = 1;
+  LINE_2 = 2;
+  LINE_3 = 3;
+  LINE_OF_C = 5;
+
+procedure TTimingRuntimeTests.LineSelf_LeavesOutTimedCallees_TotalKeepsThem;
+
+  // A's line 1 spins, then calls B, which spins three times; then line 2.
+  function Run: string;
+  begin
+    NewArena;
+    SetLineRoutine(LINE_1, ID_A);
+    SetLineRoutine(LINE_2, ID_A);
+    RtEnter(ID_A, 10000, 0);
+    RtLine(LINE_1, 9900, 0);
+    Spin;
+    RtEnter(ID_B, 9800, 0);
+    Spin;
+    Spin;
+    Spin;
+    RtLeave(ID_B, 9800, 0);
+    RtLine(LINE_2, 9900, 0);
+    RtLeave(ID_A, 10000, 0);
+    var Line1 := LineFigures(LINE_1);
+    var Callee := NodeAt(NodeOf(ID_B))^;
+    Result := '';
+    if (Line1.Calls <> 1) or (LineFigures(LINE_2).Calls <> 1) then
+      Result := Format('passes %d and %d, expected 1 each; ', [Line1.Calls, LineFigures(LINE_2).Calls]);
+    if Line1.Total < Callee.Total then
+      Result := Result + Format('line 1''s total %d does not hold its callee''s %d; ', [Line1.Total, Callee.Total]);
+    if Line1.Self_ * 2 >= Line1.Total then
+      Result := Result + Format('line 1''s self %d is not its total %d less the callee''s', [Line1.Self_, Line1.Total]);
+  end;
+
+begin
+  var Problem := Run;
+  Assert.AreEqual('', Problem, 'with the rule');
+  RtSeamsForTests.LineSelfKeepsCallees := True;
+  Problem := Run;
+  Assert.AreNotEqual('', Problem, 'negative control: a self that keeps the callee''s time must fail the check');
+end;
+
+procedure TTimingRuntimeTests.ALineThatRecurses_CountsItsOutermostActivationOnce;
+
+  // A's line 1 calls A, three levels deep; the innermost spins.
+  function Run: string;
+  begin
+    NewArena;
+    SetLineRoutine(LINE_1, ID_A);
+    RtEnter(ID_A, 10000, 0);
+    RtLine(LINE_1, 9900, 0);
+    RtEnter(ID_A, 9000, 0);
+    RtLine(LINE_1, 8900, 0);
+    RtEnter(ID_A, 8000, 0);
+    RtLine(LINE_1, 7900, 0);
+    Spin;
+    RtLeave(ID_A, 8000, 0);
+    RtLeave(ID_A, 9000, 0);
+    RtLeave(ID_A, 10000, 0);
+    var Line1 := LineFigures(LINE_1);
+    var Outer := NodeAt(NodeOf(ID_A, MyThread.RootNode))^;
+    Result := '';
+    if Line1.Calls <> 3 then
+      Result := Format('%d passes, expected 3; ', [Line1.Calls]);
+    if (Line1.Total = 0) or (Line1.Total > Outer.Total) then
+      Result := Result + Format('the line''s total %d is not within the outermost activation''s %d', [Line1.Total,
+        Outer.Total]);
+  end;
+
+begin
+  var Problem := Run;
+  Assert.AreEqual('', Problem, 'with the rule');
+  RtSeamsForTests.LineTotalEveryActivation := True;
+  Problem := Run;
+  Assert.AreNotEqual('', Problem, 'negative control: a total of every activation must fail the check');
+end;
+
+procedure TTimingRuntimeTests.TheLastLine_ClosesAtTheExit_AndAtAnExceptionLeave;
+
+  // A's line 1 calls B; B's line 2 raises; A's handler line 3 runs, A exits.
+  function Run: string;
+  begin
+    NewArena;
+    SetLineRoutine(LINE_1, ID_A);
+    SetLineRoutine(LINE_2, ID_B);
+    SetLineRoutine(LINE_3, ID_A);
+    RtEnter(ID_A, 10000, 0);
+    RtLine(LINE_1, 9900, 0);
+    RtEnter(ID_B, 9800, 0);
+    RtLine(LINE_2, 9700, 0);
+    Spin;
+    RtLine(LINE_3, 9900, 0);
+    Spin;
+    RtLeave(ID_A, 10000, 0);
+    var Raised := LineFigures(LINE_2);
+    var Last := LineFigures(LINE_3);
+    Result := '';
+    if (Raised.Total = 0) or (Raised.ExceptionLeaves <> 1) then
+      Result := Format('the line the exception left: total %d, %d exception leave(s), expected time and 1; ',
+        [Raised.Total, Raised.ExceptionLeaves]);
+    if Last.Total = 0 then
+      Result := Result + 'the routine''s last line has no time at its exit';
+    if MyThread.Depth <> 0 then
+      Result := Result + Format('; %d frame(s) left open', [MyThread.Depth]);
+  end;
+
+begin
+  var Problem := Run;
+  Assert.AreEqual('', Problem, 'with the rule');
+  RtSeamsForTests.NoLineCloseAtExit := True;
+  Problem := Run;
+  Assert.AreNotEqual('', Problem, 'negative control: frames closed without their line must fail the check');
+end;
+
+procedure TTimingRuntimeTests.ALineOfAnotherRoutine_CountsAPassAndNoTime;
+
+  // A's line 1 spins across a line event of C, whose frame was never opened.
+  function Run: string;
+  begin
+    NewArena;
+    SetLineRoutine(LINE_1, ID_A);
+    SetLineRoutine(LINE_OF_C, ID_C);
+    RtEnter(ID_A, 10000, 0);
+    RtLine(LINE_1, 9900, 0);
+    Spin;
+    RtLine(LINE_OF_C, 9000, 0);
+    Spin;
+    RtLeave(ID_A, 10000, 0);
+    var OfC := LineFigures(LINE_OF_C);
+    var Line1 := LineFigures(LINE_1);
+    Result := '';
+    if (OfC.Calls <> 1) or (OfC.Total <> 0) or (Arena.LinesOutsideFrame <> 1) then
+      Result := Format('C''s line: %d pass(es), total %d, %d outside a frame; expected 1, 0, 1; ', [OfC.Calls,
+        OfC.Total, Arena.LinesOutsideFrame]);
+    // Two spins of 2000 ticks: the line was not cut short.
+    if Line1.Total < 4000 then
+      Result := Result + Format('A''s line 1 holds %d ticks, less than its two spins', [Line1.Total]);
+  end;
+
+begin
+  var Problem := Run;
+  Assert.AreEqual('', Problem, 'with the rule');
+  RtSeamsForTests.LineIgnoresRoutine := True;
+  Problem := Run;
+  Assert.AreNotEqual('', Problem, 'negative control: a line event taken against the top frame must fail the check');
+end;
+
+procedure TTimingRuntimeTests.EntryLines_TheEntryOnACall_AndTheExitLine;
+const
+  // `sub rsp, 28h` and the return address the call pushes.
+  CALL_ADJUST = $28 + 8;
+
+  // Told: the adjustment written into the routine's entry.
+  function Run(Told: Cardinal): string;
+  begin
+    NewArena;
+    for var Line in [LINE_1, LINE_2, LINE_3] do
+      SetLineRoutine(Line, ID_A);
+    RoutineInfo(ID_A).EntryLine := LINE_1;
+    RoutineInfo(ID_A).SpanLine := LINE_2;
+    RoutineInfo(ID_A).EntryAdjust := Told;
+    RtEnter(ID_A or TIMING_ID_ENTRY_ADJUSTED, 10000 - CALL_ADJUST, 0);
+    Spin;
+    RtLeave(TIMING_EXIT_LINE or LINE_3, 10000, 0);
+    Result := '';
+    if (CallsOf(NodeOf(ID_A)) <> 1) or (Arena.UnmatchedLeaves <> 0) then
+      Result := Format('the exit did not close the frame: %d call(s), %d exit(s) without a frame; ',
+        [CallsOf(NodeOf(ID_A)), Arena.UnmatchedLeaves]);
+    for var Line in [LINE_1, LINE_2, LINE_3] do
+      if LineFigures(Line).Calls <> 1 then
+        Result := Result + Format('line %d: %d pass(es), expected 1; ', [Line, LineFigures(Line).Calls]);
+    if LineFigures(LINE_2).Total < 2000 then
+      Result := Result + 'the span line was not open across the routine''s spin';
+  end;
+
+begin
+  var Problem := Run(CALL_ADJUST);
+  Assert.AreEqual('', Problem, 'with the adjustment');
+  Problem := Run(0);
+  Assert.AreNotEqual('', Problem, 'negative control: without the adjustment the check must fail');
 end;
 
 initialization

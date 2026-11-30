@@ -5911,12 +5911,14 @@ once.
 ## Routine timing
 
 `PROFILER_COVERAGE_PLAN.md`, increment 14: calls, total and self time per
-routine and per call path, measured by a runtime that lives in the target.
+routine and per call path, measured by a runtime that lives in the target;
+increment 15 (x64): hits, self and total time per source line (`level:
+"line"`, "Line-level time" below).
 
 | unit | what |
 |---|---|
-| `ProfilerRuntime\ProfRtCore.pas` | the runtime's logic (Pascal, no RTL service, no import, no heap): thread slots, shadow stacks, call-tree nodes, the clock |
-| `ProfilerRuntime\ProfRtStubs.pas` | the entry and exit stubs (asm, both bitnesses), the x86 return thunk, `ProfRtAttach`, the exports |
+| `ProfilerRuntime\ProfRtCore.pas` | the runtime's logic (Pascal, no RTL service, no import, no heap): thread slots, shadow stacks, call-tree nodes, line nodes, the clock |
+| `ProfilerRuntime\ProfRtStubs.pas` | the entry, exit and line stubs (asm, both bitnesses), the x86 return thunk, `ProfRtAttach`, the exports |
 | `ProfilerRuntime\DelphiProfRt64.dpr`, `DelphiProfRt32.dpr` | the two DLLs, built by `ProfilerRuntime\build.bat` (optimised, no debug information, no checks), shipped beside the MCP server |
 | `DebuggerCore\TimingArena.pas` | the layout of the memory the runtime and the debugger share; the same unit in both |
 | `DebuggerCore\TimingProbeForms.pas` | `ChooseTimingSites` (the entry and exit sites of a routine, from the routine analysis), `ITimingPatchTarget` (GUID `...7319`) |
@@ -5957,25 +5959,34 @@ HandleTargetStopped`, `FContinueAfterEntry`): the stop is not reported. At the
 entry stop no `initialization` section has run, in the executable or in a
 static package. `profile_start` on a live session needs the program stopped.
 
-**The arena** (`TimingArena.pas`): allocated by the engine with
-`VirtualAllocEx` (commit, read-write: 60 MB on a 64-bit target, 15 MB on a
+**The arena** (`TimingArena.pas`, layout version 2): allocated by the engine
+with `VirtualAllocEx` (commit, read-write: 84 MB on a 64-bit target, 21 MB on a
 32-bit one, untouched pages cost no memory), header filled by the engine, the
 address handed to the runtime once. The header carries what the engine changes
 while the program runs (`Paused`, `Epoch`) and the runtime's counters of what it
 could not record. One thread slot per thread (claimed with one `lock xadd`,
 published in a hash by thread id with one `lock cmpxchg`); a slot whose id comes
 back with another stack base belonged to a thread that has gone, and the new
-thread claims its own. Per slot a shadow stack (512 frames: entry stack pointer,
-start time, time in timed callees, node, flags, epoch, the x86 original return
-address). Nodes are call paths: (parent node, routine), one root per thread,
-found through a hash and claimed atomically; a node is only ever written by its
-own thread, so the figures need no lock.
+thread claims its own. Per slot a shadow stack (512 frames of 72 bytes: entry
+stack pointer, start time, time in timed callees, node, flags, epoch, the x86
+original return address, and the frame's open line: its node, start, time in
+callees, epoch). Nodes are call paths: (parent node, routine), one root per
+thread, found through a hash and claimed atomically; a node is only ever
+written by its own thread, so the figures need no lock. Two tables the engine
+writes before it installs a module's sites: per routine id a
+`TTimingRoutineInfo` (the lines its entry opens, its entry adjustment), per line
+id the routine it belongs to. Their capacities (512 K routines and 1 M lines on
+x64, 128 K / 256 K on x86) bound what a collection can give ids to; a routine or
+line beyond them is left untimed.
 
-**An event.** A stub (`ProfRtEnterStub`, `ProfRtLeaveStub`) is reached from a
-trampoline with `push id; call [slot]`; it saves the flags and every register
-a callee may change (on x64 the XMM ones too), calls the logic and returns with
-`ret pointer-size`. The program's stack pointer at the site is the stub's plus
-two pointers.
+**An event.** A stub (`ProfRtEnterStub`, `ProfRtLeaveStub`, `ProfRtLineStub`) is
+reached from a trampoline with `push id; call [slot]`; it saves the flags and
+every register a callee may change (on x64 the XMM ones too), calls the logic
+and returns with `ret pointer-size`. The program's stack pointer at the site is
+the stub's plus two pointers. On x64 the stub saves `rbp` first, so that the
+program's `rbp`, flags, `rax`-`r11` and `rbx` sit at fixed places below the
+site's stack pointer (`S - 24` down to `S - 96`): the debugger reads them there
+for a thread it stops inside the runtime (below).
 
 - **Entry** (`RtEnter`): the thread's slot; a thread already inside the runtime
   records nothing (`Reentries`: a thread the debugger stopped in here and made
@@ -6009,7 +6020,25 @@ median of seven rounds of ten million; two reads per timed call).
 | site | where | span | trampoline |
 |---|---|---|---|
 | entry | the routine's first byte | its first instructions, five bytes or more, no call, no branch out, no `ret` | `push id; call [enter]`, the displaced run, `jmp S + n` |
+| entry on a call, x64 | the routine's first call, when fewer than five bytes come before it (`sub rsp, N; call ...`) and they only move the stack pointer by what their bytes say (`push r64`, `sub rsp, imm`, `mov r64, r64`) | the `E8` call, retargeted: still a call, its target the trampoline | `push id or TIMING_ID_ENTRY_ADJUSTED; call [enter]; jmp callee` |
 | exit, x64 and x86 | each `ret` of the routine (role `rerRoutineExit`: not a funclet's, not a finally block's) | the shortest run that ENDS with the `ret` and makes five bytes: the epilogue, instructions that only fall through | the epilogue re-based, `push id; call [leave]`, the `ret` |
+
+An entry on a call reaches the runtime with the stack pointer the call left;
+the routine's own (the address of its return address) is that plus its
+`EntryAdjust` (the pushes, the `sub`, the call's return address), which the
+engine writes into the routine's table entry and the runtime adds when the id
+carries `TIMING_ID_ENTRY_ADJUSTED`. Nothing in front of the call may be a branch
+or a branch target, so the call runs once per entry. That times the 1.5 % of
+x64 routines increment 14 left out (`TimingSample.CallsAtOnce`); x86 has no such
+entry yet.
+
+x64 functions that only `.pdata` knows -- the bodies of anonymous methods, whose
+line records lie outside every routine of the code map -- are planned like
+routines (`TLiveCodeAnalysis.UnmappedTimingPlans`, the analysis coverage already
+runs on them), in scope when one of their records is (`TModuleScope.
+OutsideRoutines`), and stored as a `method` row of their own named
+`<unit>.anonymous method at line N` (the store names records outside routines
+after their unit and file only, which would merge every body of a file).
 
 The jump rule holds as for counting spans (complete routine, proven
 instructions, no barrier strictly inside, relocatable, rule 6 with the call form
@@ -6047,6 +6076,78 @@ other routines keep their exit sites, so 59.5 % of the routines keep their
 return addresses for the program's own stack tracers and the debugger's walker.
 With the replacement, 97.7 % of the routines of the large x86 image are timed.
 
+### Line-level time
+
+`level: "line"` (increment 15), 64-bit targets: the collection is refused on a
+32-bit one with the reason (at the launch, from the program's PE header; on a
+live session, from the engine), never timed per routine instead.
+
+**Sites.** For every timed routine, `ChooseTimingSites` with `LineSites` gives
+each confirmed line record one of three things:
+
+- the records before the end of the entry span (the `begin`, and for an entry
+  on a call the records up to the call): the first is the routine's
+  `EntryLine`, the last other one its `SpanLine`; the entry opens them (a pass
+  each);
+- a record inside an exit span (the `end`): that exit's line; the exit site
+  pushes `TIMING_EXIT_LINE or line` instead of the routine's id (which an exit
+  does not use) and records the line's pass before it closes the frame;
+- every other record: a cheap counting form (`ChooseCountingForm` without the
+  `$CC`-entered form: a retargeted call, a jump, the call form), a LINE site
+  whose trampoline is the entry's with the line stub's slot
+  (`push line; call [line]`, the displaced run, `jmp S + n`; on a call
+  `push line or TIMING_LINE_RETARGETED; call [line]; jmp callee`). A form whose
+  span would meet a timing span, or no form at all, leaves the line without an
+  event: its time is the previous line's.
+
+Line ids are per (routine id, file, line), so the records of one line share an
+id; the engine writes the line's routine into the line table.
+
+**The runtime.** Each shadow frame keeps its open line (node, start, time in
+timed callees, epoch). A line event (`RtLine`): frames below the program's
+stack pointer at the site (one pointer above the stub's for a retargeted call)
+were left by an exception and are closed as exception leaves; then, if the
+thread's top frame is a frame of the line's routine, its open line is closed and
+the new one opened; otherwise the event counts the pass and nothing else
+(`LinesOutsideFrame`: a routine with no frame of its own on the shadow stack --
+a `finally` funclet the system unwinder runs during an exception, a routine
+begun before the collection, one deeper than the shadow stack). A frame's open
+line is closed whenever the frame is: at its exit, at an exception leave, at the
+x86 thunk. A line node is (the thread's root node, `TIMING_LINE_NODE or line`):
+per line and thread, whatever the call path; its `Calls` are passes, its
+`Depth` the activations of the line open on the thread.
+
+**What the numbers are.** `hits`: passes (a `for` header counts its entry and
+every back edge, as coverage does). `self`: from the line's pass to the next
+event of the same frame, less the time spent in timed callees meanwhile (the
+child time a closing frame hands its parent goes to the parent's open line
+too). `total`: the same with the callees, added only when the line's open
+activations on the thread drop to zero -- the outermost activation -- so a line
+that recurses into its own routine is counted once, and a line's total is never
+above its routine's. Both include the probes' cost of the events inside them
+(no compensation), and the bookkeeping of an event is in neither line (each
+line's time starts after the event's own reads). An exception that leaves a
+line closes it when the next event of an outer frame (or that frame's exit)
+reconciles the shadow stack: its time runs up to there, the unwinding
+included. `line_stat` (shared schema) holds the sums over threads per (file,
+line, method), written at every read with `timing_stat`; `profile_annotate_source`
+reads it (`TimingReport.TimingAnnotateText`).
+
+### A thread stopped inside the runtime
+
+x64. `FillStackWalkContext` (the seed of every walk: the call stack, the
+sampler's reference walk) maps a thread whose program counter lies in the
+runtime module out of it (`MapOutOfTimingRuntime`): the thread's slot in the
+arena (by thread id, live, its guard taken: `InRuntime`) records the site's
+stack pointer and the return address into the trampoline; the return address
+is mapped out of the trampoline (`TCountingPatchTable.MapAddress`), and the
+saved registers are read below the stack pointer where the stub put them. The
+walk starts at the site as the program, and the runtime's frames -- stubs with
+no unwind data a walker could cross -- are not shown. The registers view still
+shows the machine. In the few instructions of an event before its slot is
+found, and after the guard is given back, nothing is mapped. Nothing of this
+runs without the runtime loaded.
+
 ### The collector
 
 `TTimingProfiler` (`TimingProfiler.pas`), the collector pattern of
@@ -6061,13 +6162,21 @@ A module is considered when the runtime is in (every loaded module at that
 moment, later ones at their load event, a module whose debug information was
 still indexing at a later pump turn): its code map, the routines the scope
 selects (a routine is in scope when one of its line records is), their plans
-(`TLiveCodeAnalysis.TimingPlans`), the routines registered in the store
-(`RegisterSampledModule`, through each routine's first line record: the `method`
-rows sampling writes), an id per routine for the collection, and the sites
-(`ArmTimingSites`: the counting table's checks against the live process, writes
-in runs, threads held unless the process is stopped). The runtime module itself
-is never timed. A site withdrawn with a collection comes back for the next one
-in the same mapping, with the new id written into its trampoline.
+(`TLiveCodeAnalysis.TimingPlans`, and on x64 `UnmappedTimingPlans`), the routines
+registered in the store (`RegisterSampledModule`, through each routine's first
+line record: the `method` rows sampling writes; at line level every record with
+an event too), an id per routine (and per line) for the collection, the
+runtime's tables for the new ids, and the sites (`ArmTimingSites`: the counting
+table's checks against the live process, writes in runs, threads held unless
+the process is stopped). The plans make sure of the module's whole code map,
+which rebuilds it when better debug information has arrived since it was
+handed out: the map in hand is then freed and the selection's indexes belong to
+another map. A module whose map changed under its plans is considered again at
+a later turn (before that check: an `ERangeError` in the range-checked runner at
+the first read of the map after the plans, in two of six filtered runs of the
+timing tests, 2026-11-30). The runtime module itself is never timed. A site withdrawn
+with a collection comes back for the next one in the same mapping, with the new
+id written into its trampoline.
 
 **Reading.** At every query (`OpenResults` -> `Snapshot`), at a pause and a
 clear, at the end. The engine copies the header, the threads and the nodes in
@@ -6077,7 +6186,9 @@ node: `timing_tree` (one root per thread, method -1, its total the sum of its
 children; nodes a clear left behind count nothing); per routine, `timing_stat`:
 calls, self, min, max and exception leaves summed over its nodes, total over the
 nodes with no ancestor of the same routine (recursion counted once); `thread`
-rows (calls entered as `samples`). Each write replaces the last one.
+rows (calls entered as `samples`); at line level `line_stat` from the line
+nodes, which the tree and the roots' totals leave out. Each write replaces the
+last one.
 
 **Pause, clear, stop.** Pause writes `Paused` = 1: frames still open and close,
 nothing is recorded. Clear increments `Epoch`: what was recorded reads as zero
@@ -6095,30 +6206,46 @@ writes the results; the runtime stays.
 | `PrebuildIdx -verify -j 1` (27 sidecars, 112 routines timed, 1.27 million calls) | 1 708 -> 2 215 ms (+30 %), every sidecar verified | -- |
 | `PrebuildIdx -verify -j 8` (58 threads) | 1 397 -> 1 781 ms (+27 %), every sidecar verified | -- |
 | loading the runtime (both calls in the target) | 0.6-0.8 ms | 0.9 ms |
-| arena | 60 MB committed | 15 MB |
+| arena (increment 15: frames of 72 bytes, the routine and line tables) | 84 MB committed (60 before) | 21 MB (15 before) |
+| one line pass, level line (`TimingSample -lineloop 10000000`: three passes a loop pass, no call; 30 million passes) | 33.3 ns (debugged 93 ms, per routine 156 ms, per line 1 156 ms) | refused |
+| `PrebuildIdx -verify -j 1`, level line (119 routines, 2 178 lines with a site, 169 without an event; 3.02 billion passes) | debugged 1 860 ms, per routine 1 813 ms, per line 54 317 ms (29x): 17.4 ns per pass; exit code 0, no sidecar mismatched | -- |
 
 The per-call figure is the probes' own cost, in the times reported (no
-compensation): a routine that does nothing reads about 50 ns per call.
+compensation): a routine that does nothing reads about 50 ns per call; a line
+pass's own cost (about 20-30 ns) is in the line that runs across the event.
+A program whose hot loops are a few instructions a line runs tens of times
+slower per line: line level is for finding the line inside a routine the
+routine level has already named.
 
 Without a timing collection the breakpoint path costs the same
 (`BreakpointHitCost`, `ProfilerSample -spin 20000`, the engine of `HEAD` before
 and the changed one after, two rounds each): x64 127.0 / 162.0 µs before,
 153.7 / 156.4 after; x86 186.1 / 209.2 before, 201.5 / 177.0 after -- the
-spread of one build between rounds is larger than the difference.
+spread of one build between rounds is larger than the difference. Increment 15,
+x64: 134.3 / 161.1 µs before, 139.4 / 133.2 after.
 
 ### Limits
 
-- A routine without a frame whose first instruction is followed by a call
-  (`sub rsp, N; call ...`) takes no entry site: the span would displace the call
-  (1.5 % of the routines of the large x64 image, 2.3 % of the x86 one). An
-  entry through the retargeted call is the remedy; not built.
-- On x64 the bodies of anonymous methods (functions only `.pdata` knows) are
-  not timed.
+- x86 (owner decision 9, Win64 first): a routine without a frame whose first
+  instruction is followed by a call takes no entry site (2.3 % of the routines of
+  the large x86 image; x64 enters it through the call); anonymous-method bodies
+  are not timed (only a MAP names their entry); line-level time is refused; a
+  thread stopped inside the runtime shows the runtime's frames (the x86 stubs
+  have no fixed register layout the walk could read).
 - On x86, while a collection runs, a frame whose return address is replaced
   shows the thunk to the program's own stack tracers and to the debugger's
   stack walk and step out. The debugger does not map it back yet.
-- A thread stopped inside the runtime shows the runtime's frames and
-  registers; its walk is not mapped back to the site.
+- A thread stopped inside the runtime: its call stack is the program's (x64),
+  its registers view still the machine's. Stopped in the few instructions of an
+  event before its slot is found or after its guard is given back, it shows the
+  runtime's frames.
+- Line level: a line no cheap probe fits (or whose probe would meet an entry
+  or exit span) has no event, and its time is the previous line's; the `$CC`
+  form is never used for time. A finally block the system unwinder runs during
+  an exception counts its lines' passes with no time; that time is in the line
+  the exception left. Below the shadow stack's 512 frames, the lines of a
+  recursion are taken against the deepest frame of the routine there is (the
+  top frame); the lines of any other routine count as passes without time.
 - Elapsed time, probe cost included; per-thread, so a preempted routine counts
   the time it waited.
 - Coverage and timing one after the other in one process: the spans of the

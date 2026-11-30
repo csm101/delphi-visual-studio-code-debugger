@@ -867,6 +867,12 @@ absurdly.
 
 ## Engine and language gotchas
 
+- **A parameter named like an outer constant in another case IS that name.**
+  Delphi identifiers ignore case: `function Run(Adjust: Cardinal)` nested in a
+  routine with `const ADJUST = 48` hides the constant, and `10000 - ADJUST`
+  inside it read the parameter. A negative control that called `Run(0)` then
+  passed the same as the real run (one round). Give constants and parameters
+  different words, not different cases.
 - **A console debuggee receives the debugger's standard handles even with
   `bInheritHandles = False`.** A console-subsystem child that shares its parent's
   console and gets no standard handles of its own (`STARTF_USESTDHANDLES`) is
@@ -1462,6 +1468,23 @@ absurdly.
   a fixture's sources are one level up: a timing collection there times
   nothing (every routine out of scope) and the run looks like a runtime that
   records nothing. Pass the source root (`TimingCost -src`).
+- **The scope keeps records outside every routine apart.** `TModuleScope.Lines`
+  is False for a line record no routine of the code map holds (an x64
+  anonymous-method body); such a record in scope is in `OutsideRoutines`.
+  Selecting the bodies by `Lines` selected none, silently (one run).
+- **A code map is not yours past a call that makes sure of the whole map.**
+  `TimingPlans`, `UnmappedTimingPlans` and every analysis call that needs the
+  whole map rebuild it when better debug information has arrived, freeing the
+  one in hand; indexes into it then belong to another map. Reading it after
+  them raised `ERangeError` in two of six filtered runs. Ask `TryGetCodeMap`
+  again and compare the object, or keep RVAs, not indexes.
+- **A launch terminated before its first debug event leaves its events to the
+  next session on the thread.** Debug events belong to the thread that created
+  the process, and every session of the runner is on the same one: a test that
+  launched and at once called `Terminate` made the next three sessions read
+  "the program ended" with nothing recorded, each one taking the previous
+  process's exit. Run a launch to its end (or at least to its first stop)
+  before ending it.
 
 ## Already evaluated and rejected — do not re-walk
 

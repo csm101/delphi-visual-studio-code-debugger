@@ -53,8 +53,10 @@ begin
     'stopped) from now on (to measure from the first instruction, pass profile to the launch tool, or use ' +
     'profile_run). One collection at a time. Returns its status as JSON.',
     [Prop('mode', 'string', '"coverage" (default), "sampling" or "timing". Sampling takes name, startPaused, ' +
-       'intervalMs; timing name, startPaused, include, exclude.'),
+       'intervalMs; timing name, startPaused, include, exclude, level.'),
      Prop('intervalMs', 'integer', 'Sampling: milliseconds between samples. Default 1.'),
+     Prop('level', 'string', 'Timing: "routine" (default) or "line": hits, self and total per source line too ' +
+       '(64-bit programs).'),
      ArrayProp('include', 'What to measure, as kind:pattern entries with * and ?: unit:, file:, class:, ' +
        'routine:, module: (no kind = unit). Default: every source file under the session''s sourceRoot; ' +
        'without a sourceRoot, the main module.', ItemsOfType('string')),
@@ -77,6 +79,7 @@ begin
     [Prop('program', 'string', 'Executable to run; or project, or configFile.'),
      Prop('mode', 'string', AS_IN_START),
      Prop('intervalMs', 'integer', AS_IN_START),
+     Prop('level', 'string', AS_IN_START),
      Prop('project', 'string', 'A DDK project (id, name or .dproj path) instead of program.'),
      Prop('configFile', 'string', 'A VS Code launch.json / .code-workspace instead of program; configName ' +
        'picks the entry.'),
@@ -191,7 +194,8 @@ begin
 
   Tools.Add(MakeTool('profile_annotate_source',
     'A source file with the session''s figures beside each line (text). Coverage: a count, "N+" ran at least ' +
-    'N times, 0 has code and did not run, blank no code. Sampling: samples per line.',
+    'N times, 0 has code and did not run, blank no code. Sampling: samples per line. Timing, level "line": ' +
+    'hits, self and total.',
     [Prop('sourceFile', 'string', 'Source file name or path, as coverage_summary by file lists it.', True),
      Prop('sessionId', 'string', SESSION_ID_DESC),
      Prop('routine', 'string', 'Only the routines matching this name; * and ? allowed.'),

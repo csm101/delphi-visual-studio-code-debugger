@@ -4686,12 +4686,91 @@ Through the MCP server:
       16 874 characters for the profiler tools and the `profile` properties
       (budget 17 400), 2 129 of instructions (budget 2 200).
 
-Not proven here: the stack walk of a thread stopped inside the runtime (not
-mapped back to the site); the debugger's call stack of an x86 frame whose return
+Not proven here: the debugger's call stack of an x86 frame whose return
 address is replaced (shows the thunk); a package loaded at run time while a
 timing collection runs (the code path is the one module loads take, untested
 with a package); a negative control for the exit-site SP rule in the live DLL
-(the seams exist only in-process).
+(the seams exist only in-process). The stack walk of a thread stopped inside the
+runtime is in AW (x64).
+
+## AW. Line-level time; the x64 limits of routine timing (PROFILER_COVERAGE_PLAN.md increment 15)
+
+The same three units as AV. Fixture `TimingSample.dpr` with `-lines <rounds>`
+(the lines the tests name carry `// LINE:<name>`; the program checks its own
+counters and ends with 3 when one is wrong) and `-lineloop <n>` (the cost,
+`TimingCost -run -line`). Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Line-level
+time" and "A thread stopped inside the runtime". Win64 only (owner decision 9);
+on Win32 the refusal is tested. Times are ratios and orderings that hold under
+eight workers; counts are exact. Each runtime rule has its negative control
+inside the in-process test, through a seam of `RtSeamsForTests` or the data.
+
+The runtime's rules (in-process, `TTimingRuntimeTests`):
+
+- [x] **Self leaves timed callees out, total keeps them**
+      (`LineSelf_LeavesOutTimedCallees_TotalKeepsThem`: a line that spins and
+      calls a routine that spins three times: total holds the callee's, self
+      under half the total) [`LineSelfKeepsCallees`: self = total, fails].
+- [x] **Recursion counted once** (`ALineThatRecurses_CountsItsOutermostActivationOnce`:
+      three passes, the line's total not above the routine's outermost
+      activation's) [`LineTotalEveryActivation`: above it, fails].
+- [x] **The last line closes with its frame** (`TheLastLine_ClosesAtTheExit_AndAtAnExceptionLeave`:
+      the line an exception left has time and one exception leave, closed by
+      the handler's line; the routine's last line has time at its exit)
+      [`NoLineCloseAtExit`: neither has time, fails].
+- [x] **A line of a routine without its frame** (`ALineOfAnotherRoutine_CountsAPassAndNoTime`:
+      a pass, no time, `LinesOutsideFrame` 1, the top frame's line not cut
+      short) [`LineIgnoresRoutine`: it is, fails].
+- [x] **Entry lines, the entry on a call, the exit line** (`EntryLines_TheEntryOnACall_AndTheExitLine`:
+      an entry with `TIMING_ID_ENTRY_ADJUSTED` and `EntryAdjust` 48 opens the
+      frame at the stack pointer its exit has; the entry's two lines and the
+      exit's line one pass each) [the same with `EntryAdjust` 0: the exit finds
+      no frame of its own, fails].
+
+The DLL in the fixture (`TTimingProfilerTests`, x64 unless said):
+
+- [x] **Hits, exceptions, recursion** (`LineLevel_HitsEqualTheProgramsOwn_ExceptionsAndRecursion`,
+      `-lines 100`, `SpinWork` excluded: `LW_COUNT`, `LW_ONE`, `LW_THREE`,
+      `LW_CALL` 100, `LW_LOOP_BODY` 700, `LineWork`'s `begin` and `end` 100,
+      `LR_COUNT`, `LR_RAISE`, `LC_CALL`, `LC_HANDLER` 15, `LC_AFTER` 0, `LR_SELF`
+      24, the anonymous method's `ANON_BODY` 9; the raising line has time and the
+      call it was left from at least as much; `LR_SELF`'s total within
+      `LineRecurse`'s outermost total and over half of it).
+- [x] **Self and total** (`LineLevel_SelfAndTotal_StandAsTheirWork`, the same
+      run: self of `LW_THREE` / `LW_ONE` in 2.1..3.9; no line with a total
+      below its self; `LW_CALL`'s total over five times its self and at least
+      `LineCallee`'s total).
+- [x] **Win32 refused** (`LineLevel_On32Bit_IsRefusedWithItsReason`: the launch
+      raises naming 64-bit and 32-bit; routine level on the same program runs
+      to its end).
+- [x] **A routine without a frame that calls at once, an anonymous method**
+      (`FramelessRoutineThatCallsAtOnce_AndAnAnonymousMethod_AreTimed`, `-lines
+      5`, routine level: x64 `CallsAtOnce` 12 calls, `anonymous method at line
+      N` 9 calls) [x86, which has no entry on a call: `CallsAtOnce` untimed].
+- [x] **A stop inside the runtime** (`AStopInsideTheRuntime_ShowsTheProgramsFrames`,
+      `-spin 3000`: an address breakpoint on the runtime's clock stops with the
+      machine's `rip` on it [the control], while the call stack has no frame in
+      the runtime, frame 0 a line of the program; a later stop there shows
+      `Twice` under `RunSpin`).
+
+Through the MCP server (`TMcpTimingTests`):
+
+- [x] **`profile_annotate_source` of a session timed per line**
+      (`ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal`, x64,
+      `-lines 30`: the header says `level=line`, `self_ms`, `total_ms`;
+      `LW_ONE` 30 hits, `LW_LOOP_BODY` 210; `profile_status` has `level`
+      `line` and `lines`) [on the routine-level session of
+      `ProfileRun_Timing_TheTimingToolsAnswerFromTheSession` the same tool
+      answers that it holds time per routine only].
+- [x] **The fields** (`RefusedRequests_SayWhy_AndStartNothing` and
+      `ProfileRunAndWait_RefusedRequests_SayWhy`: `level` on a coverage
+      collection and an unknown level refused;
+      `ToolList_HasTheCoverageTools_TheProfileOption_AndTheWorkflow`: 17 135
+      characters of 17 400, instructions 2 187 of 2 200).
+
+Not proven here: line-level time on a package loaded at run time; a finally
+block run by the system unwinder (passes without time: reasoned, not
+measured); the breakpoint path's cost without a collection (measured with
+`BreakpointHitCost`, not a test).
 
 ## What the suite does NOT prove (2026-08-08)
 

@@ -599,10 +599,11 @@ percentage of.
 | `startPaused` | arm now, record from `profile_resume` on — see "Pause, resume, clear, snapshot" |
 | `exactCounts` | `true`: count the lines no cheap counting probe fits too (else they read `N+`), at a debug event per pass |
 | `acceptBreakpointBytesLeftBehind` | required (`true`) to collect in a process attached with `killOnDetach` false — see below |
+| `level` | timing only: `"routine"` (default) or `"line"` — see "Routine timing" |
 
-A field the plan names for a later increment (`level`) is refused by name, and
-so is an unknown one; `intervalMs` belongs to a sampling collection and is
-refused on a coverage one. A malformed scope entry is
+An unknown field is refused by name; `intervalMs` belongs to a sampling
+collection and is refused on a coverage one, `level` to a timing one. A
+malformed scope entry is
 refused naming every offender. A refused `profile` -- an `appendTo` that names
 no session and a `reference` that cannot be read included -- refuses the
 launch before a process exists, and nothing of it stays on disk.
@@ -1037,7 +1038,9 @@ thread and per call path the calls and the time.
 
 **Arming.** The same tools with `mode: "timing"`: `profile` on a launch or
 attach tool, `profile_start`, `profile_run`. It takes `include`, `exclude`,
-`name`, `startPaused` and `acceptBreakpointBytesLeftBehind` (required in a
+`name`, `startPaused`, `level` (`"line"`: time per source line as well,
+increment 15, 64-bit programs only -- a 32-bit one is refused at the launch with
+the reason) and `acceptBreakpointBytesLeftBehind` (required in a
 process attached with `killOnDetach` false: the entry and exit patches stay
 if the debugger dies); `appendTo`, `reference`, `exactCounts` and `intervalMs`
 are refused by name. The runtime is loaded at a stop: a launch or attach
@@ -1062,11 +1065,40 @@ past the routine's exit. The probes' own cost (about 55 ns per call on x64,
 | `profile_timings` | `id calls total_ms self_ms avg_us min_us max_us exc  routine`; `sort` total (default), self, calls, avg, max; `top` (30), `filter` |
 | `profile_tree` | `node depth calls total_ms self_ms  routine`: one root per thread (its total the sum of its children's), `nodeId` expands a node |
 | `profile_report` | the fifteen routines with the most self time, the runs, the threads and their calls, the database's path |
-| `profile_status` | JSON: `runtimeLoaded`, `runtime`, `arenaKB`, `loadMs`, `routinesTimed`, `routinesNotTimed`, `returnAddressReplaced` (x86), `sites` (`jump`, `callForm`, `refused`), `threads`, `enters`, `calls`, `exceptionLeaves`, `nodes`, `notRecorded` (`noThreadSlot`, `noNode`, `tooDeep`, `reentries`, `exitsWithoutFrame`), `ticksPerUs`, `modules`; `waiting` while the runtime waits for a stop |
+| `profile_status` | JSON: `runtimeLoaded`, `runtime`, `arenaKB`, `loadMs`, `routinesTimed`, `routinesNotTimed`, `returnAddressReplaced` (x86), `sites` (`jump`, `callForm`, `retargetedCall`, `refused`), `level`, `lines` at level line (`withSite`, `openedByEntry`, `passedAtExit`, `withoutEvent`, `passes`, `passesOutsideFrame`), `threads`, `enters`, `calls`, `exceptionLeaves`, `nodes`, `notRecorded` (`noThreadSlot`, `noNode`, `tooDeep`, `reentries`, `exitsWithoutFrame`), `ticksPerUs`, `modules`; `waiting` while the runtime waits for a stop |
+| `profile_annotate_source` | level line: the source with `line hits self_ms total_ms` beside each line; `routine` and `context` narrow it. A session timed per routine is refused, saying so |
 
-`profile_annotate_source` refuses a timing session (time per line is
-increment 15); a coverage or sampling query tool asked about one says which
+A coverage or sampling query tool asked about a timing session says which
 tools read it. `profile_run` answers `routinesTimed` and `calls`.
+
+**Time per line** (`level: "line"`). Every line of a timed routine that a
+cheap probe fits (a retargeted call, a jump, the call form) reports its pass to
+the runtime; the routine's `begin` is opened by its entry, its `end` passed at
+its exit. `hits`: passes (as coverage counts them: a `for` header counts its
+entry and every back edge). `self`: from the line's pass to the next line of
+the same activation of the routine, timed callees left out (untimed code, the
+RTL included, stays in it). `total`: the same with the callees, counted for the
+outermost activation of the line on a thread only, so a line that recurses into
+its own routine is not counted twice. A line no probe fits shows blank: its
+time is in the line before it. A pass of a line whose routine is not the
+thread's top frame (a `finally` block the system unwinder runs during an
+exception) counts as a pass with no time (`lines.passesOutsideFrame`). About
+17-33 ns per line pass on x64 (`TimingCost -run -line`), in the figures: a
+program made of short lines in hot loops runs tens of times slower (29x for
+`PrebuildIdx -verify`), so narrow the scope to the routines the routine level
+named.
+
+```text
+TimingSample.dpr  session=20261130-183137-TimingSample-instrumenting state=ready level=line
+   256         30       0.001       0.001  begin
+   257         30       0.001       0.001    Inc(GLineWork);                     // LINE:LW_COUNT
+   258         30       0.317       0.317    SpinWork(LINE_UNIT);                // LINE:LW_ONE
+   259         30       0.948       0.948    SpinWork(3 * LINE_UNIT);            // LINE:LW_THREE
+   260        240       0.005       0.005    for var I := 1 to LINE_LOOP do      // LINE:LW_LOOP
+   261        210       0.004       0.004      Inc(GLoopBody);                   // LINE:LW_LOOP_BODY
+   262         30       0.007       0.638    LineCallee;                         // LINE:LW_CALL
+   263         30       0.000       0.000  end;
+```
 
 ```text
 session=20261130-143321-TimingCost-instrumenting mode=Instrumenting state=ready routines=11 calls=737 duration=0.1 s
@@ -1081,10 +1113,12 @@ how: the program ended; 3.400 ticks per ns; threads 1, nodes 21 of 524288; dropp
     1       330       0.009       0.009       0.0       0.0       2.3     0  TimingSample.Leaf
 ```
 
-**What is not timed** (`routinesNotTimed`): a routine without a frame whose
-first instruction is followed by a call, a routine too short for two patches,
-on x64 a routine one of whose exits takes no patch, and the bodies of anonymous
-methods on x64. On x86 a routine whose exit takes no patch is timed through its
+**What is not timed** (`routinesNotTimed`): a routine too short for two
+patches, on x64 a routine one of whose exits takes no patch, and on x86 a
+routine without a frame whose first instruction is followed by a call and the
+bodies of anonymous methods. On x64 such a routine is entered through its first
+call, retargeted, and an anonymous method's body (known from `.pdata`) is timed
+as a routine named `<unit>.anonymous method at line N`. On x86 a routine whose exit takes no patch is timed through its
 return address (`returnAddressReplaced`): while the collection runs, the
 program's own stack traces and the debugger's call stack show the runtime's
 thunk in place of that routine's caller.
