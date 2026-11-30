@@ -26,11 +26,14 @@
 //
 // x86 only: an entry whose id carries TIMING_ID_REPLACE_RETURN replaces the
 // routine's return address with the thunk (ProfRtStubs.pas), and the thunk
-// (RtReturnThunk) closes the frame and gives the original address back.
+// (RtReturnThunk) closes the frame -- passing the routine's exit line first, at
+// line level -- and gives the original address back. While it does, the
+// thread's slot names that address (TIMING_IN_THUNK), so that a debugger that
+// stops the thread there shows the program where it is about to return.
 //
-// x64 only: an entry whose id carries TIMING_ID_ENTRY_ADJUSTED was reached from
-// the routine's first call, retargeted (a routine without a frame that calls
-// at once): the routine's own entry stack pointer is the site's plus the
+// An entry whose id carries TIMING_ID_ENTRY_ADJUSTED was reached from the
+// routine's first call, retargeted (a routine without a frame that calls at
+// once): the routine's own entry stack pointer is the site's plus the
 // routine's EntryAdjust.
 //
 // Line-level time (increment 15). A LINE event (RtLine) is reached from a site
@@ -77,6 +80,9 @@ type
     NoLineCloseAtExit: Boolean;
     /// <summary>A line event counts against the top frame whatever its routine.</summary>
     LineIgnoresRoutine: Boolean;
+    /// <summary>The thunk closes a frame without passing its routine's exit
+    /// line.</summary>
+    NoThunkExitLine: Boolean;
   end;
 
 var
@@ -124,7 +130,7 @@ function RtTicks: UInt64;
 implementation
 
 const
-  HASH_MULTIPLIER = Cardinal(2654435761);
+  HASH_MULTIPLIER = TIMING_HASH_MULTIPLIER;
 
 type
   PCardinalArray = ^TCardinalArray;
@@ -437,9 +443,10 @@ begin
     Inc(H.Reentries);
     Exit;
   end;
-  T.InRuntime := 1;
+  // Where the program stands, written before the guard says it can be read.
   T.SiteReturn := TrampRet;
   T.SiteSP := SiteSP;
+  T.InRuntime := TIMING_IN_EVENT;
   Result := T;
 end;
 
@@ -595,6 +602,21 @@ begin
   T.InRuntime := 0;
 end;
 
+// The line a routine whose return address was replaced passes as it returns
+// (its `end`, which has no site of its own): a pass, closed with the frame at
+// once, as an exit site's line is.
+procedure PassThunkExitLine(H: PTimingArenaHeader; T: PTimingThread; ThreadIndex: Cardinal; F: PTimingFrame;
+  Now: UInt64);
+begin
+  if RtSeamsForTests.NoThunkExitLine then
+    Exit;
+  var Info := RoutineInfoAt(H, F.Routine);
+  if (Info = nil) or (Info.ExitLine = 0) then
+    Exit;
+  CloseLine(H, F, Now, False);
+  OpenLine(H, T, ThreadIndex, F, Info.ExitLine, Now);
+end;
+
 function RtReturnThunk(ThunkSP: NativeUInt): NativeUInt;
 begin
   Result := 0;
@@ -621,14 +643,25 @@ begin
     Inc(H.LostReturns);
     Exit;
   end;
-  Result := NativeUInt(FrameAt(H, ThreadIndex, Cardinal(Found)).OriginalReturn);
+  var F := FrameAt(H, ThreadIndex, Cardinal(Found));
+  Result := NativeUInt(F.OriginalReturn);
+  // While the frames close, the slot says where the program stands: at its
+  // own return address, with the stack pointer the routine's ret left. A thread
+  // the debugger stops in here is shown there (TIMING_IN_THUNK).
   var Guarded := T.InRuntime;
-  T.InRuntime := 1;
+  var GuardedReturn := T.SiteReturn;
+  var GuardedSP := T.SiteSP;
+  T.SiteReturn := Result;
+  T.SiteSP := ThunkSP;
+  T.InRuntime := TIMING_IN_THUNK;
   var Now := RtTicks;
   while Integer(T.Depth) - 1 > Found do
     CloseTop(H, T, ThreadIndex, Now, True);
+  PassThunkExitLine(H, T, ThreadIndex, F, Now);
   CloseTop(H, T, ThreadIndex, Now, False);
   T.InRuntime := Guarded;
+  T.SiteReturn := GuardedReturn;
+  T.SiteSP := GuardedSP;
 end;
 
 function RtAttach(Arena: PTimingArenaHeader): Boolean;

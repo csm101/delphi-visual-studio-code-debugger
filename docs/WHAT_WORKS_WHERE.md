@@ -108,10 +108,12 @@ same holds for B: `dcc32` builds the identical sources.
 | Routine timing: an evaluation on a thread stopped inside the runtime; a detach with the runtime loaded | yes | yes | — | — |
 | Routine timing through the MCP server (`profile_timings`, `profile_tree`, `profile_report`) | yes | yes | — | — |
 | Routine timing of a package loaded at run time | — | — | — | — |
-| Routine timing of a routine without a frame that calls at once; of an anonymous method's body | yes | no\* | — | — |
-| Routine timing: a thread stopped inside the runtime shows the program's call stack | yes | no | — | — |
-| Line-level time (`level: "line"`): hits equal to the program's own, self and total in their ratio of work, exceptions, recursion | yes | no\* | — | — |
-| Line-level time through the MCP server (`profile_annotate_source`) | yes | no\* | — | — |
+| Routine timing of a routine without a frame that calls at once | yes | yes | — | — |
+| Routine timing of an anonymous method's body | yes | no\* | — | — |
+| Routine timing: a thread stopped inside the runtime shows the program's call stack | yes | yes | — | — |
+| Routine timing through the return thunk: call stack, step out, step over and the sampler show the program's frames | n/a | yes\* | — | — |
+| Line-level time (`level: "line"`): hits equal to the program's own, self and total in their ratio of work, exceptions, recursion | yes | yes\* | — | — |
+| Line-level time through the MCP server (`profile_annotate_source`) | yes | yes | — | — |
 | A detach while a step over runs (the trap flag taken back) | yes | yes | — | — |
 
 Notes on the starred cells:
@@ -152,12 +154,18 @@ Notes on the starred cells:
   32-bit module without a MAP leaves it unmeasured: nothing in TD32 proves its
   entry. On x64 `.pdata` does, and the body is listed under
   `(outside routines)`.
-* **Timing, x86 (owner decision 9: Win64 first).** Not built for x86 yet: an
-  entry on the first call of a routine without a frame, the timing of an
-  anonymous method's body (only a MAP names its entry), a thread stopped inside
-  the runtime shown as the program, and line-level time, which a 32-bit target
-  refuses at the launch with the reason
-  (`LineLevel_On32Bit_IsRefusedWithItsReason`).
+* **Timing, x86 (the Win32 remainder of owner decision 9).** An anonymous
+  method's body is not timed: only a MAP names its entry, and nothing in the
+  code proves it (the body is reached through the closure's interface method
+  table, data). A routine timed through the return thunk shows the runtime to
+  the program's own stack tracer while its frame lives; the debugger maps it
+  back (`X86_ACallStackThroughTheThunk_IsTheProgramsChain`,
+  `X86_StepsOutOfARoutineTimedThroughTheThunk_LandInItsCaller`,
+  `X86_TheSamplersWalkThroughTheThunk_IsTheProgramsFrames`,
+  `X86_SamplingAfterATimingCollection_WalksThroughTheThunk`). At line level the
+  lines of an `except` handler count passes without time (Delphi runs the
+  handler on the exception dispatcher's stack), and the `end` of a routine
+  timed through the thunk is passed by the thunk.
 * **Coverage against a reference, x86.** The arithmetic holds on both
   bitnesses (`Reference_TheTotalGrowsByExactlyTheLinesOfTheUnitNoProgramLinks`
   counts by source file). What differs is one line per unit: dcc32 gives a

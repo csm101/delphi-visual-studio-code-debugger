@@ -142,6 +142,9 @@ type
     NoNamesOfGoneModules: Boolean;
     /// <summary>A program counter in a trampoline is walked as it is.</summary>
     NoPcMapper: Boolean;
+    /// <summary>x86: a return address the timing runtime's thunk replaced is
+    /// walked as it is.</summary>
+    NoReturnMapper: Boolean;
   end;
 
   /// <summary>One sampling collection.</summary>
@@ -414,7 +417,8 @@ type
   public
     constructor Create(Gate: TSamplerGate; IntervalMs: Integer);
     destructor Destroy; override;
-    procedure Bind(Process: THandle; Is64: Boolean; const Read: TSampleReadProc; const PcMapper: TSamplePcMapper);
+    procedure Bind(Process: THandle; Is64: Boolean; const Read: TSampleReadProc; const PcMapper: TSamplePcMapper;
+      ReturnThunk: UInt64; const ReturnMapper: TSampleReturnMapper);
     procedure TickOnce;
     procedure ClearResults;
     procedure CloseThreadHandles;
@@ -680,9 +684,16 @@ begin
 end;
 
 procedure TSamplerCore.Bind(Process: THandle; Is64: Boolean; const Read: TSampleReadProc;
-  const PcMapper: TSamplePcMapper);
+  const PcMapper: TSamplePcMapper; ReturnThunk: UInt64; const ReturnMapper: TSampleReturnMapper);
 begin
   FTable := TSampleModuleTable.Create(Is64, Read);
+  // x86: frames a timing collection replaced the return address of (it may
+  // have ended while they were still on a stack) are walked to the program's
+  // caller, not into the runtime.
+  if not SamplingSeamsForTests.NoReturnMapper then begin
+    FTable.ReturnThunk := ReturnThunk;
+    FTable.ReturnMapper := ReturnMapper;
+  end;
   FSampler := TStackSampler.Create(Process, Is64, FTable);
   if not SamplingSeamsForTests.NoPcMapper then
     FSampler.PcMapper := PcMapper;
@@ -1343,7 +1354,10 @@ begin
     begin
       Result := Engine.ReadProgramBytesAnyThread(VA, Buf, Size);
     end;
-  Core.Bind(Walks.SampleProcessHandle, Walks.SampleTargetIs64Bit, Read, Walks.SamplePcMapper);
+  var ReturnMapper: TSampleReturnMapper;
+  var ReturnThunk := Walks.SampleReturnThunk(ReturnMapper);
+  Core.Bind(Walks.SampleProcessHandle, Walks.SampleTargetIs64Bit, Read, Walks.SamplePcMapper, ReturnThunk,
+    ReturnMapper);
   for var Module in FEnv.Modules() do
     AddMapping(Module);
   FThread := TSamplerThread.Create(Core);

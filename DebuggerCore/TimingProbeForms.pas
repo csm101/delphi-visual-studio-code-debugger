@@ -34,17 +34,18 @@
 // the exit and returns where the routine would have (ReplaceReturnAddress).
 // Which routines take that is the caller's choice (TTimingSiteOptions).
 //
-// x64: a routine without a frame that calls at once (`sub rsp, N; call ...`)
-// has no five bytes before its first call. Its entry site is that call,
-// RETARGETED (the counting form: the call stays a call, its target the
-// trampoline, which jumps on to the callee): entry
+// A routine without a frame that calls at once (`sub rsp, N; call ...` on x64;
+// on x86 often the call itself, or `push ebx; mov ebx, eax; call ...`) has no
+// five bytes before its first call. Its entry site is that call, RETARGETED
+// (the counting form: the call stays a call, its target the trampoline, which
+// jumps on to the callee): entry
 //
 //   T:  push id | call [enter] | jmp callee
 //
-// The pushes and the `sub rsp` before it are counted, so the runtime knows the
+// The pushes and the `sub` before it are counted, so the runtime knows the
 // routine's stack pointer at entry (EntryAdjust).
 //
-// Line-level time (increment 15, x64): a LINE site on every confirmed line
+// Line-level time (increment 15; x86 after it): a LINE site on every confirmed line
 // record of a timed routine that a cheap counting form fits (a retargeted
 // call, a jump, the call form: CountingProbeForms.ChooseCountingForm), the
 // payload calling the runtime's line stub:
@@ -54,7 +55,9 @@
 //
 // The records inside the entry span (the routine's `begin`) take no site: the
 // entry opens them. A record inside an exit span (its `end`) is that exit's:
-// the exit records its pass. A line no form fits, or whose site would overlap
+// the exit records its pass. In a routine whose return address is replaced
+// (x86) no exit span is planted; the record its rets lie in, when no form fits
+// it, is passed by the thunk. A line no form fits, or whose site would overlap
 // a timing span, has no event: its time goes to the line before it.
 //
 // No engine, no process, no store: pure functions over an analysis.
@@ -99,7 +102,7 @@ type
   /// <summary>One site of a timed routine.</summary>
   TTimingSitePlan = record
     /// <summary><c>cfJump</c>, <c>cfCallForm</c> (x64), <c>cfRetargetedCall</c>
-    /// (an x64 entry on the routine's first call), or <c>cfNone</c>.</summary>
+    /// (an entry on the routine's first call), or <c>cfNone</c>.</summary>
     Form: TCountingForm;
     /// <summary>Where the patch goes, module-relative.</summary>
     SiteRva: Cardinal;
@@ -137,8 +140,8 @@ type
   TTimingSiteOptions = record
     /// <summary>The call form, 64-bit code only.</summary>
     AllowCallForm: Boolean;
-    /// <summary>x64: an entry on the routine's first call, retargeted, when no
-    /// five bytes come before it.</summary>
+    /// <summary>An entry on the routine's first call, retargeted, when no five
+    /// bytes come before it.</summary>
     AllowRetargetedEntry: Boolean;
     /// <summary>Line sites (line-level time): the plan's <c>Lines</c>, its
     /// entry lines and the lines of its exits.</summary>
@@ -190,6 +193,12 @@ type
     /// <summary>Line sites asked for: confirmed records with no event at all
     /// (no form fits, or the site would overlap a timing span).</summary>
     LinesWithoutSite: Integer;
+    /// <summary>Line sites asked for, x86, the return address replaced: the
+    /// record every <c>ret</c> of the routine lies in (its <c>end</c>) has no
+    /// site, and the thunk passes it as the routine returns.</summary>
+    HasThunkExitLine: Boolean;
+    /// <summary>See <c>HasThunkExitLine</c>.</summary>
+    ThunkExitLineRva: Cardinal;
     /// <summary>Indexes into the code map's line records of the routine's
     /// records (for a function only <c>.pdata</c> knows, the only way to its
     /// lines).</summary>
@@ -377,7 +386,7 @@ class function TTimingSiteOptions.ForBitness(Is64: Boolean): TTimingSiteOptions;
 begin
   Result := Default(TTimingSiteOptions);
   Result.AllowCallForm := Is64;
-  Result.AllowRetargetedEntry := Is64;
+  Result.AllowRetargetedEntry := True;
   Result.AllowReturnReplacement := not Is64;
 end;
 
@@ -529,7 +538,77 @@ begin
   Result := Destination <> REG_RSP;
 end;
 
-// x64: the routine's first call as its entry site, retargeted, when what comes
+// x86: what an instruction in front of a routine's first call does to the
+// stack pointer, read from its bytes: `push r32` and `push imm` 4, `sub esp,
+// imm` the immediate, `add esp, -imm` its negation; nothing for an instruction
+// that cannot write esp -- `mov` between registers or from memory into another
+// register than esp, a store to memory, an 8-bit `mov`, `mov r32, imm` into
+// another register, and `xor` / `sub` / `add` / `and` / `or` / `test` / `cmp`
+// between two registers whose destination is not esp. False for anything else:
+// the entry's stack pointer could not be told.
+function StackMoveOf32(const Code: TBytes; Offset, Count: Integer; out Moved: Cardinal): Boolean;
+const
+  REG_ESP = 4;
+  MOD_REGISTER = 3;
+begin
+  Moved := 0;
+  var B0 := Code[Offset];
+  if (Count = 1) and (B0 in [$50..$57]) then begin
+    Moved := 4;
+    Exit(True);
+  end;
+  if ((Count = 2) and (B0 = $6A)) or ((Count = 5) and (B0 = $68)) then begin
+    Moved := 4;
+    Exit(True);
+  end;
+  if (Count = 2) and (B0 in [$B0..$B7]) then
+    Exit(True);
+  if (Count = 5) and (B0 in [$B8..$BF]) then
+    Exit(B0 - $B8 <> REG_ESP);
+  if Count < 2 then
+    Exit(False);
+  var ModRM := Code[Offset + 1];
+  var ModField := ModRM shr 6;
+  var RegField := (ModRM shr 3) and 7;
+  var RmField := ModRM and 7;
+  // sub esp, imm8 / imm32; add esp, negative imm8 / imm32.
+  if (B0 in [$83, $81]) and (ModField = MOD_REGISTER) and (RmField = REG_ESP) then begin
+    var Immediate: Integer;
+    if (B0 = $83) and (Count = 3) then
+      Immediate := ShortInt(Code[Offset + 2])
+    else if (B0 = $81) and (Count = 6) then
+      Move(Code[Offset + 2], Immediate, 4)
+    else
+      Exit(False);
+    if (RegField = 5) and (Immediate > 0) then
+      Moved := Cardinal(Immediate)
+    else if (RegField = 0) and (Immediate < 0) and (Immediate > Low(Integer)) then
+      Moved := Cardinal(-Immediate)
+    else
+      Exit(False);
+    Exit(True);
+  end;
+  // 8-bit moves never write esp; neither does a store to memory.
+  if B0 in [$88, $8A] then
+    Exit(True);
+  if (B0 = $89) and (ModField <> MOD_REGISTER) then
+    Exit(True);
+  if B0 = $8B then
+    Exit(RegField <> REG_ESP);
+  // Register-to-register forms: the destination is ModRM.rm for the "r/m, r"
+  // opcodes, ModRM.reg for the "r, r/m" ones; test and cmp write none.
+  if ModField <> MOD_REGISTER then
+    Exit(False);
+  if B0 in [$85, $39, $3B] then
+    Exit(True);
+  if B0 in [$89, $31, $29, $01, $21, $09] then
+    Exit(RmField <> REG_ESP);
+  if B0 in [$33, $2B, $03, $23, $0B] then
+    Exit(RegField <> REG_ESP);
+  Result := False;
+end;
+
+// The routine's first call as its entry site, retargeted, when what comes
 // before it moves the stack pointer by an amount its bytes say (a routine
 // without a frame that calls at once). The call runs once per entry: nothing
 // in front of it is a branch, and nothing but the entry reaches it.
@@ -537,8 +616,9 @@ function ChooseRetargetedEntry(Mode: TDisasmMachineMode; const Analysis: TRoutin
   const Code: TBytes): TTimingSitePlan;
 begin
   Result := NoSite(tsrTooShort);
-  if Mode <> dmmLong64 then
-    Exit;
+  var PointerBytes: Cardinal := 4;
+  if Mode = dmmLong64 then
+    PointerBytes := 8;
   var Adjust: Cardinal := 0;
   var Rva := Analysis.StartRva;
   while Rva < Analysis.EndRva do begin
@@ -556,11 +636,18 @@ begin
       Result.SiteRva := Rva;
       Result.SpanLength := Step;
       // The pushes, the sub, and the return address the call pushes.
-      Result.EntryAdjust := Adjust + 8;
+      Result.EntryAdjust := Adjust + PointerBytes;
       Exit;
     end;
     var Moved: Cardinal;
-    if (Analysis.KindAt(Rva) <> rikOther) or not StackMoveOf(Code, Offset, Step, Moved) then
+    var Known := False;
+    if Analysis.KindAt(Rva) = rikOther then begin
+      if Mode = dmmLong64 then
+        Known := StackMoveOf(Code, Offset, Step, Moved)
+      else
+        Known := StackMoveOf32(Code, Offset, Step, Moved);
+    end;
+    if not Known then
       Exit;
     Inc(Adjust, Moved);
     Inc(Rva, Cardinal(Step));
@@ -628,11 +715,15 @@ begin
   Result := (UInt64(SiteA) < UInt64(SiteB) + UInt64(SpanB)) and (UInt64(SiteB) < UInt64(SiteA) + UInt64(SpanA));
 end;
 
-// Whether a span meets the entry span or an exit span of a timed routine.
+// Whether a span meets the entry span or an exit span of a timed routine (the
+// exit spans only when they are planted: not for a routine whose return
+// address is replaced).
 function MeetsATimingSpan(const Plan: TTimingRoutinePlan; Site: Cardinal; Span: Integer): Boolean;
 begin
   if SpansMeet(Site, Span, Plan.Entry.SiteRva, Plan.Entry.SpanLength) then
     Exit(True);
+  if Plan.ReplaceReturnAddress then
+    Exit(False);
   for var Item in Plan.Exits do
     if (Item.Form <> cfNone) and SpansMeet(Site, Span, Item.SiteRva, Item.SpanLength) then
       Exit(True);
@@ -640,9 +731,12 @@ begin
 end;
 
 // A record inside an exit span (the routine's `end`): that exit records its
-// pass. True when the record is in one.
+// pass. True when the record is in one. Never for a routine whose return
+// address is replaced: its exit sites are not planted.
 function TakenByAnExit(var Plan: TTimingRoutinePlan; Rva: Cardinal): Boolean;
 begin
+  if Plan.ReplaceReturnAddress then
+    Exit(False);
   for var K := 0 to High(Plan.Exits) do begin
     var Item := Plan.Exits[K];
     if (Item.Form = cfNone) or (Rva < Item.SiteRva) or (Rva > Item.ReturnRva) then
@@ -691,6 +785,51 @@ begin
     Item.SpanLength := Choice.SpanLength;
     Plan.Lines := Plan.Lines + [Item];
   end;
+end;
+
+// x86, a routine whose return address is replaced: the record its returns
+// pass last (its `end`), when every `ret` that leaves it lies in one record
+// after the entry span and that record took no site. The thunk passes it as
+// the routine returns, as an exit site passes the line inside its span.
+procedure ChooseThunkExitLine(const Analysis: TRoutineAnalysis; var Plan: TTimingRoutinePlan);
+
+  // The last confirmed record at or before Rva; -1 when none follows the
+  // entry span.
+  function RecordHolding(Rva: Cardinal): Int64;
+  begin
+    Result := -1;
+    var EntryEnd := UInt64(Plan.Entry.SiteRva) + UInt64(Plan.Entry.SpanLength);
+    for var Line in Analysis.Lines do
+      if (Line.Verdict = lvConfirmed) and (UInt64(Line.Rva) >= EntryEnd) and (Line.Rva <= Rva) and
+         (Line.Rva > Result) then
+        Result := Line.Rva;
+  end;
+
+  function HasASite(Rva: Cardinal): Boolean;
+  begin
+    for var Item in Plan.Lines do
+      if Item.LineRva = Rva then
+        Exit(True);
+    Result := False;
+  end;
+
+begin
+  var Chosen: Int64 := -1;
+  for var Item in Analysis.Exits do begin
+    if (Item.Role <> rerRoutineExit) or (Item.Kind <> rekReturn) then
+      Continue;
+    var Holding := RecordHolding(Item.Rva);
+    if (Holding < 0) or ((Chosen >= 0) and (Holding <> Chosen)) then
+      Exit;
+    Chosen := Holding;
+  end;
+  if (Chosen < 0) or HasASite(Cardinal(Chosen)) then
+    Exit;
+  Plan.HasThunkExitLine := True;
+  Plan.ThunkExitLineRva := Cardinal(Chosen);
+  // It has an event after all: the thunk's.
+  if Plan.LinesWithoutSite > 0 then
+    Dec(Plan.LinesWithoutSite);
 end;
 
 function ChooseTimingSites(Mode: TDisasmMachineMode; const Analysis: TRoutineAnalysis; const Code: TBytes;
@@ -752,6 +891,10 @@ begin
     Result.ReplaceReturnAddress := True;
     Result.Timed  := True;
     Result.Reason := tsrChosen;
+    if Options.LineSites then begin
+      ChooseLineSites(Mode, Analysis, Code, CodeAddress, Result);
+      ChooseThunkExitLine(Analysis, Result);
+    end;
     Exit;
   end;
   // A routine with no exit at all (it ends in a call that never returns) is

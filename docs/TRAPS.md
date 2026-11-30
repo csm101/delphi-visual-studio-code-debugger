@@ -1477,7 +1477,24 @@ absurdly.
   whole map rebuild it when better debug information has arrived, freeing the
   one in hand; indexes into it then belong to another map. Reading it after
   them raised `ERangeError` in two of six filtered runs. Ask `TryGetCodeMap`
-  again and compare the object, or keep RVAs, not indexes.
+  again and compare `Serial` (read BEFORE the call), or keep RVAs, not
+  indexes. Never compare the object: the rebuilt map can sit at the freed one's
+  address. `TimingProfiler.PlanModule` did, and kept raising `ERangeError` at
+  its first read of the map now and then for a month -- a load-sensitive
+  `DetachWithTheRuntimeLoaded`, a `TimingCost -run` series ending without a
+  figure -- until `RUNTESTS_TRACE_CHECKS=1` named the line.
+- **A caller's frame is named by its call's line; a frame that STANDS at a
+  return address, by the line that follows.** When the call is the whole line
+  (`ThunkTwice;`), the return address is the first instruction of the next
+  line: `ThunkSpin` as ThunkTwice's caller reads line N, while a thread stopped
+  in the x86 return thunk (frame 0 mapped to that return address) reads N + 1.
+  A test that compared both with N failed on a right answer (one run).
+- **A DevTools probe copied out of the repository times nothing.** It finds the
+  timing runtime by walking up to `ProfilerRuntime\` and Zydis beside itself:
+  the `HEAD` copy of `TimingCost.exe` kept in `__ClaudeTools` loaded the
+  runtime (through `DELPHI_PROFRT_DIR`) and reported "routines timed 0" until
+  `Zydis.dll` was put beside it. Check "routines timed" before reading a
+  before/after figure.
 - **A launch terminated before its first debug event leaves its events to the
   next session on the thread.** Debug events belong to the thread that created
   the process, and every session of the runner is on the same one: a test that

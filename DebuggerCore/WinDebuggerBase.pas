@@ -24,6 +24,7 @@ uses
   CountingPatches,     // TCountingPatchTable: their sites and trampolines
   TimingProbeForms,    // ITimingPatchTarget: the entry and exit sites of timed routines
   TimingArena,         // the arena the timing runtime and the engine share
+  TimingShadow,        // x86: the program's return address of a frame the runtime's thunk replaced
   SampleWalk,          // IStackSampleTarget: what a stack sampler needs from the engine
   SamplingSupport;     // ISamplingSupport: what a sampler on a thread of its own needs besides
 
@@ -1044,6 +1045,19 @@ type
     // anywhere else.
     function  MapOutOfTrampoline(var Pc, Sp: UInt64): Boolean;
     function  MapOutOfTimingRuntime(TH: THandle; var Buf: TContext): Boolean;
+    // The timing runtime (TimingProfiler.pas) as the x86 walk needs it: whether
+    // an address lies in its module, its return thunk (0: none, and always on
+    // x64), and a reader of its arena that any thread may call.
+    function  InTimingRuntime(VA: UInt64): Boolean;
+    function  TimingReturnThunk: UInt64;
+    function  TimingArenaReader: TTimingArenaRead;
+    // x86: a step that reaches the timing runtime goes on through it.
+    function  StepOnThroughTimingRuntime(const Ev: TDebugEvent): Boolean;
+  protected
+    // True: a step is judged inside the timing runtime, as it was before
+    // StepOnThroughTimingRuntime (a negative control of the tests; never set
+    // in production).
+    FStepJudgedInTimingRuntime: Boolean;
     // The user's view of a thread that stands in a trampoline: program
     // counter, stack pointer and (inside a payload) flags as the program's.
     procedure ShowProgramState(var Regs: TRegisterSnapshot);
@@ -1685,6 +1699,11 @@ type
     /// <summary>IStackSampleTarget: maps a sampled program counter and stack
     /// pointer out of a trampoline (MapOutOfTrampoline). Any thread.</summary>
     function  SamplePcMapper: TSamplePcMapper;
+    /// <summary>IStackSampleTarget: x86, the timing runtime's return thunk and
+    /// the mapper of a slot that holds it to the program's return address
+    /// (TimingShadow.TimingReplacedReturn). 0 and nil without the
+    /// runtime.</summary>
+    function  SampleReturnThunk(out Mapper: TSampleReturnMapper): UInt64;
     /// <summary>IStackSampleTarget: the engine's own walk (WalkRawFrames) of a
     /// thread that is not running, as raw addresses with the origin of each
     /// frame: the oracle of the sampling walkers.</summary>
@@ -5036,6 +5055,58 @@ begin
     {$IFDEF WDB_RESTORE_Q}{$Q+}{$UNDEF WDB_RESTORE_Q}{$ENDIF}
     Exit(True);
   end;
+end;
+
+function TWinDebugger.InTimingRuntime(VA: UInt64): Boolean;
+begin
+  Result := False;
+  if not FTimingRuntime.Loaded then
+    Exit;
+  var Base, Size: UInt64;
+  Result := ModuleRangeFor(FTimingRuntime.ModuleBase, Base, Size) and (VA >= Base) and (VA - Base < Size);
+end;
+
+function TWinDebugger.TimingReturnThunk: UInt64;
+begin
+  Result := 0;
+  if FTimingRuntime.Loaded then
+    Result := FTimingRuntime.ReturnThunk;
+end;
+
+function TWinDebugger.TimingArenaReader: TTimingArenaRead;
+begin
+  Result :=
+    function(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+    begin
+      Result := ReadTimingArena(Offset, Buf, Size);
+    end;
+end;
+
+// x86: a step that reaches the timing runtime -- the return thunk, where the
+// `ret` of a routine whose return address was replaced lands, or a stub a
+// timing trampoline calls -- keeps stepping until it is back in the program.
+// The thunk returns to the program's own return address, and the step is judged
+// there, as it is without the runtime: decided inside the runtime, a step over
+// a routine's last line stopped in the thunk, and the pivot of a step into
+// sourceless code planted its breakpoint at the wrong caller (the thunk's own
+// return slot holds nothing yet when it is entered). Only for the steps judged
+// by single steps; x64, which has no thunk, keeps its behaviour.
+function TWinDebugger.StepOnThroughTimingRuntime(const Ev: TDebugEvent): Boolean;
+begin
+  Result := False;
+  if (TimingReturnThunk = 0) or FStepJudgedInTimingRuntime then
+    Exit;
+  var JudgedBySingleSteps := (FStepMode = smInto) or
+    ((FStepMode = smOver) and (FStepOverVA = 0) and (FStepResumeVA = 0));
+  if not JudgedBySingleSteps then
+    Exit;
+  if (FStepTid <> 0) and (Ev.dwThreadId <> FStepTid) then
+    Exit;
+  if not InTimingRuntime(UInt64(Ev.Exception.ExceptionRecord.ExceptionAddress)) then
+    Exit;
+  SetTrapFlag(Ev.dwThreadId, True);
+  ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+  Result := True;
 end;
 
 function TWinDebugger.SetThreadTrapFlag(TID: DWORD; Enable: Boolean): Boolean;
@@ -8879,6 +8950,8 @@ begin
   // so its re-arm single step lands in there too, and the first address of
   // the program it reaches is judged like the plain engine's landing.
   if StepOnThroughTrampoline(Ev) then
+    Exit;
+  if StepOnThroughTimingRuntime(Ev) then
     Exit;
 
   // Instruction granularity. This trap IS the completed instruction --
@@ -13680,6 +13753,29 @@ begin
     function(var Pc, Sp: UInt64): Boolean
     begin
       Result := MapOutOfTrampoline(Pc, Sp);
+    end;
+end;
+
+// x86: called by the sampler on its own thread, under its table's lock; reads
+// the arena from there (ReadProcessMemory) and never raises.
+function TWinDebugger.SampleReturnThunk(out Mapper: TSampleReturnMapper): UInt64;
+begin
+  Mapper := nil;
+  Result := TimingReturnThunk;
+  if Result = 0 then
+    Exit;
+  var Read := TimingArenaReader;
+  Mapper :=
+    function(ThreadId: Cardinal; SlotVA: UInt64; var ReturnAddress: UInt64): Boolean
+    begin
+      try
+        var Original: UInt64;
+        Result := TimingReplacedReturn(Read, ThreadId, SlotVA, Original);
+        if Result then
+          ReturnAddress := Original;
+      except
+        Result := False;
+      end;
     end;
 end;
 

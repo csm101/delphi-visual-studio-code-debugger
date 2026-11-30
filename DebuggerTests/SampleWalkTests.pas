@@ -70,6 +70,11 @@ type
     [Test] procedure X86_SlotThatHoldsNoReturnAddress_IsNotBelieved;
     [Test] procedure X86_PathsThatDoNotGoStraightToARet;
     [Test] procedure X86_LinkOutsideEveryModule_BreaksTheChain;
+    // A routine without a frame and its framed caller whose return addresses
+    // the timing runtime replaced with its thunk: the walk asks the mapper for
+    // the program's and is the program's chain. Controls: without the rule,
+    // and for a stack whose thread is not known, it is not.
+    [Test] procedure X86_AReturnAddressTheTimingThunkReplaced_IsWalkedToTheProgramsCaller;
 
     // --- 3. live: stops ---
     [Test] procedure Stops_EveryThreadAtEveryStop_X64AgreesWithStackWalk64_X86NamesTheSameChains;
@@ -279,6 +284,7 @@ begin
   Result.Data    := @Data[0];
   Result.Size    := Length(Data);
   Result.LimitVA := Base + UInt64(Length(Data));
+  Result.ThreadId := 0;
   if CopyBytes >= 0 then
     Result.Size := CopyBytes;
 end;
@@ -1419,6 +1425,77 @@ begin
     ExpectWalk(Self, 'a return address in no module', Image, Stack,
       RegistersAt(Image.VA(E_IND + 3), Stack.Base, Stack.SlotVA(2)),
       [Image.VA(E_IND + 3)], sweBrokenChain, [swrLinkValidation]);
+  finally
+    Stack.Free;
+    Image.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TSampleWalkTests.X86_AReturnAddressTheTimingThunkReplaced_IsWalkedToTheProgramsCaller;
+// FL (no frame) is stopped on its nop; its return address, and A's, are the
+// thunk's: an address in the image that follows no call. The runtime saved the
+// program's (the mapper stands for TimingShadow.TimingReplacedReturn).
+const
+  THUNK_RVA = $2F00;
+  WALKING_THREAD = 77;
+begin
+  var Image := MakeX86Image;
+  var Stack := MakeX86Stack(Image);
+  try
+    var Thunk := Image.VA(THUNK_RVA);
+    Stack.Put(0, $11111111);
+    Stack.Put(1, $22222222);
+    Stack.Put(2, Thunk);
+    Stack.Put(S_A_FRAME + 1, Thunk);
+    var FlSlot := Stack.SlotVA(2);
+    var ASlot := Stack.SlotVA(S_A_FRAME + 1);
+    var FlReturn := Image.VA(E_A_FL);
+    var AReturn := Image.VA(E_MAIN_R);
+    var Mapper: TSampleReturnMapper :=
+      function(ThreadId: Cardinal; SlotVA: UInt64; var ReturnAddress: UInt64): Boolean
+      begin
+        Result := ThreadId = WALKING_THREAD;
+        if not Result then
+          Exit;
+        if SlotVA = FlSlot then
+          ReturnAddress := FlReturn
+        else if SlotVA = ASlot then
+          ReturnAddress := AReturn
+        else
+          Result := False;
+      end;
+    var Regs := RegistersAt(Image.VA(E_FL + 2), Stack.Base, Stack.SlotVA(S_A_FRAME));
+    var Expected: TArray<UInt64> := [Image.VA(E_FL + 2), FlReturn, AReturn];
+
+    // Rules, and the thread the stack is said to belong to.
+    var Walk :=
+      function(Rules: TSampleWalkRules; ThreadId: Cardinal; out Mapped: Int64): TArray<UInt64>
+      begin
+        var Table := Image.NewTable(Rules);
+        try
+          Table.ReturnThunk := Thunk;
+          Table.ReturnMapper := Mapper;
+          var View := Stack.View;
+          View.ThreadId := ThreadId;
+          var Outcome: TSampleWalk;
+          Result := Table.WalkToArray(Regs, View, Outcome, 32);
+          Mapped := Table.Stats.ThunksMapped;
+        finally
+          Table.Free;
+        end;
+      end;
+
+    var Mapped: Int64;
+    var Frames := Walk(ALL_RULES, WALKING_THREAD, Mapped);
+    Check(SameFrames(Frames, Expected), Format('walked %s, expected %s', [FramesText(Frames), FramesText(Expected)]));
+    Check(Mapped = 2, Format('%d slot(s) mapped, expected FL''s and A''s', [Mapped]));
+    Frames := Walk(ALL_RULES - [swrReturnThunk], WALKING_THREAD, Mapped);
+    Check(not SameFrames(Frames, Expected), 'negative control: without the rule the walk is still ' +
+      FramesText(Frames));
+    Frames := Walk(ALL_RULES, 0, Mapped);
+    Check((not SameFrames(Frames, Expected)) and (Mapped = 0), 'control: a stack of no known thread was mapped: ' +
+      FramesText(Frames));
   finally
     Stack.Free;
     Image.Free;

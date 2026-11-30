@@ -72,6 +72,16 @@ type
   /// thread safe (ICountingPatchTarget.MapPatchedAddress is).</summary>
   TSamplePcMapper = reference to function(var Pc, Sp: UInt64): Boolean;
 
+  /// <summary>x86: maps a return address an x86 walk read from a stack slot
+  /// when it is the timing runtime's return thunk
+  /// (TSampleModuleTable.ReturnThunk): the program's own return address, which
+  /// the runtime saved in the thread's shadow stack (TimingShadow.pas). False,
+  /// and ReturnAddress unchanged, when it does not know one. Called under the
+  /// table's lock, on the walking thread; it must not call the table and must
+  /// not raise.</summary>
+  TSampleReturnMapper = reference to function(ThreadId: Cardinal; SlotVA: UInt64;
+    var ReturnAddress: UInt64): Boolean;
+
   /// <summary>One module mapped in the target.</summary>
   TSampleModuleInfo = record
     /// <summary>Address the image is mapped at.</summary>
@@ -114,6 +124,13 @@ type
     /// is walked from the program's address (CountingPatches.pas). Callable
     /// from any thread.</summary>
     function SamplePcMapper: TSamplePcMapper;
+    /// <summary>x86: the address of the timing runtime's return thunk, 0 when
+    /// the runtime is not in the program (and always on x64), and what a
+    /// sampler created for this target assigns to its table's
+    /// <c>ReturnMapper</c>: a frame whose return address the runtime replaced
+    /// is walked to the program's caller. The mapper is callable from any
+    /// thread.</summary>
+    function SampleReturnThunk(out Mapper: TSampleReturnMapper): UInt64;
     /// <summary>The engine's own walk of a thread that is not running (the
     /// process stopped, or the thread suspended by the caller), as raw
     /// addresses. Origins names, frame by frame, the mechanism that produced
@@ -151,6 +168,9 @@ type
     /// <summary>The thread's stack base (its highest address, exclusive);
     /// 0 when not known.</summary>
     LimitVA: UInt64;
+    /// <summary>The thread whose stack it is; 0 when not known (the table's
+    /// ReturnMapper is then never asked).</summary>
+    ThreadId: Cardinal;
   end;
 
   /// <summary>Why a walk ended.</summary>
@@ -284,7 +304,10 @@ type
     swrCalleePop,
     /// <summary>x86: a return address taken from a saved-EBP link must be
     /// executable code of a known module.</summary>
-    swrLinkValidation);
+    swrLinkValidation,
+    /// <summary>x86: a return address that is the timing runtime's return
+    /// thunk is mapped to the program's (ReturnThunk, ReturnMapper).</summary>
+    swrReturnThunk);
 
   TSampleWalkRules = set of TSampleWalkRule;
 
@@ -315,6 +338,9 @@ type
     CodePathsFollowed: Int64;
     /// <summary>x86 code paths that could not be followed to a `ret`.</summary>
     CodePathsUndecided: Int64;
+    /// <summary>x86 return addresses read as the timing runtime's thunk and
+    /// mapped to the program's (ReturnMapper).</summary>
+    ThunksMapped: Int64;
   end;
 
   /// <summary>What the unwind information of a module looks like; see
@@ -451,6 +477,8 @@ type
     FStats:      TSampleWalkStats;
     FDeepest:    NativeUInt;
     FReturnCheck: TSampleReturnCheck;
+    FReturnThunk: UInt64;
+    FReturnMapper: TSampleReturnMapper;
     // Where the walk in progress writes its frames with their registers; nil
     // for a walk that only wants addresses. Set and cleared under the lock.
     FDetail:     PSampleFrame;
@@ -496,6 +524,7 @@ type
     function StepByCode(const Plan: TSampleModule.TReturnPlan; var Frame: TX86Frame;
       const Stack: TSampleStack; out FrameForm: Boolean): Boolean;
     function StepByChain(var Frame: TX86Frame; const Stack: TSampleStack; out Ending: TSampleWalkEnd): Boolean;
+    procedure MapThunkSlot(const Stack: TSampleStack; SlotVA: Cardinal; var ReturnAddress: Cardinal);
     function Walk32(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PUInt64;
       MaxFrames: Integer): TSampleWalk;
   public
@@ -560,6 +589,13 @@ type
     /// A refusal sends the frame to its next candidate slot, then to its
     /// saved-EBP link.</summary>
     property ReturnAddressCheck: TSampleReturnCheck read FReturnCheck write FReturnCheck;
+    /// <summary>x86: the address of the timing runtime's return thunk; 0 (the
+    /// default) when the runtime is not in the target. A return address an
+    /// x86 walk reads from a slot or a saved-EBP link that equals it is mapped
+    /// through ReturnMapper before anything else judges it.</summary>
+    property ReturnThunk: UInt64 read FReturnThunk write FReturnThunk;
+    /// <summary>x86: see TSampleReturnMapper and ReturnThunk.</summary>
+    property ReturnMapper: TSampleReturnMapper read FReturnMapper write FReturnMapper;
     /// <summary>The rules in force; every rule by default.</summary>
     property Rules: TSampleWalkRules read FRules write FRules;
     /// <summary>Counters since creation.</summary>
@@ -2312,6 +2348,8 @@ function TSampleModuleTable.StepByCode(const Plan: TSampleModule.TReturnPlan; va
     var ReturnAddress: Cardinal;
     if (not ReadStack32(Stack, SlotVA, ReturnAddress)) or (ReturnAddress = 0) then
       Exit(False);
+    if (FReturnThunk <> 0) and (ReturnAddress = FReturnThunk) then
+      MapThunkSlot(Stack, SlotVA, ReturnAddress);
     if (swrSlotValidation in FRules) and
        not (IsExecutableLocked(ReturnAddress) and CallEndsAt(ReturnAddress)) then
       Exit(False);
@@ -2374,6 +2412,8 @@ begin
     Ending := sweBottom;
     Exit(False);
   end;
+  if (FReturnThunk <> 0) and (ReturnAddress = FReturnThunk) then
+    MapThunkSlot(Stack, Fp + 4, ReturnAddress);
   if (swrLinkValidation in FRules) and not IsExecutableLocked(ReturnAddress) then
     Exit(False);
   Frame.Pc  := ReturnAddress;
@@ -2383,6 +2423,22 @@ begin
   Frame.Ebp := NextFp;
   Frame.EbpKnown := True;
   Result := True;
+end;
+
+// x86: a slot that holds the timing runtime's return thunk stands for the
+// program's return address, which the runtime saved when it replaced it: the
+// walk goes on to the program's caller, never into the runtime. A slot the
+// mapper knows nothing of keeps the thunk, and the checks that follow judge
+// it as they judge any address.
+procedure TSampleModuleTable.MapThunkSlot(const Stack: TSampleStack; SlotVA: Cardinal; var ReturnAddress: Cardinal);
+begin
+  if (not (swrReturnThunk in FRules)) or (not Assigned(FReturnMapper)) or (Stack.ThreadId = 0) then
+    Exit;
+  var Mapped: UInt64 := ReturnAddress;
+  if (not FReturnMapper(Stack.ThreadId, SlotVA, Mapped)) or (Mapped = 0) or (Mapped > $FFFFFFFF) then
+    Exit;
+  ReturnAddress := Cardinal(Mapped);
+  Inc(FStats.ThunksMapped);
 end;
 
 function TSampleModuleTable.Walk32(const Regs: TSampleRegisters; const Stack: TSampleStack; Frames: PUInt64;
@@ -2669,6 +2725,7 @@ begin
     Shot.Stack.Data    := FBuffer;
     Shot.Stack.Size    := Got;
     Shot.Stack.LimitVA := Thread.StackBase;
+    Shot.Stack.ThreadId := Thread.ThreadId;
     Shot.Outcome := smoCaptured;
     Result := True;
   finally

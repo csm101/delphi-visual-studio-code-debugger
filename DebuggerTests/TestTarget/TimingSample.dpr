@@ -38,6 +38,14 @@
 //                   A line the tests name carries a `// LINE:<name>` comment.
 //   -lineloop <n>   a loop of <n> passes over two lines with no call: the
 //                   cost of a timed line (three line events a pass).
+//   -thunkloop <n>  ThunkTwice <n> times from RunThunkLoop: on x86 ThunkTwice
+//                   is timed through the runtime's return thunk (the
+//                   continuation of its finally block lies in its epilogue,
+//                   where no exit site may go); against -loop, what the thunk
+//                   costs.
+//   -thunkspin <ms> ThunkSpin calls ThunkTwice for <ms>: on x86 both are
+//                   timed through the return thunk, and ThunkSpin's frame
+//                   stays replaced for as long as it spins.
 //
 // Separate target for the usual reason (docs/TRAPS.md, "Fixture design"); GUI
 // subsystem and silent, with the quiet unit.
@@ -74,10 +82,11 @@ var
   GSink: Int64 = 0;
   GLeaf, GMiddle, GOuter, GNested, GRecurse, GFinally, GCatcher, GPass, GRaiser, GCaught, GThread: Integer;
   GLineWork, GLoopBody, GCallee, GLineRaised, GLineAfter, GLineCaught, GLineRecurse, GAtOnce, GAnon: Integer;
+  GThunkSpinCalls: Int64;
 
 procedure Leaf;
 begin
-  Inc(GLeaf);
+  Inc(GLeaf);                         // LINE:LEAF_INC
   GSink := GSink + GLeaf;
 end;
 
@@ -97,13 +106,13 @@ procedure Outer;
   end;
 
 begin
-  Inc(GOuter);
+  Inc(GOuter);                        // LINE:OUTER_INC
   for var I := 1 to LEAF_IN_OUTER do
     Leaf;
   Middle;
   for var I := 1 to NESTED_IN_OUTER do
     NestedAdd(I);
-end;
+end;                                  // LINE:OUTER_END
 
 function Recurse(Depth: Integer): Integer;
 begin
@@ -170,9 +179,8 @@ begin
     GSink := GSink xor (I * 7);
 end;
 
-// A local, so that the routine has a frame: a routine without one whose first
-// instruction is followed by a call takes no entry site (it would displace
-// the call).
+// A local, so that the routine has a frame and an entry site of the usual kind
+// (CallsAtOnce is the one entered through its call).
 procedure BusyParent;
 var
   Rounds: Integer;
@@ -199,7 +207,7 @@ end;
 function RunCalls: Boolean;
 begin
   for var I := 1 to OUTER_CALLS do
-    Outer;
+    Outer;                            // LINE:RUN_OUTER
   for var I := 1 to RECURSE_CALLS do
     GSink := GSink + Recurse(RECURSE_DEPTH);
   for var I := 1 to FINALLY_CALLS do
@@ -239,6 +247,41 @@ begin
     Total := Total xor 3;
   end;
   Result := Total <> 0;
+end;
+
+// On x86 timed through the return thunk: the continuation of its finally block
+// is its `pop ebp; ret`, which leaves no five bytes for an exit site.
+procedure ThunkTwice;
+begin
+  try
+    GSink := GSink + 2;
+  finally
+    GSink := GSink + 1;
+  end;
+end;
+
+function RunThunkLoop(Count: Integer): Boolean;
+begin
+  var Before := GSink;
+  for var I := 1 to Count do
+    ThunkTwice;
+  Result := GSink = Before + 3 * Int64(Count);
+end;
+
+// On x86 timed through the return thunk, like ThunkTwice, and long-lived: its
+// return address stays replaced for as long as it spins, after the collection
+// that replaced it has ended too.
+procedure ThunkSpin(Milliseconds: Integer);
+begin
+  try
+    var Deadline := GetTickCount64 + UInt64(Milliseconds);
+    while GetTickCount64 < Deadline do begin
+      ThunkTwice;                     // LINE:THUNKSPIN_CALL
+      Inc(GThunkSpinCalls);
+    end;
+  finally
+    GSink := GSink + 1;
+  end;
 end;
 
 function RunSpin(Milliseconds: Integer): Boolean;
@@ -306,8 +349,10 @@ begin
   Inc(GAtOnce);
 end;
 
-// No local and no frame: its first instruction (`sub rsp, N`) is followed by a
-// call at once, so its entry site goes on that call, retargeted.
+// No local and no frame: its first instruction (x64 `sub rsp, N`; on x86 the
+// call itself) is followed by a call at once, so its entry site goes on that
+// call, retargeted. On x86 its `ret` is too short for an exit site: it is timed
+// through the return thunk as well.
 procedure CallsAtOnce;
 begin
   CountAtOnce;
@@ -375,7 +420,13 @@ begin
   else if HasSwitch('lines') then
     Right := RunLines(SwitchValue('lines', 50))
   else if HasSwitch('lineloop') then
-    Right := RunLineLoop(SwitchValue('lineloop', 1000000));
+    Right := RunLineLoop(SwitchValue('lineloop', 1000000))
+  else if HasSwitch('thunkloop') then
+    Right := RunThunkLoop(SwitchValue('thunkloop', 1000000))
+  else if HasSwitch('thunkspin') then begin
+    ThunkSpin(SwitchValue('thunkspin', 1000));
+    Right := GThunkSpinCalls > 0;
+  end;
   if not Right then
     ExitCode := EXIT_WRONG;
 end.

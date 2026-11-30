@@ -858,9 +858,12 @@ exception leaves, call paths) by a runtime DLL loaded into the target,
 `profile_timings`, 77 tools. Increment 15 is done on Win64: line-level time
 (`level: "line"`: hits, self and total per line in `profile_annotate_source`),
 and the Win64 limits of increment 14 closed. The profiler plan is complete on
-Win64. Suite on the branch: 1821 found / 1817 pass / 0 fail / 4 ignored. Next: the Win32 remainder (line
-timing, the return thunk in x86 call stacks, anonymous methods), then the
-0.10.0 release once the owner has used the branch. The release with coverage and the debugger fixes (0.10.0) waits
+Win64. The Win32 remainder is done too: line-level time on x86, the return
+thunk no longer visible in the debugger's x86 stacks, frameless routines
+that call at once timed; x86 anonymous-method bodies stay untimed (no proven
+entry). Suite on the branch: 1829 found / 1825 pass / 0 fail / 4 ignored.
+Next: the 0.10.0 release once the owner has used the branch; then the
+roadmap's command-line tools, VS Code views and Claude Code plugin. The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline
 (owner, 2026-11-28).
 

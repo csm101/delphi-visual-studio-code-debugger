@@ -1762,6 +1762,19 @@ unless the code map was built with a MAP as its second routine provider ("Code
 map"), which names the body and makes it an ordinary routine.
 `AnalyzeLine(LineIndex)` routes a single record to whichever applies.
 
+What the code of a 32-bit image says about such a body (measured 2026-11-30,
+`TimingSample.exe` x86, `RunAnon`): the MAP names the body
+(`RunAnon$ActRec.$0$Body`) and, at another address of `.text`, the closure's
+class (`..RunAnon$ActRec`: type data, not code -- a MAP public in a code
+section is no evidence of code). The only instruction in the image that
+reaches the body is one `jmp rel32` in the interface method table's adjustor
+stub (`83 C0 F4` `add eax, -$0C`, then `E9`), which sits between RTTI bytes,
+is named by no debug information, and is reached only through the table
+(data). So no decode from a proven place arrives at the body's entry; the code
+map's own condition (a TD32 line record of the unit at the MAP address) makes
+two debug-information producers agree, nothing more. Coverage gives such a
+body only `$CC` forms; routine and line timing leave it untimed.
+
 ### An address that is not a line record, and the pieces of a routine
 
 Two entry points exist for the breakpoint path.
@@ -5540,6 +5553,12 @@ address, slot + 4 + removed bytes, that EBP).
   stack pointer, 4-byte aligned, within 1 MB, and the return address in
   executable code of a module. `TSampleWalk.FramesByCode` and `FramesByChain`
   count the two; `TopRule` says how frame 1 was found.
+- **A slot that holds the timing runtime's return thunk** (`ReturnThunk`, rule
+  `swrReturnThunk`): before either check, the value is mapped to the program's
+  return address the runtime saved, through `ReturnMapper` and the stack's
+  `ThreadId` ("Routine timing", "The thunk in the debugger's stacks");
+  `TSampleWalkStats.ThunksMapped` counts them. One comparison per frame while
+  no runtime is loaded (`ReturnThunk` 0).
 
 A plan depends on the code alone, so it is kept per address: a warm walk is one
 dictionary lookup and three or four reads of the copy per frame.
@@ -5912,8 +5931,8 @@ once.
 
 `PROFILER_COVERAGE_PLAN.md`, increment 14: calls, total and self time per
 routine and per call path, measured by a runtime that lives in the target;
-increment 15 (x64): hits, self and total time per source line (`level:
-"line"`, "Line-level time" below).
+increment 15 (x64, then x86 in the Win32 remainder): hits, self and total time
+per source line (`level: "line"`, "Line-level time" below).
 
 | unit | what |
 |---|---|
@@ -5985,7 +6004,10 @@ every register a callee may change (on x64 the XMM ones too), calls the logic
 and returns with `ret pointer-size`. The program's stack pointer at the site is
 the stub's plus two pointers. On x64 the stub saves `rbp` first, so that the
 program's `rbp`, flags, `rax`-`r11` and `rbx` sit at fixed places below the
-site's stack pointer (`S - 24` down to `S - 96`): the debugger reads them there
+site's stack pointer (`S - 24` down to `S - 96`); on x86 `ebp` at `S - 12`, then
+the flags, `eax`, `ecx`, `edx`, `ebx`, `esi`, `edi` down to `S - 40` (`ebx`,
+`esi`, `edi` and `ebp` are the logic's to keep and saved all the same, so that
+every register has its place; arena version 3). The debugger reads them there
 for a thread it stops inside the runtime (below).
 
 - **Entry** (`RtEnter`): the thread's slot; a thread already inside the runtime
@@ -6020,7 +6042,7 @@ median of seven rounds of ten million; two reads per timed call).
 | site | where | span | trampoline |
 |---|---|---|---|
 | entry | the routine's first byte | its first instructions, five bytes or more, no call, no branch out, no `ret` | `push id; call [enter]`, the displaced run, `jmp S + n` |
-| entry on a call, x64 | the routine's first call, when fewer than five bytes come before it (`sub rsp, N; call ...`) and they only move the stack pointer by what their bytes say (`push r64`, `sub rsp, imm`, `mov r64, r64`) | the `E8` call, retargeted: still a call, its target the trampoline | `push id or TIMING_ID_ENTRY_ADJUSTED; call [enter]; jmp callee` |
+| entry on a call | the routine's first call, when fewer than five bytes come before it (x64 `sub rsp, N; call ...`; x86 often the call itself, or `push ebx; mov ebx, eax; call ...`) and they only move the stack pointer by what their bytes say (x64: `push r64`, `sub rsp, imm`, `mov r64, r64`; x86: `push r32`, `push imm`, `sub esp, imm`, `add esp, -imm`, and what writes no `esp`: `mov` into another register or into memory, 8-bit `mov`, `mov r32, imm`, `xor` / `sub` / `add` / `and` / `or` / `test` / `cmp` between registers) | the `E8` call, retargeted: still a call, its target the trampoline | `push id or TIMING_ID_ENTRY_ADJUSTED; call [enter]; jmp callee` |
 | exit, x64 and x86 | each `ret` of the routine (role `rerRoutineExit`: not a funclet's, not a finally block's) | the shortest run that ENDS with the `ret` and makes five bytes: the epilogue, instructions that only fall through | the epilogue re-based, `push id; call [leave]`, the `ret` |
 
 An entry on a call reaches the runtime with the stack pointer the call left;
@@ -6029,8 +6051,12 @@ the routine's own (the address of its return address) is that plus its
 engine writes into the routine's table entry and the runtime adds when the id
 carries `TIMING_ID_ENTRY_ADJUSTED`. Nothing in front of the call may be a branch
 or a branch target, so the call runs once per entry. That times the 1.5 % of
-x64 routines increment 14 left out (`TimingSample.CallsAtOnce`); x86 has no such
-entry yet.
+x64 routines increment 14 left out (`TimingSample.CallsAtOnce`), and on x86 the
+routines whose first instruction is followed by a call (`CallsAtOnce` there is
+`call CountAtOnce; ret`: `EntryAdjust` 4, and the `ret` alone is too short for
+an exit site, so it is timed through the return thunk as well: both bits in the
+pushed id, the thunk written into the routine's own slot at the site's stack
+pointer plus 4).
 
 x64 functions that only `.pdata` knows -- the bodies of anonymous methods, whose
 line records lie outside every routine of the code map -- are planned like
@@ -6076,11 +6102,55 @@ other routines keep their exit sites, so 59.5 % of the routines keep their
 return addresses for the program's own stack tracers and the debugger's walker.
 With the replacement, 97.7 % of the routines of the large x86 image are timed.
 
+**The thunk in the debugger's stacks** (the Win32 remainder). A stack slot that
+holds the thunk's address stands for the program's return address the runtime
+saved: the shadow frame whose entry stack pointer is that slot and whose flags
+say `TIMING_FRAME_REPLACED` holds it (`TimingShadow.TimingReplacedReturn`: the
+thread's slot through the arena's thread hash, its open frames in one read).
+
+- The x86 walk (`SampleWalk.pas`, rule `swrReturnThunk`): a return address read
+  from a slot a code path names, or from a saved-EBP link, that equals the
+  table's `ReturnThunk` is mapped through its `ReturnMapper` (the stack's
+  `ThreadId` says whose shadow stack) before anything judges it -- the slot
+  check, the call-site proof. The walk goes on to the program's caller. The
+  stop-time walk (`TWin32Debugger.WalkTable`) and every sampler set both
+  (`IStackSampleTarget.SampleReturnThunk`, `TSamplerCore.Bind`): a sampling
+  collection that follows a timing one still meets frames the timing
+  collection replaced, for as long as they live.
+- Step out: `CallerReturnAddress` is the walk's frame 1, so its one-shot goes
+  on the program's return address; the routine's `ret` runs the thunk, which
+  returns there with the stack pointer of the plain run.
+- A step judged by single steps that reaches the runtime -- the routine's `ret`
+  lands in the thunk, a line site's trampoline calls a stub -- keeps stepping
+  until it is back in the program (`StepOnThroughTimingRuntime`, x86 only): the
+  thunk returns to the program's address and the step is judged there, as
+  without a collection. Judged inside the runtime, a step over a routine's last
+  line stopped in the thunk.
+- A thread at the thunk's first instruction (the `ret` has run, nothing is
+  pushed): the frame the thunk will close -- the shallowest open frame whose
+  entry stack pointer is below the thread's -- gives the program counter
+  (`TimingShadow.TimingThunkReturn`, the runtime's own rule).
+
+**What the program's own stack tracer sees** cannot be mapped from outside.
+While a timing collection is armed on a 32-bit program, a routine timed through
+the thunk (an exit no site fits: about 38 % of the routines of a large image;
+in `TimingSample` `Outer`, `WithFinally`, `Raiser`, `LineWork`, `ThunkTwice`,
+`ThunkSpin`, `CallsAtOnce`) has `DelphiProfRt32.dll`'s `ProfRtReturnThunk` in
+its return slot. An in-process tracer that walks return addresses (JCL's
+`JclStackTrace`, madExcept, EurekaLog, a `TStackTrace` of its own) reads that
+address for the routine's caller, and one that keeps only words a call precedes
+(`ValidCallSite`) drops the frame and the rest of that chain from it: the
+caller of every such routine on the stack is missing or named as the runtime.
+Exception dispatch is not affected (it follows the `fs:[0]` chain). It lasts
+while such a frame is on a stack: from the routine's entry with the collection
+armed until it returns, a frame entered before the collection stopped included.
+Routines with an exit site, and every routine with no collection, are shown as
+always.
+
 ### Line-level time
 
-`level: "line"` (increment 15), 64-bit targets: the collection is refused on a
-32-bit one with the reason (at the launch, from the program's PE header; on a
-live session, from the engine), never timed per routine instead.
+`level: "line"` (increment 15), both bitnesses (the 32-bit refusal of increment
+15 is gone with the Win32 remainder).
 
 **Sites.** For every timed routine, `ChooseTimingSites` with `LineSites` gives
 each confirmed line record one of three things:
@@ -6102,6 +6172,13 @@ each confirmed line record one of three things:
 
 Line ids are per (routine id, file, line), so the records of one line share an
 id; the engine writes the line's routine into the line table.
+
+x86, a routine timed through the return thunk: its line sites are chosen as
+above with no exit span planted (none meets a site, none takes a record). The
+record every `ret` of the routine lies in (its `end`), when no form fits it,
+is passed by the thunk: the routine's table entry carries it
+(`TTimingRoutineInfo.ExitLine`), and `RtReturnThunk` opens it at the frame's
+close, a pass with no time, as an exit site does (`ChooseThunkExitLine`).
 
 **The runtime.** Each shadow frame keeps its open line (node, start, time in
 timed callees, epoch). A line event (`RtLine`): frames below the program's
@@ -6148,6 +6225,21 @@ shows the machine. In the few instructions of an event before its slot is
 found, and after the guard is given back, nothing is mapped. Nothing of this
 runs without the runtime loaded.
 
+x86 (`TWin32Debugger.MapOutOfTimingRuntime32`, from `FillStackWalkContext` and
+from `CallerReturnAddress`, so a step out of such a stop leaves the program's
+frame): the slot is found through the arena's thread hash
+(`TimingShadow.FindTimingThread`); three places.
+
+| where the thread stands | `InRuntime` | the program counter | the stack pointer | the registers (`edi` .. `ebp`) |
+|---|---|---|---|---|
+| in an event | `TIMING_IN_EVENT` | `SiteReturn` mapped out of the trampoline | `SiteSP` plus the map's adjustment | at `SiteSP - 40` .. `SiteSP - 12` |
+| in the return thunk | `TIMING_IN_THUNK` (set by `RtReturnThunk` while it closes the frames, with `SiteReturn` = the program's own return address, `SiteSP` = the stack pointer the `ret` left) | `SiteReturn` | `SiteSP` | at `SiteSP - 36` .. `SiteSP - 8` |
+| at the thunk's first instruction | (not yet) | the frame the thunk will close (`TimingThunkReturn`) | unchanged | unchanged |
+
+Elsewhere in the runtime -- the few instructions of an event before its slot is
+found and after the guard is given back, the thunk before `RtReturnThunk` has
+found its frame -- nothing is mapped and the runtime's frames show.
+
 ### The collector
 
 `TTimingProfiler` (`TimingProfiler.pas`), the collector pattern of
@@ -6174,7 +6266,11 @@ handed out: the map in hand is then freed and the selection's indexes belong to
 another map. A module whose map changed under its plans is considered again at
 a later turn (before that check: an `ERangeError` in the range-checked runner at
 the first read of the map after the plans, in two of six filtered runs of the
-timing tests, 2026-11-30). The runtime module itself is never timed. A site withdrawn
+timing tests, 2026-11-30). The check compares `TModuleCodeMap.Serial`, read
+before the plans: compared by reference it let through a rebuilt map that the
+memory manager had put at the freed one's address, and the same `ERangeError`
+came back now and then (a load-sensitive `DetachWithTheRuntimeLoaded`, located
+with `RUNTESTS_TRACE_CHECKS=1`). The runtime module itself is never timed. A site withdrawn
 with a collection comes back for the next one in the same mapping, with the new
 id written into its trampoline.
 
@@ -6202,13 +6298,14 @@ writes the results; the runtime stays.
 
 | | x64 | x86 |
 |---|---|---|
-| one timed call, entry and exit (`TimingSample -loop 20000000`, `Twice`) | 55 ns | 66 ns |
-| `PrebuildIdx -verify -j 1` (27 sidecars, 112 routines timed, 1.27 million calls) | 1 708 -> 2 215 ms (+30 %), every sidecar verified | -- |
+| one timed call, entry and exit (`TimingSample -loop 20000000`, `Twice`) | 55 ns | 66 ns (increment 14); Win32 remainder, median of 5, two rounds: 73.5 ns the runtime of `HEAD`, 75.1 / 74.7 ns the one with the fixed register layout |
+| one call timed through the return thunk (`-thunkloop 20000000`, `ThunkTwice`: entry site and thunk) | -- | 76.0 ns `HEAD`, 80.7 / 80.4 ns now: the thunk costs about 5 ns more than an exit site |
+| `PrebuildIdx -verify -j 1` (27 sidecars, 112 routines timed, 1.27 million calls) | 1 708 -> 2 215 ms (+30 %), every sidecar verified | a 32-bit build (`dcc32 -V -VN -VR -GD`, the same 27 sidecars): 989 routines timed, 420 through the thunk, 5.23 million calls: 1 740 -> 2 446 ms (+41 %), every sidecar verified |
 | `PrebuildIdx -verify -j 8` (58 threads) | 1 397 -> 1 781 ms (+27 %), every sidecar verified | -- |
 | loading the runtime (both calls in the target) | 0.6-0.8 ms | 0.9 ms |
 | arena (increment 15: frames of 72 bytes, the routine and line tables) | 84 MB committed (60 before) | 21 MB (15 before) |
-| one line pass, level line (`TimingSample -lineloop 10000000`: three passes a loop pass, no call; 30 million passes) | 33.3 ns (debugged 93 ms, per routine 156 ms, per line 1 156 ms) | refused |
-| `PrebuildIdx -verify -j 1`, level line (119 routines, 2 178 lines with a site, 169 without an event; 3.02 billion passes) | debugged 1 860 ms, per routine 1 813 ms, per line 54 317 ms (29x): 17.4 ns per pass; exit code 0, no sidecar mismatched | -- |
+| one line pass, level line (`TimingSample -lineloop 10000000`: three passes a loop pass, no call; 30 million passes) | 33.3 ns (debugged 93 ms, per routine 156 ms, per line 1 156 ms) | 44.7 / 45.8 / 45.2 ns (debugged 81 ms, per line 1 497-1 512 ms) |
+| `PrebuildIdx -verify -j 1`, level line (119 routines, 2 178 lines with a site, 169 without an event; 3.02 billion passes) | debugged 1 860 ms, per routine 1 813 ms, per line 54 317 ms (29x): 17.4 ns per pass; exit code 0, no sidecar mismatched | the 32-bit build: 2 558 lines with a site, 115 opened by an entry, 436 passed at an exit or by the thunk, 266 without an event; 2.91 billion passes: debugged 1 718 ms, per routine 2 398 ms, per line 65 989 ms (27.5x): 21.8 ns per pass; exit code 0, no sidecar mismatched |
 
 The per-call figure is the probes' own cost, in the times reported (no
 compensation): a routine that does nothing reads about 50 ns per call; a line
@@ -6222,30 +6319,45 @@ Without a timing collection the breakpoint path costs the same
 and the changed one after, two rounds each): x64 127.0 / 162.0 µs before,
 153.7 / 156.4 after; x86 186.1 / 209.2 before, 201.5 / 177.0 after -- the
 spread of one build between rounds is larger than the difference. Increment 15,
-x64: 134.3 / 161.1 µs before, 139.4 / 133.2 after.
+x64: 134.3 / 161.1 µs before, 139.4 / 133.2 after. The Win32 remainder (four
+rounds x64, two x86, median of 3 each): x64 133.0 / 127.9 / 138.8 / 151.9 µs
+before, 139.9 / 155.5 / 130.3 / 131.2 after; x86 154.9 / 157.3 before, 155.7 /
+164.8 after.
+
+Large x86 image (`TimingSiteSurvey`, `Hydra2SingleEXE.exe` x86, 398 810
+routines): entries 97.7 % jump, 0.7 % on the routine's first call (new), 1.6 %
+none (2.3 % before); with the return thunk 98.4 % of the routines are timed
+(97.7 % before).
 
 ### Limits
 
-- x86 (owner decision 9, Win64 first): a routine without a frame whose first
-  instruction is followed by a call takes no entry site (2.3 % of the routines of
-  the large x86 image; x64 enters it through the call); anonymous-method bodies
-  are not timed (only a MAP names their entry); line-level time is refused; a
-  thread stopped inside the runtime shows the runtime's frames (the x86 stubs
-  have no fixed register layout the walk could read).
-- On x86, while a collection runs, a frame whose return address is replaced
-  shows the thunk to the program's own stack tracers and to the debugger's
-  stack walk and step out. The debugger does not map it back yet.
-- A thread stopped inside the runtime: its call stack is the program's (x64),
-  its registers view still the machine's. Stopped in the few instructions of an
-  event before its slot is found or after its guard is given back, it shows the
+- x86: anonymous-method bodies are not timed, at either level: only a MAP names
+  their entry, and nothing in the code proves it (the body is reached only
+  through the closure's interface method table, data, by an adjustor stub that
+  no debug information names); a multi-byte patch there would rest on the debug
+  information alone. Their time is their caller's.
+- On x86, while a collection is armed, a routine timed through the return thunk
+  shows the thunk to the program's own stack tracers (above, "The thunk in the
+  debugger's stacks"). The debugger's call stack, its step out and steps, and
+  every sampler map it back.
+- A thread stopped inside the runtime: its call stack is the program's, its
+  registers view still the machine's. Stopped in the few instructions of an
+  event before its slot is found or after its guard is given back (on x86 also
+  in the thunk before `RtReturnThunk` has found the frame), it shows the
   runtime's frames.
 - Line level: a line no cheap probe fits (or whose probe would meet an entry
   or exit span) has no event, and its time is the previous line's; the `$CC`
   form is never used for time. A finally block the system unwinder runs during
   an exception counts its lines' passes with no time; that time is in the line
-  the exception left. Below the shadow stack's 512 frames, the lines of a
-  recursion are taken against the deepest frame of the routine there is (the
-  top frame); the lines of any other routine count as passes without time.
+  the exception left. On x86 the same holds for the lines of an `except`
+  handler: Delphi's `_HandleOnException` jumps to the handler with `ebp` the
+  frame's but `esp` still on the dispatcher's stack, below the frames the
+  exception left, so the handler's lines are passes without their frame
+  (`TimingSample -lines`: 15 of 15 handled raises, 0 on x64); their time is in
+  the line the exception left, up to the routine's next event after the
+  handler. Below the shadow stack's 512 frames, the lines of a recursion are
+  taken against the deepest frame of the routine there is (the top frame); the
+  lines of any other routine count as passes without time.
 - Elapsed time, probe cost included; per-thread, so a preempted routine counts
   the time it waited.
 - Coverage and timing one after the other in one process: the spans of the

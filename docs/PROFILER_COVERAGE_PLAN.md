@@ -1965,6 +1965,37 @@ What was built differently from the sections above:
 Not done: the "a stage 1 database still opens" test; counts of a package and
 of an attach-armed collection through MCP.
 
+## Verified: the Win32 remainder of increments 14 and 15
+
+2026-11-30. Tests in `TEST_CATALOG.md`, "AX". Suite: 1829 found / 1825 pass /
+0 fail / 4 ignored.
+
+- **The x86 return thunk is no longer visible to the debugger**: the
+  stop-time x86 walk, step out and the sampler map a slot holding the thunk
+  back to the original return address, read from the thread's shadow stack
+  in the arena (`TimingShadow.pas`); a step that lands in the runtime is
+  stepped on until it is back in the program. The program's OWN stack tracer
+  cannot be fixed from outside: while a timing collection is armed, for the
+  routines timed through the thunk (those with an exit no site fits), it
+  reads `DelphiProfRt32.dll!ProfRtReturnThunk` as the caller, or drops the
+  rest of the chain if it checks call sites; documented in
+  `DAP_DEBUGGER_ARCHITECTURE.md`.
+- A stop inside the runtime on x86 shows the program's frames (fixed stub
+  layout, arena version 3).
+- x86 frameless routines that call at once get an entry site on the call:
+  routines timed on the largest x86 image 97.7 % -> 98.4 %.
+- Line-level time works on x86 (the refusal is gone): 45 ns per line pass.
+  On x86 an `except on` handler runs on the exception dispatcher's stack, so
+  its lines count passes without time.
+- **x86 anonymous-method bodies stay untimed**: their entry is known only
+  from the MAP, and nothing decoded from a proven place reaches it (the only
+  jump to it is in an interface adjustor stub reached through data). A
+  five-byte patch there would rest on debug information alone; see
+  `KNOWN_UNKNOWNS.md`.
+- Fixed on the way: an intermittent range error in `TimingProfiler` when the
+  allocator reused the address of a freed code map (now compared by serial,
+  not by reference).
+
 ## Verified in increment 15: line-level time (Win64)
 
 2026-11-30, on Win64 only (decision 9); a 32-bit program asked for line level

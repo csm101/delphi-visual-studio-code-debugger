@@ -369,7 +369,31 @@ The x86 dispatch walks the `fs:[0]` chain and calls the handler stubs; nothing
 in it reads a return address. Frames the exception unwound keep the thunk's
 address in their (dead) slot; the runtime closes them as exception leaves at
 the thread's next event. What does read return addresses -- a program's own
-stack tracer, the debugger's x86 walker and step out -- sees the thunk.
+stack tracer, the debugger's x86 walker and step out -- sees the thunk. (Since
+the Win32 remainder the debugger maps it back: `DAP_DEBUGGER_ARCHITECTURE.md`,
+"The thunk in the debugger's stacks". A program's own tracer still sees it.)
+
+The same with line probes in the frames (2026-11-30, `TimingSample -lines`,
+32-bit, level line): `LineRaiser` and `LineCatcher` carry jump and retargeted
+line sites, `LineWork` is timed through the thunk with its lines patched; the
+15 raises reach `LineCatcher`'s `on` clause 15 times in 15 and the program's own
+counters hold (exit code 0).
+
+### An x86 `on` clause runs on the dispatcher's stack
+
+`_HandleOnException` (table above) reaches the clause with `JMP
+[EBX].TExcDescEntry.handler` after `RtlUnwind` and `MOV EBP,[EDI].TExcFrame.hEBP`
+-- `ebp` is the frame's again, `esp` is not restored: the clause runs on the
+stack of the system dispatcher, below every frame the exception left
+(`KiUserExceptionDispatcher` -> `RtlDispatchException` -> the stub ->
+`_HandleOnException`), until `_DoneExcept` at its end puts `esp` back. Measured
+with line-level time: every pass through `LineCatcher`'s `on` line arrives with a
+stack pointer below `LineRaiser`'s frame, so the runtime cannot tell that frame
+gone and counts the pass outside its frame (`LinesOutsideFrame` 15 for 15
+handled raises; 0 on x64, where the handler is a funclet the unwinder calls
+after the frames are gone). Anything that reasons from `esp` inside an x86 `on`
+clause -- a stack walk, an "is this frame still live" test -- sees the
+dispatcher's frames between the clause and its routine's `ebp`.
 
 ## x64 — what the system unwinder reads at a return address
 

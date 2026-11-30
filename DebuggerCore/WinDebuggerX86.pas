@@ -38,7 +38,7 @@ interface
 uses
   Winapi.Windows, System.SysUtils, System.Generics.Collections,
   DebugTarget, DebugInfoSet, TargetLayout, DelphiValueReaders, WinDebuggerBase,
-  X86Decode, SampleWalk;
+  X86Decode, SampleWalk, TimingArena, TimingShadow;
 
 type
   TWin32Debugger = class(TWinDebugger)
@@ -67,7 +67,11 @@ type
     FCallSiteProofs:  TDictionary<UInt64, Boolean>;
     FProofsRevision:  UInt64;
     FProofsKept:      Boolean;
+    // What the walk asks about a slot that holds the timing runtime's return
+    // thunk (TimingShadow.TimingReplacedReturn); made once.
+    FThunkMapper:     TSampleReturnMapper;
     function EnsureFpuCaptureStub: Boolean;
+    function MapOutOfTimingRuntime32(Tid: DWORD; var Ctx: TWow64Context): Boolean;
     procedure ForgetCallSiteProofs;
     function ReturnAddressNotRefuted(VA: UInt64): Boolean;
     function WalkTable: TSampleModuleTable;
@@ -145,6 +149,11 @@ type
     /// over; a test takes a rule out to prove that it notices. Setting it
     /// forgets what the walker kept and the frames cached for the stop.</summary>
     property StopWalkRules: TSampleWalkRules read FStopWalkRules write SetStopWalkRules;
+    /// <summary>True: a step that reaches the timing runtime is judged there,
+    /// as before the step went on through it (TWinDebugger.
+    /// StepOnThroughTimingRuntime). For a negative control; False in
+    /// production.</summary>
+    property StepJudgedInTimingRuntime: Boolean read FStepJudgedInTimingRuntime write FStepJudgedInTimingRuntime;
   end;
 
 implementation
@@ -170,6 +179,19 @@ begin
   FWalkInfo := ADebugInfo;
   FCallSiteProofs := TDictionary<UInt64, Boolean>.Create;
   FStopWalkRules := [Low(TSampleWalkRule)..High(TSampleWalkRule)];
+  var Read := TimingArenaReader;
+  FThunkMapper :=
+    function(ThreadId: Cardinal; SlotVA: UInt64; var ReturnAddress: UInt64): Boolean
+    begin
+      try
+        var Original: UInt64;
+        Result := TimingReplacedReturn(Read, ThreadId, SlotVA, Original);
+        if Result then
+          ReturnAddress := Original;
+      except
+        Result := False;
+      end;
+    end;
   if GetEnvironmentVariable('X86_CODE_WALK') = '0' then begin
     FStopWalkRules := FStopWalkRules - [swrCodePath];
     DapLog('X86_CODE_WALK=0: the x86 call stack follows the saved-EBP chain only');
@@ -487,7 +509,89 @@ begin
   if MapOutOfTrampoline(SeedPc, SeedSp) then begin
     Ctx^.Eip := DWORD(SeedPc);
     Ctx^.Esp := DWORD(SeedSp);
+    Exit;
   end;
+  // A thread inside the timing runtime from where the program stands.
+  if MapOutOfTimingRuntime32(GetThreadId(TH), Ctx^) then begin
+    SeedPc := Ctx^.Eip;
+    SeedSp := Ctx^.Esp;
+    SeedFp := Ctx^.Ebp;
+  end;
+end;
+
+// x86: a thread stopped inside the timing runtime (ProfilerRuntime\) stands for
+// the program, which is where its call stack starts (the runtime's own frames
+// are not shown). Three places:
+//
+//   * in an event (TIMING_IN_EVENT, the guard taken): the slot records the
+//     site's stack pointer S and the return address into the trampoline, which
+//     maps to the program's address; the stub saved edi .. ebp at S - 40 ..
+//     S - 12 (ProfRtStubs.pas);
+//   * in the return thunk (TIMING_IN_THUNK): the slot records the program's own
+//     return address and the stack pointer T the routine's ret left; the thunk
+//     saved edi .. ebp at T - 36 .. T - 8;
+//   * at the thunk's first instruction: the ret has just run and nothing is
+//     pushed; the frame the thunk will close says where it returns.
+//
+// False, the context untouched, anywhere else: outside the runtime, or in the
+// few instructions of an event before its slot is found and after its guard is
+// given back. Nothing of this runs without the runtime loaded.
+function TWin32Debugger.MapOutOfTimingRuntime32(Tid: DWORD; var Ctx: TWow64Context): Boolean;
+const
+  EVENT_SAVED_FROM = 40;
+  THUNK_SAVED_FROM = 36;
+  SAVED_COUNT = 8;
+begin
+  Result := False;
+  if not InTimingRuntime(Ctx.Eip) then
+    Exit;
+  var Read := TimingArenaReader;
+  var Thunk := TimingReturnThunk;
+  if (Thunk <> 0) and (Ctx.Eip = Thunk) then begin
+    var Original: UInt64;
+    if (not TimingThunkReturn(Read, Tid, Ctx.Esp, Original)) or (Original > $FFFFFFFF) then
+      Exit;
+    Ctx.Eip := DWORD(Original);
+    Exit(True);
+  end;
+  var Header: TTimingArenaHeader;
+  if not ReadTimingArena(0, @Header, SizeOf(Header)) then
+    Exit;
+  var Index: Cardinal;
+  var Slot: TTimingThread;
+  if (not FindTimingThread(Read, Header, Tid, Index, Slot)) or (Slot.SiteSP <= Ctx.Esp) or
+     (Slot.SiteSP > $FFFFFFFF) or (Slot.SiteSP < EVENT_SAVED_FROM) then
+    Exit;
+  var Pc := Slot.SiteReturn;
+  var Sp := Slot.SiteSP;
+  var SavedFrom: UInt64;
+  case Slot.InRuntime of
+    TIMING_IN_EVENT: begin
+      if not MapOutOfTrampoline(Pc, Sp) then
+        Exit;
+      SavedFrom := Slot.SiteSP - EVENT_SAVED_FROM;
+    end;
+    TIMING_IN_THUNK:
+      SavedFrom := Slot.SiteSP - THUNK_SAVED_FROM;
+  else
+    Exit;
+  end;
+  // edi, esi, ebx, edx, ecx, eax, the flags, ebp.
+  var Saved: array[0..SAVED_COUNT - 1] of Cardinal;
+  if (Pc = 0) or (Pc > $FFFFFFFF) or (Sp > $FFFFFFFF) or
+     not ReadProcessMemoryAt(SavedFrom, @Saved[0], SizeOf(Saved)) then
+    Exit;
+  Ctx.Edi := Saved[0];
+  Ctx.Esi := Saved[1];
+  Ctx.Ebx := Saved[2];
+  Ctx.Edx := Saved[3];
+  Ctx.Ecx := Saved[4];
+  Ctx.Eax := Saved[5];
+  Ctx.EFlags := Saved[6];
+  Ctx.Ebp := Saved[7];
+  Ctx.Eip := DWORD(Pc);
+  Ctx.Esp := DWORD(Sp);
+  Result := True;
 end;
 
 { ------------------------------------------------------- the stop-time walk -- }
@@ -526,6 +630,10 @@ begin
       end;
     FWalkTableStale := True;
   end;
+  // The timing runtime may have come since the last walk; its thunk is mapped
+  // to the program's return address (TimingShadow.pas).
+  FWalkTable.ReturnThunk := TimingReturnThunk;
+  FWalkTable.ReturnMapper := FThunkMapper;
   if FWalkTableStale then begin
     FWalkTableStale := False;
     FWalkTable.SyncModules(SampleModules);
@@ -653,10 +761,11 @@ begin
     if (not ReadProcessMemory(ProcessHandle, Pointer(Sp), @Buffer[0], Wanted, Got)) and (Got = 0) then
       Exit(False);
   end;
-  Stack.BaseVA  := Sp;
-  Stack.Data    := @Buffer[0];
-  Stack.Size    := Got;
-  Stack.LimitVA := StackBase;
+  Stack.BaseVA   := Sp;
+  Stack.Data     := @Buffer[0];
+  Stack.Size     := Got;
+  Stack.LimitVA  := StackBase;
+  Stack.ThreadId := Tid;
   Result := True;
 end;
 
@@ -1580,6 +1689,17 @@ var
   Regs: TRegisterSnapshot;
 begin
   if ReadThreadRegisters(TID, Regs) then begin
+    // A thread stopped inside the timing runtime is the program at its site:
+    // the caller is that frame's (MapOutOfTimingRuntime32).
+    if InTimingRuntime(Regs.Pc) then begin
+      var Ctx := Default(TWow64Context);
+      Ctx.ContextFlags := WOW64_CONTEXT_FULL;
+      if Wow64GetThreadContext(ThreadHandle(TID), Ctx) and MapOutOfTimingRuntime32(TID, Ctx) then begin
+        Regs.Rip := Ctx.Eip;
+        Regs.Rsp := Ctx.Esp;
+        Regs.Rbp := Ctx.Ebp;
+      end;
+    end;
     var Ending: TSampleWalkEnd;
     var Frames := WalkFramesFrom(ThreadHandle(TID), Regs.Pc, Regs.StackPtr, Regs.FramePtr, 2, Ending);
     if (Length(Frames) = 2) and IsPlausibleReturnAddress(Frames[1].Pc) then

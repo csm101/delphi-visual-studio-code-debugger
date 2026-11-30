@@ -518,11 +518,12 @@ type
     // leaves, the tree expands, the report and the status describe the run,
     // and a coverage or sampling tool asked about it says which tools read it.
     [Test] procedure ProfileRun_Timing_TheTimingToolsAnswerFromTheSession;
-    // Increment 15: profile_run with mode "timing", level "line" on
-    // TimingSample -lines (x64): profile_annotate_source shows each line's
-    // hits (the program's own counts), self and total; the status reports the
-    // level and the lines. Control: the same tool on a session timed per
-    // routine says it holds no time per line.
+    // Increment 15 and the Win32 remainder: profile_run with mode "timing",
+    // level "line" on TimingSample -lines, both bitnesses:
+    // profile_annotate_source shows each line's hits (the program's own
+    // counts), self and total; the status reports the level and the lines.
+    // Control: the same tool on a session timed per routine says it holds no
+    // time per line.
     [Test] procedure ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal;
   end;
 
@@ -9173,25 +9174,28 @@ procedure TMcpTimingTests.ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal
 const
   ROUNDS = 30;
   LINE_LOOP = 7;
-  Caption = 'TimingSample win64 -lines, level line';
+  BITNESS: array[Boolean] of string = ('win32', 'win64');
 begin
-  var C := TMcpTestClient.Start(CovMcpExe);
-  try
-    C.Call('initialize', nil).Free;
-    var Args := CovJson('{"mode":"timing","level":"line","exclude":["routine:SpinWork"],"waitSeconds":60}');
-    Args.AddPair('program', CovFixture('TimingSample.exe', True));
-    Args.AddPair('sourceRoot', CovTargetDir);
-    Args.AddPair('args', Format('-lines %d', [ROUNDS]));
-    var Run := CovToolJson(C, 'profile_run', Args);
-    var SessionId := '';
+  for var Is64 in [False, True] do begin
+    var Caption := Format('TimingSample %s -lines, level line', [BITNESS[Is64]]);
+    var C := TMcpTestClient.Start(CovMcpExe);
     try
-      Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
-      Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
-      SessionId := Run.GetValue<string>('sessionId', '');
-    finally
-      Run.Free;
-    end;
-    if SessionId <> '' then begin
+      C.Call('initialize', nil).Free;
+      var Args := CovJson('{"mode":"timing","level":"line","exclude":["routine:SpinWork"],"waitSeconds":60}');
+      Args.AddPair('program', CovFixture('TimingSample.exe', Is64));
+      Args.AddPair('sourceRoot', CovTargetDir);
+      Args.AddPair('args', Format('-lines %d', [ROUNDS]));
+      var Run := CovToolJson(C, 'profile_run', Args);
+      var SessionId := '';
+      try
+        Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
+        Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
+        SessionId := Run.GetValue<string>('sessionId', '');
+      finally
+        Run.Free;
+      end;
+      if SessionId = '' then
+        Continue;
       var Annotate := CovSessionArg(SessionId);
       Annotate.AddPair('sourceFile', 'TimingSample.dpr');
       Annotate.AddPair('routine', 'LineWork');
@@ -9212,9 +9216,9 @@ begin
       finally
         Status.Free;
       end;
+    finally
+      C.Free;
     end;
-  finally
-    C.Free;
   end;
   AssertNoProblems;
 end;

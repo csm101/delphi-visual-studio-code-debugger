@@ -29,13 +29,14 @@
 // over the collection, and writes timing_stat and timing_tree (the shared
 // schema) and the threads, replacing what the last read wrote.
 //
-// Line level (`level: "line"`, increment 15, 64-bit targets): every timed
+// Line level (`level: "line"`, increment 15, both bitnesses): every timed
 // routine's lines get line sites too (TimingProbeForms.ChooseTimingSites), an
 // id per (routine, file, line), and the runtime's tables are written: each
-// routine's entry lines and entry adjustment, each line's routine. A read adds
-// line_stat (hits, self, total per file, line and routine). x64 functions only
-// .pdata knows (anonymous-method bodies) are timed as routines of their own,
-// named after their first line, at either level.
+// routine's entry lines, entry adjustment and (x86, return replaced) the line
+// the thunk passes, each line's routine. A read adds line_stat (hits, self,
+// total per file, line and routine). x64 functions only .pdata knows
+// (anonymous-method bodies) are timed as routines of their own, named after
+// their first line, at either level.
 //
 // The unit knows neither the session class nor a front end; nothing here
 // speaks JSON. Every public method runs on the thread that pumps the events.
@@ -68,6 +69,9 @@ type
     /// <summary>The runtime's load address and its clock routine (see
     /// <c>TTimingRuntimeState.TicksRoutine</c>).</summary>
     RuntimeBase, TicksRoutine: UInt64;
+    /// <summary>x86: the thunk a replaced return address leads to; 0 on
+    /// x64.</summary>
+    ReturnThunk: UInt64;
     /// <summary>Routines timed, every module together.</summary>
     RoutinesTimed: Integer;
     /// <summary>Routines in scope not timed (no entry site, an exit no site
@@ -191,7 +195,6 @@ type
     procedure Fail(const Error: string);
     function  RuntimePath(Is64: Boolean): string;
     function  TryLoadRuntime(out Error: string): Boolean;
-    function  LineLevelRefusal(Is64: Boolean): string;
     procedure ConsiderAll;
     procedure Consider(const Module: TSessionModule);
     function  PlanModule(Base: UInt64; IsMain: Boolean; Map: TModuleCodeMap; out Routines: TArray<TArmedRoutine>;
@@ -219,7 +222,7 @@ type
     /// <param name="AcceptBytesLeftBehind">The owner accepted patches in a
     /// process attached to with killOnDetach false.</param>
     /// <param name="StartPaused">Nothing is recorded until resumed.</param>
-    /// <param name="LineLevel">Time every source line as well (64-bit targets).</param>
+    /// <param name="LineLevel">Time every source line as well.</param>
     constructor Create(const Environment: TCollectorEnvironment; Scope: TProfileScope; Store: TProfileStore;
       const Run: TStoreRunInfo; AcceptBytesLeftBehind, StartPaused: Boolean; LineLevel: Boolean = False);
     destructor Destroy; override;
@@ -459,9 +462,6 @@ begin
     Exit(False);
   end;
   var Is64 := T.TimingTargetIs64Bit;
-  Error := LineLevelRefusal(Is64);
-  if Error <> '' then
-    Exit(False);
   var Path := RuntimePath(Is64);
   Result := T.LoadTimingRuntime(Path, TTimingArenaDims.ForBitness(Is64), FRuntime, Error);
   if not Result then
@@ -482,17 +482,6 @@ begin
     FRuntime.ArenaSize div 1024]));
 end;
 
-// Line-level time is built for 64-bit targets only (owner decision 9: Win64
-// first); a 32-bit one is refused with the reason rather than timed per
-// routine behind the caller's back.
-function TTimingProfiler.LineLevelRefusal(Is64: Boolean): string;
-begin
-  Result := '';
-  if FLineLevel and not Is64 then
-    Result := 'line-level time ("level": "line") is built for 64-bit programs only, and this one is 32-bit: ' +
-      'leave level out to time it per routine';
-end;
-
 procedure TTimingProfiler.WriteHeaderField(Offset: Integer; Value: Cardinal);
 begin
   var T := Target;
@@ -509,13 +498,6 @@ begin
   end;
   if not TimeSourceUsable(Error) then
     Exit(False);
-  // Armed with a launch or an attach there is no process to ask yet: the
-  // program's file says its bitness.
-  if FLineLevel and AtLaunch and FileExists(FRun.ProgramPath) then begin
-    Error := LineLevelRefusal(ReadPEMachine(FRun.ProgramPath) <> IMAGE_FILE_MACHINE_I386);
-    if Error <> '' then
-      Exit(False);
-  end;
   try
     FRunId := FStore.BeginRun(FRun);
     FStore.SetSessionState('Collecting');
@@ -645,6 +627,8 @@ begin
   Options.LineSites := FLineLevel;
   var Plans: TArray<TTimingRoutinePlan>;
   var Unmapped: TArray<TTimingRoutinePlan>;
+  // Read before the plans: after them the map in hand may be gone.
+  var Serial := Map.Serial;
   if not FEnv.Analysis.TimingPlans(Base, Selected, Options, Plans, WhyNot) then
     Exit(False);
   if not FEnv.Analysis.UnmappedTimingPlans(Base, Options, Unmapped, WhyNot) then
@@ -652,10 +636,13 @@ begin
   // The plans make sure of the whole map, which rebuilds it when better debug
   // information has arrived since: the map in hand is then gone, and the
   // indexes the selection holds are another map's. The module is planned
-  // again at a later turn.
+  // again at a later turn. The rebuilt map can sit at the freed one's address
+  // (the memory manager reuses it): compared by reference it passed for the
+  // same map, and its first read raised ERangeError, intermittently, in a
+  // range-checked build. Compared by serial.
   var Current: TModuleCodeMap;
   var CanBecomeReady: Boolean;
-  if (not FEnv.Analysis.TryGetCodeMap(Base, Current, WhyNot, CanBecomeReady)) or (Current <> Map) or
+  if (not FEnv.Analysis.TryGetCodeMap(Base, Current, WhyNot, CanBecomeReady)) or (Current.Serial <> Serial) or
      (Length(Plans) <> Length(Selected)) then begin
     WhyNot := 'its code map was rebuilt while its routines were planned';
     Exit(False);
@@ -697,6 +684,8 @@ begin
     for var ExitPlan in Item.Plan.Exits do
       if ExitPlan.HasLine then
         Result := Result + [ExitPlan.LineRva];
+    if Item.Plan.HasThunkExitLine then
+      Result := Result + [Item.Plan.ThunkExitLineRva];
     for var Line in Item.Plan.Lines do
       Result := Result + [Line.LineRva];
   end;
@@ -833,12 +822,18 @@ begin
       Info.SpanLine := LineOf(Item, Plan.SpanLineRva);
       Inc(FLinesAtEntry);
     end;
+    // x86, the return address replaced: the line the thunk passes.
+    if FLineLevel and Plan.HasThunkExitLine then begin
+      Info.ExitLine := LineOf(Item, Plan.ThunkExitLineRva);
+      Inc(FLinesAtExit);
+    end;
     FRoutineInfos[Integer(Item.Id)] := Info;
     Add(tskEntry, Plan.Entry.Form, Plan.Entry.SiteRva, Plan.Entry.SpanLength, EntryId);
-    if Plan.ReplaceReturnAddress then
-      Continue;
-    for var ExitPlan in Plan.Exits do
-      Add(tskExit, ExitPlan.Form, ExitPlan.SiteRva, ExitPlan.SpanLength, ExitIdOf(Item, ExitPlan));
+    // A routine whose return address is replaced has no exit site: the thunk
+    // closes its frame.
+    if not Plan.ReplaceReturnAddress then
+      for var ExitPlan in Plan.Exits do
+        Add(tskExit, ExitPlan.Form, ExitPlan.SiteRva, ExitPlan.SpanLength, ExitIdOf(Item, ExitPlan));
     if not FLineLevel then
       Continue;
     Inc(FLinesWithoutSite, Plan.LinesWithoutSite);
@@ -1402,6 +1397,7 @@ begin
   Result.LoadMs := FRuntime.LoadMilliseconds;
   Result.RuntimeBase := FRuntime.ModuleBase;
   Result.TicksRoutine := FRuntime.TicksRoutine;
+  Result.ReturnThunk := FRuntime.ReturnThunk;
   Result.ReturnReplaced := FReplaced;
   Result.RoutinesNotTimed := FNotTimed;
   Result.SitesRefused := FRefused;

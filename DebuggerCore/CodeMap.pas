@@ -138,6 +138,7 @@ type
     FSecondRoutinesRefused: Integer;
     FBuildMs:             Double;
     FIsPart:              Boolean;
+    FSerial:              Int64;
     class function CreateEmpty(const ModuleName: string; RvaShift, ImageSize: UInt64): TModuleCodeMap; static;
     function  ToProviderRva(Rva: Cardinal): UInt64;
     procedure TakeLineRecords(const Records: TArray<TLineRecord>;
@@ -160,6 +161,8 @@ type
     function  InternUnit(UnitIds: TDictionary<string, Integer>; const UnitName: string): Integer;
     function  GetComplete: Boolean;
   public
+    /// <summary>An empty map with a serial of its own (see <c>Serial</c>).</summary>
+    constructor Create;
     /// <summary>Picks, from a module's providers in order of preference, the
     /// two a code map is built from.</summary>
     /// <remarks>A provider that supplies BOTH tables wins over an earlier one
@@ -323,6 +326,11 @@ type
 
     /// <summary>Module name given to <c>Build</c>.</summary>
     property ModuleName: string read FModuleName;
+    /// <summary>A number no other map of the process had or will have. A map
+    /// that replaced a freed one can sit at the freed one's address, so
+    /// whether a map is still the one in hand is a question of serials, never
+    /// of object references.</summary>
+    property Serial: Int64 read FSerial;
     /// <summary>Routines, sorted by <c>StartRva</c>, one per distinct start.
     /// Read-only: do not modify the array.</summary>
     property Routines: TArray<TCodeMapRoutine> read FRoutines;
@@ -630,6 +638,15 @@ begin
   {$IFOPT Q+}{$DEFINE CODEMAP_RESTORE_Q}{$Q-}{$ENDIF}{$IFOPT R+}{$DEFINE CODEMAP_RESTORE_R}{$R-}{$ENDIF}
   Result := UInt64(Rva) + FRvaShift;
   {$IFDEF CODEMAP_RESTORE_Q}{$Q+}{$UNDEF CODEMAP_RESTORE_Q}{$ENDIF}{$IFDEF CODEMAP_RESTORE_R}{$R+}{$UNDEF CODEMAP_RESTORE_R}{$ENDIF}
+end;
+
+var
+  GCodeMapSerial: Int64 = 0;
+
+constructor TModuleCodeMap.Create;
+begin
+  inherited Create;
+  FSerial := AtomicIncrement(GCodeMapSerial);
 end;
 
 class function TModuleCodeMap.CreateEmpty(const ModuleName: string;

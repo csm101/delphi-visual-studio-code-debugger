@@ -31,14 +31,34 @@
 // TIMING_LINE_NODE or line id), one per line and thread, whatever the call
 // path. Times are processor time stamp counter ticks (rdtsc); the debugger
 // converts them with a frequency it measures over the collection.
+//
+// While a thread is inside the runtime its slot says where the program stands
+// (InRuntime, SiteReturn, SiteSP), and the program's registers lie at fixed
+// places below SiteSP, where the stubs saved them (ProfRtStubs.pas): the
+// debugger reads them to show such a thread as the program (version 3: the x86
+// stubs and the return thunk got their fixed layout).
 
 interface
 
 const
   /// <summary>'DPRT' as a little-endian UInt32.</summary>
   TIMING_ARENA_MAGIC = $54525044;
-  /// <summary>Version of the layout below.</summary>
-  TIMING_ARENA_VERSION = 2;
+  /// <summary>Version of the layout below, and of the stubs' register layout
+  /// the debugger reads (ProfRtStubs.pas).</summary>
+  TIMING_ARENA_VERSION = 3;
+  /// <summary>The multiplier of the arena's hashes. A thread's first slot in
+  /// the thread hash is <c>((Tid shr 2) * TIMING_HASH_MULTIPLIER) and
+  /// ThreadHashMask</c>; the next ones follow it.</summary>
+  TIMING_HASH_MULTIPLIER = Cardinal(2654435761);
+  /// <summary><c>TTimingThread.InRuntime</c>: the thread is inside an event
+  /// (entry, exit, line). <c>SiteReturn</c> is the return address into the
+  /// trampoline, <c>SiteSP</c> the program's stack pointer at the site.</summary>
+  TIMING_IN_EVENT = 1;
+  /// <summary><c>TTimingThread.InRuntime</c>, x86: the thread is inside the
+  /// return thunk. <c>SiteReturn</c> is the program's own return address, where
+  /// the thunk returns to, <c>SiteSP</c> the stack pointer the routine's
+  /// <c>ret</c> left.</summary>
+  TIMING_IN_THUNK = 2;
   /// <summary>The routine of a thread's root node.</summary>
   TIMING_ROOT_ROUTINE = $FFFFFFFF;
   /// <summary>The bits of a pushed id that are the routine.</summary>
@@ -47,7 +67,7 @@ const
   /// replace the routine's return address with its thunk (the routine has an
   /// exit no site fits).</summary>
   TIMING_ID_REPLACE_RETURN = $40000000;
-  /// <summary>x64: set in the id an entry site pushes when the site is the
+  /// <summary>Set in the id an entry site pushes when the site is the
   /// routine's first call, retargeted (a routine without a frame that calls at
   /// once): the routine's own stack pointer at entry is the site's plus the
   /// routine's <c>EntryAdjust</c> (TTimingRoutineInfo).</summary>
@@ -129,12 +149,12 @@ type
     Tid: UInt32;
     State: UInt32;                // TIMING_THREAD_LIVE / _GONE
     Depth: UInt32;                // shadow frames in use
-    InRuntime: UInt32;            // non-zero while the thread is inside the runtime
+    InRuntime: UInt32;            // non-zero while the thread is inside the runtime: TIMING_IN_EVENT / TIMING_IN_THUNK
     RootNode: UInt32;
     Epoch: UInt32;
     StackBase: UInt64;            // the TEB's stack base when the slot was claimed
-    SiteReturn: UInt64;           // while InRuntime: the return address into the trampoline
-    SiteSP: UInt64;               // while InRuntime: the program's stack pointer at the site
+    SiteReturn: UInt64;           // while InRuntime: the return address into the trampoline (in the thunk: the program's return address)
+    SiteSP: UInt64;               // while InRuntime: the program's stack pointer at the site (in the thunk: after the ret)
     Enters: UInt64;
     Leaves: UInt64;
     ExceptionLeaves: UInt64;
@@ -184,7 +204,7 @@ type
     EntryLine: UInt32;            // the line opened at entry (the record at the routine's first byte); 0 none
     SpanLine: UInt32;             // the last other line record before the entry site's end, opened after EntryLine; 0 none
     EntryAdjust: UInt32;          // TIMING_ID_ENTRY_ADJUSTED: bytes from the site's stack pointer to the routine's
-    Reserved: UInt32;
+    ExitLine: UInt32;             // x86, return replaced: the line the thunk passes before it closes the frame (the routine's `end` when it has no site); 0 none
   end;
   PTimingRoutineInfo = ^TTimingRoutineInfo;
 

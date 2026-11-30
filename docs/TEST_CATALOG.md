@@ -4686,12 +4686,12 @@ Through the MCP server:
       16 874 characters for the profiler tools and the `profile` properties
       (budget 17 400), 2 129 of instructions (budget 2 200).
 
-Not proven here: the debugger's call stack of an x86 frame whose return
-address is replaced (shows the thunk); a package loaded at run time while a
+Not proven here: a package loaded at run time while a
 timing collection runs (the code path is the one module loads take, untested
 with a package); a negative control for the exit-site SP rule in the live DLL
 (the seams exist only in-process). The stack walk of a thread stopped inside the
-runtime is in AW (x64).
+runtime is in AW (x64) and AX (x86); the x86 call stack, steps and samples
+through the return thunk are in AX.
 
 ## AW. Line-level time; the x64 limits of routine timing (PROFILER_COVERAGE_PLAN.md increment 15)
 
@@ -4739,13 +4739,13 @@ The DLL in the fixture (`TTimingProfilerTests`, x64 unless said):
       run: self of `LW_THREE` / `LW_ONE` in 2.1..3.9; no line with a total
       below its self; `LW_CALL`'s total over five times its self and at least
       `LineCallee`'s total).
-- [x] **Win32 refused** (`LineLevel_On32Bit_IsRefusedWithItsReason`: the launch
-      raises naming 64-bit and 32-bit; routine level on the same program runs
-      to its end).
+- [x] ~~**Win32 refused**~~ (`LineLevel_On32Bit_IsRefusedWithItsReason`): removed
+      with the Win32 remainder, which builds line level on x86 (AX).
 - [x] **A routine without a frame that calls at once, an anonymous method**
       (`FramelessRoutineThatCallsAtOnce_AndAnAnonymousMethod_AreTimed`, `-lines
-      5`, routine level: x64 `CallsAtOnce` 12 calls, `anonymous method at line
-      N` 9 calls) [x86, which has no entry on a call: `CallsAtOnce` untimed].
+      5`, routine level: `CallsAtOnce` 12 calls on both bitnesses since AX; x64
+      `anonymous method at line N` 9 calls) [x86: the anonymous method untimed,
+      the control that a MAP-only entry takes no multi-byte patch].
 - [x] **A stop inside the runtime** (`AStopInsideTheRuntime_ShowsTheProgramsFrames`,
       `-spin 3000`: an address breakpoint on the runtime's clock stops with the
       machine's `rip` on it [the control], while the call stack has no frame in
@@ -4771,6 +4771,94 @@ Not proven here: line-level time on a package loaded at run time; a finally
 block run by the system unwinder (passes without time: reasoned, not
 measured); the breakpoint path's cost without a collection (measured with
 `BreakpointHitCost`, not a test).
+
+## AX. The Win32 remainder of routine and line timing (PROFILER_COVERAGE_PLAN.md, decision 9)
+
+The same three units as AV, and `SampleWalkTests.pas`. Fixture
+`TimingSample.dpr`: new switches `-thunkloop <n>` (`ThunkTwice`, timed through
+the return thunk on x86: the cost of the thunk) and `-thunkspin <ms>`
+(`ThunkSpin`, a long-lived frame timed through the thunk), markers `LEAF_INC`,
+`OUTER_INC`, `OUTER_END`, `RUN_OUTER`, `THUNKSPIN_CALL`. Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Routine timing" ("The thunk in the debugger's
+stacks", "A thread stopped inside the runtime", "Line-level time").
+
+The runtime's rules (in-process, `TTimingRuntimeTests`):
+
+- [x] **The thunk passes the exit line** (`TheThunk_PassesTheExitLine`: a
+      replaced frame with `ExitLine` closes through `RtReturnThunk` with the
+      exit line passed once, the first line keeping the routine's spin, the
+      thread's slot left outside the runtime) [`NoThunkExitLine`: no pass,
+      fails].
+- [x] **An entry on a call with its return replaced**
+      (`AnEntryOnACall_WithItsReturnReplaced_ReplacesTheRoutinesOwnSlot`: both
+      bits, `EntryAdjust` a pointer: the routine's own slot holds the thunk, the
+      call's return address untouched, the thunk gives the routine's back)
+      [`EntryAdjust` 0: the call's slot replaced, fails].
+- [x] **The debugger's reader of the arena**
+      (`TheDebuggersReader_GivesTheReplacedReturnAddressBack`,
+      `TimingShadow.pas`: by slot, the replaced frames' return addresses; by
+      the stack pointer a `ret` leaves, the frame the thunk closes) [controls:
+      a frame not replaced, a slot no frame was entered at, another thread, a
+      `ret` of a frame not replaced: nothing].
+
+The walker (`TSampleWalkTests`, made-up image):
+
+- [x] **A slot that holds the thunk** (`X86_AReturnAddressTheTimingThunkReplaced_IsWalkedToTheProgramsCaller`:
+      a routine without a frame and its framed caller, both return addresses
+      the thunk's; the walk asks the mapper and is the program's chain, two
+      slots mapped) [without `swrReturnThunk`: not the chain; a stack of no
+      known thread: nothing mapped].
+
+The DLL in the fixture (`TTimingProfilerTests`, x86 unless said):
+
+- [x] **The call stack through the thunk** (`X86_ACallStackThroughTheThunk_IsTheProgramsChain`,
+      `-calls`, stopped in `Leaf` called from `Outer`: function and line of
+      every frame of the program equal the same stop without a collection, no
+      frame in the runtime) [control: the thread's stack holds the thunk;
+      `StopWalkRules` without `swrReturnThunk`: not the chain].
+- [x] **Steps** (`X86_StepsOutOfARoutineTimedThroughTheThunk_LandInItsCaller`:
+      a step out of `Outer` and a step over its `end` land where they land
+      without a collection, in `RunCalls`, the machine in the program)
+      [step out without `swrReturnThunk`; step over judged inside the runtime
+      (`StepJudgedInTimingRuntime`): elsewhere, the machine in the runtime].
+- [x] **A sampler's walk** (`X86_TheSamplersWalkThroughTheThunk_IsTheProgramsFrames`:
+      at the same stop, a `TStackSampler` with the engine's mapper
+      (`IStackSampleTarget.SampleReturnThunk`) has the program's frames of the
+      engine's walk, never the thunk, at least one slot mapped) [its table
+      without the rule: the thunk or other frames].
+- [x] **A sampling collection after a timing one** (`X86_SamplingAfterATimingCollection_WalksThroughTheThunk`,
+      `-thunkspin 8000`: timing ends while `ThunkSpin`'s return stays
+      replaced; the sampling collection that follows has `ThunkSpin` under the
+      main block and no sample in the runtime) [`SamplingSeamsForTests.
+      NoReturnMapper`: a runtime frame, or `ThunkSpin` under something else].
+- [x] **A stop inside the runtime** (`X86_AStopInsideTheRuntime_ShowsTheProgramsFrames`,
+      `-thunkspin 4000`: at the runtime's clock, in an entry event
+      (`ThunkTwice` under `ThunkSpin`'s call line) and in the thunk
+      (`ThunkSpin` at the line after the call); at the thunk's first
+      instruction, `ThunkSpin` at that line; no runtime frame) [control: the
+      machine's counter is in the runtime].
+- [x] **Line level, both bitnesses** (`LineLevel_HitsEqualTheProgramsOwn_ExceptionsAndRecursion`,
+      `LineLevel_SelfAndTotal_StandAsTheirWork`: the AW checks on x86 too,
+      `LineWork`'s `end` passed by the thunk; the anonymous method's line only
+      on x64).
+- [x] **A routine without a frame that calls at once, x86**
+      (`FramelessRoutineThatCallsAtOnce_AndAnAnonymousMethod_AreTimed`:
+      `CallsAtOnce`, `call CountAtOnce; ret`, entered through its call and
+      timed through the thunk, 12 calls).
+
+Through the MCP server (`TMcpTimingTests`):
+
+- [x] **`profile_annotate_source` of an x86 session timed per line**
+      (`ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal`, both
+      bitnesses: `LW_ONE` 30 hits, `LW_LOOP_BODY` 210, the header and the
+      status as on x64).
+
+Not proven here: the program's own stack tracer under a timing collection (it
+sees the thunk: documented, not mappable from outside); the few instructions of
+the thunk before `RtReturnThunk` finds its frame (shown as the runtime);
+anonymous-method bodies on x86 (left untimed on purpose); an `except` handler's
+line on x86 counted without time (measured through `LinesOutsideFrame`, 15 of
+15, not asserted line by line).
 
 ## What the suite does NOT prove (2026-08-08)
 

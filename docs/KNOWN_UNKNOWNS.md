@@ -2080,6 +2080,17 @@ Recorded 2026-11-29 with the fixes to the hold.
   flight while a condition calls a function loses its landing. Older than the
   hold; a step's run past a `rep` ending inside the call ends there with it.
 
+## Can an x86 anonymous method's entry be proven? — OPEN
+
+The body's entry is known only from the MAP (x86 has no `.pdata`), and the MAP
+names data in `.text` too (`..RunAnon$ActRec` is type data). The only
+instruction that reaches the body is a `jmp` in an interface adjustor stub
+(`add eax,-$0C; jmp body`) between RTTI bytes, reached only through the
+interface method table. So timing leaves these bodies untimed (2026-11-30).
+A possible proof, not built: match a relocated method-table pointer to an
+`add eax|[esp+4], imm; jmp body` stub. Coverage already gives such entries
+only `$CC` forms.
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:

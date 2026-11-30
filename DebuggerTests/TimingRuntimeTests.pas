@@ -71,13 +71,30 @@ type
     // exit with a line records that line's pass. Control: without the
     // adjustment the exit finds no frame of its own.
     [Test] procedure EntryLines_TheEntryOnACall_AndTheExitLine;
+
+    // The Win32 remainder. x86, line level: a routine whose return address is
+    // replaced passes its exit line (its `end`, which has no site) as the thunk
+    // closes it -- one pass, inside the frame -- and the thread's slot is left
+    // as it was. Control: a thunk that does not pass it.
+    [Test] procedure TheThunk_PassesTheExitLine;
+    // x86: an entry on a call (a routine without a frame that calls at once)
+    // whose return address is replaced: the routine's own slot, the site's
+    // stack pointer plus EntryAdjust, holds the thunk, the call's return
+    // address is untouched, and the thunk gives the routine's back. Control:
+    // EntryAdjust 0 replaces the call's return address instead.
+    [Test] procedure AnEntryOnACall_WithItsReturnReplaced_ReplacesTheRoutinesOwnSlot;
+    // What the debugger reads of the arena (TimingShadow.pas): the program's
+    // return address of a replaced frame, by its slot and by the stack pointer
+    // the routine's ret leaves; nothing for a frame not replaced, another slot
+    // or another thread (the controls).
+    [Test] procedure TheDebuggersReader_GivesTheReplacedReturnAddressBack;
   end;
 
 implementation
 
 uses
   System.SysUtils, System.Classes, Winapi.Windows,
-  TimingArena, ProfRtCore;
+  TimingArena, ProfRtCore, TimingShadow;
 
 const
   MAX_THREADS = 8;
@@ -583,6 +600,130 @@ begin
   Assert.AreEqual('', Problem, 'with the adjustment');
   Problem := Run(0);
   Assert.AreNotEqual('', Problem, 'negative control: without the adjustment the check must fail');
+end;
+
+procedure TTimingRuntimeTests.TheThunk_PassesTheExitLine;
+const
+  ORIGINAL = $12345678;
+var
+  Stack: array[0..15] of NativeUInt;
+
+  function Run: string;
+  begin
+    NewArena;
+    for var Line in [LINE_1, LINE_3] do
+      SetLineRoutine(Line, ID_A);
+    RoutineInfo(ID_A).EntryLine := LINE_1;
+    RoutineInfo(ID_A).ExitLine := LINE_3;
+    FillChar(Stack, SizeOf(Stack), 0);
+    var Slot := NativeUInt(@Stack[8]);
+    Stack[8] := ORIGINAL;
+    RtEnter(ID_A or TIMING_ID_REPLACE_RETURN, Slot, 0);
+    Spin;
+    var Back := RtReturnThunk(Slot + SizeOf(NativeUInt));
+    Result := '';
+    if Back <> ORIGINAL then
+      Result := Format('the thunk gave $%x back, not $%x; ', [Back, ORIGINAL]);
+    if CallsOf(NodeOf(ID_A)) <> 1 then
+      Result := Result + 'the frame was not closed; ';
+    if LineFigures(LINE_3).Calls <> 1 then
+      Result := Result + Format('the exit line has %d pass(es), expected 1; ', [LineFigures(LINE_3).Calls]);
+    if LineFigures(LINE_1).Total < 2000 then
+      Result := Result + 'the first line did not keep the routine''s spin; ';
+    if MyThread.InRuntime <> 0 then
+      Result := Result + 'the thread is left inside the runtime';
+  end;
+
+begin
+  var Problem := Run;
+  Assert.AreEqual('', Problem, 'with the rule');
+  RtSeamsForTests.NoThunkExitLine := True;
+  Problem := Run;
+  Assert.AreNotEqual('', Problem, 'negative control: a thunk that does not pass the exit line must fail the check');
+end;
+
+procedure TTimingRuntimeTests.AnEntryOnACall_WithItsReturnReplaced_ReplacesTheRoutinesOwnSlot;
+const
+  ROUTINES_RETURN = $12345678;
+  CALLS_RETURN = $0BADF00D;
+var
+  Stack: array[0..15] of NativeUInt;
+
+  // `call` at once: the call pushed its return address one pointer below the
+  // routine's own (EntryAdjust: the pointer). Told: what the routine's entry
+  // says.
+  function Run(Told: Cardinal): string;
+  begin
+    NewArena;
+    RoutineInfo(ID_A).EntryAdjust := Told;
+    FillChar(Stack, SizeOf(Stack), 0);
+    Stack[8] := ROUTINES_RETURN;
+    Stack[7] := CALLS_RETURN;
+    var CallSP := NativeUInt(@Stack[7]);
+    RtEnter(ID_A or TIMING_ID_ENTRY_ADJUSTED or TIMING_ID_REPLACE_RETURN, CallSP, 0);
+    Result := '';
+    if (Stack[8] <> FAKE_THUNK) or (Stack[7] <> CALLS_RETURN) then
+      Result := Format('slots $%x / $%x: the routine''s own is not the thunk''s, or the call''s was touched; ',
+        [Stack[8], Stack[7]]);
+    // The callee returns (the call's address popped), then the routine's ret.
+    var Back := RtReturnThunk(NativeUInt(@Stack[8]) + SizeOf(NativeUInt));
+    if Back <> ROUTINES_RETURN then
+      Result := Result + Format('the thunk gave $%x back; ', [Back]);
+    if CallsOf(NodeOf(ID_A)) <> 1 then
+      Result := Result + 'the frame was not closed';
+  end;
+
+begin
+  var Problem := Run(SizeOf(NativeUInt));
+  Assert.AreEqual('', Problem, 'with the adjustment');
+  Problem := Run(0);
+  Assert.AreNotEqual('', Problem, 'negative control: without the adjustment the check must fail');
+end;
+
+procedure TTimingRuntimeTests.TheDebuggersReader_GivesTheReplacedReturnAddressBack;
+const
+  ORIGINAL_A = $12345678;
+  ORIGINAL_B = $0BADF00D;
+var
+  Stack: array[0..31] of NativeUInt;
+begin
+  FillChar(Stack, SizeOf(Stack), 0);
+  var SlotA := NativeUInt(@Stack[24]);
+  var SlotB := NativeUInt(@Stack[16]);
+  var SlotC := NativeUInt(@Stack[8]);
+  Stack[24] := ORIGINAL_A;
+  Stack[16] := ORIGINAL_B;
+  Stack[8] := ORIGINAL_B;
+  // A replaced, B not, C replaced (a frame an exception left, below B).
+  RtEnter(ID_A or TIMING_ID_REPLACE_RETURN, SlotA, 0);
+  RtEnter(ID_B, SlotB, 0);
+  RtEnter(ID_C or TIMING_ID_REPLACE_RETURN, SlotC, 0);
+  var Read: TTimingArenaRead :=
+    function(Offset: UInt64; Buf: Pointer; Size: NativeUInt): Boolean
+    begin
+      Move((PByte(Arena) + Offset)^, Buf^, Size);
+      Result := True;
+    end;
+  var Tid := GetCurrentThreadId;
+  var Original: UInt64;
+  Assert.IsTrue(TimingReplacedReturn(Read, Tid, SlotA, Original) and (Original = ORIGINAL_A),
+    'A''s slot gives A''s return address');
+  Assert.IsTrue(TimingReplacedReturn(Read, Tid, SlotC, Original) and (Original = ORIGINAL_B),
+    'C''s slot gives C''s return address');
+  Assert.IsFalse(TimingReplacedReturn(Read, Tid, SlotB, Original), 'control: B''s return address was not replaced');
+  Assert.IsFalse(TimingReplacedReturn(Read, Tid, SlotA + SizeOf(NativeUInt), Original),
+    'control: no frame was entered at that slot');
+  Assert.IsFalse(TimingReplacedReturn(Read, Tid + 4, SlotA, Original), 'control: another thread has no frames');
+  // A's ret: the stack pointer above its slot; B and C, deeper, were left by an
+  // exception. The thunk closes A.
+  Assert.IsTrue(TimingThunkReturn(Read, Tid, SlotA + SizeOf(NativeUInt), Original) and (Original = ORIGINAL_A),
+    'at the thunk after A''s ret: A''s return address');
+  // C's ret: C is the frame that closes.
+  Assert.IsTrue(TimingThunkReturn(Read, Tid, SlotC + SizeOf(NativeUInt), Original) and (Original = ORIGINAL_B),
+    'at the thunk after C''s ret: C''s return address');
+  // B's ret: B was not replaced; no thunk returns from it.
+  Assert.IsFalse(TimingThunkReturn(Read, Tid, SlotB + SizeOf(NativeUInt), Original),
+    'control: B did not return through the thunk');
 end;
 
 initialization

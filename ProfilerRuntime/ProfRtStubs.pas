@@ -24,9 +24,17 @@
 // (TWinDebugger.MapOutOfTimingRuntime): the runtime's own frames have no
 // unwind data a walker could cross.
 //
+// x86: the same idea, below the site's stack pointer S: ebp at S - 12, then
+// the flags, eax, ecx, edx, ebx, esi and edi at S - 16 down to S - 40 (S - 4 is
+// the id, S - 8 the return address into the trampoline).
+//
 // x86 only: ProfRtReturnThunk is where a routine whose return address was
 // replaced returns to. It asks the logic for the original address, writes it
 // into a slot it reserved on the stack, restores everything and returns there.
+// Below the stack pointer T the routine's `ret` left: the slot at T - 4, then
+// ebp at T - 8 and the flags, eax, ecx, edx, ebx, esi and edi down to T - 36;
+// the logic records T and the original address in the thread's slot while it
+// closes the frame (TIMING_IN_THUNK).
 //
 // ProfRtAttach is called once by the debugger, through a call it makes in the
 // target, with the arena it allocated: it records the arena and writes the
@@ -60,7 +68,7 @@ uses
 
 const
   /// <summary>Written into the header at attach.</summary>
-  PROFRT_RUNTIME_VERSION = 2;
+  PROFRT_RUNTIME_VERSION = 3;
 
 {$IFDEF CPUX64}
 
@@ -209,74 +217,112 @@ end;
 
 {$ELSE}
 
+// The three stubs are the same but for the routine they call. The layout of
+// the saved registers is the debugger's to read (see the unit's header); keep
+// the order of the pushes. ebx, esi, edi and ebp are the logic's to preserve;
+// they are saved here all the same, so that every register of the program has
+// its fixed place.
+
 procedure ProfRtEnterStub;
 asm
+  push ebp
   pushfd
   push eax
   push ecx
   push edx
-  // [esp + 16] return into the trampoline, [esp + 20] the id, esp + 24 the site.
-  mov eax, dword ptr [esp + 20]
-  lea edx, [esp + 24]
-  mov ecx, dword ptr [esp + 16]
+  push ebx
+  push esi
+  push edi
+  // [esp + 32] return into the trampoline, [esp + 36] the id, esp + 40 the site.
+  mov eax, dword ptr [esp + 36]
+  lea edx, [esp + 40]
+  mov ecx, dword ptr [esp + 32]
   call RtEnter
+  pop edi
+  pop esi
+  pop ebx
   pop edx
   pop ecx
   pop eax
   popfd
+  pop ebp
   ret 4
 end;
 
 procedure ProfRtLeaveStub;
 asm
+  push ebp
   pushfd
   push eax
   push ecx
   push edx
-  mov eax, dword ptr [esp + 20]
-  lea edx, [esp + 24]
-  mov ecx, dword ptr [esp + 16]
+  push ebx
+  push esi
+  push edi
+  mov eax, dword ptr [esp + 36]
+  lea edx, [esp + 40]
+  mov ecx, dword ptr [esp + 32]
   call RtLeave
+  pop edi
+  pop esi
+  pop ebx
   pop edx
   pop ecx
   pop eax
   popfd
+  pop ebp
   ret 4
 end;
 
 procedure ProfRtLineStub;
 asm
+  push ebp
   pushfd
   push eax
   push ecx
   push edx
-  mov eax, dword ptr [esp + 20]
-  lea edx, [esp + 24]
-  mov ecx, dword ptr [esp + 16]
+  push ebx
+  push esi
+  push edi
+  mov eax, dword ptr [esp + 36]
+  lea edx, [esp + 40]
+  mov ecx, dword ptr [esp + 32]
   call RtLine
+  pop edi
+  pop esi
+  pop ebx
   pop edx
   pop ecx
   pop eax
   popfd
+  pop ebp
   ret 4
 end;
 
 procedure ProfRtReturnThunk;
 asm
-  // A slot for the address to return to, then what the logic may change.
+  // A slot for the address to return to, then the program's registers.
   push eax
+  push ebp
   pushfd
   push eax
   push ecx
   push edx
-  // The stack pointer the routine's `ret` left: above the five pushes.
-  lea eax, [esp + 20]
+  push ebx
+  push esi
+  push edi
+  // The stack pointer the routine's `ret` left: above the nine pushes.
+  lea eax, [esp + 36]
   call RtReturnThunk
-  mov dword ptr [esp + 16], eax
+  mov dword ptr [esp + 32], eax
+  pop edi
+  pop esi
+  pop ebx
   pop edx
   pop ecx
   pop eax
   popfd
+  pop ebp
   ret
 end;
 

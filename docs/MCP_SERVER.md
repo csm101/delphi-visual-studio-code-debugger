@@ -1039,8 +1039,7 @@ thread and per call path the calls and the time.
 **Arming.** The same tools with `mode: "timing"`: `profile` on a launch or
 attach tool, `profile_start`, `profile_run`. It takes `include`, `exclude`,
 `name`, `startPaused`, `level` (`"line"`: time per source line as well,
-increment 15, 64-bit programs only -- a 32-bit one is refused at the launch with
-the reason) and `acceptBreakpointBytesLeftBehind` (required in a
+increment 15, both bitnesses) and `acceptBreakpointBytesLeftBehind` (required in a
 process attached with `killOnDetach` false: the entry and exit patches stay
 if the debugger dies); `appendTo`, `reference`, `exactCounts` and `intervalMs`
 are refused by name. The runtime is loaded at a stop: a launch or attach
@@ -1082,9 +1081,12 @@ outermost activation of the line on a thread only, so a line that recurses into
 its own routine is not counted twice. A line no probe fits shows blank: its
 time is in the line before it. A pass of a line whose routine is not the
 thread's top frame (a `finally` block the system unwinder runs during an
-exception) counts as a pass with no time (`lines.passesOutsideFrame`). About
-17-33 ns per line pass on x64 (`TimingCost -run -line`), in the figures: a
-program made of short lines in hot loops runs tens of times slower (29x for
+exception; on x86 also the lines of an `except` handler, which Delphi runs on
+the exception dispatcher's stack) counts as a pass with no time
+(`lines.passesOutsideFrame`). On x86 the `end` of a routine timed through its
+return address is passed by the runtime's thunk. About 17-33 ns per line pass
+on x64 and 22-45 ns on x86 (`TimingCost -run -line`), in the figures: a program
+made of short lines in hot loops runs tens of times slower (29x / 27x for
 `PrebuildIdx -verify`), so narrow the scope to the routines the routine level
 named.
 
@@ -1114,14 +1116,16 @@ how: the program ended; 3.400 ticks per ns; threads 1, nodes 21 of 524288; dropp
 ```
 
 **What is not timed** (`routinesNotTimed`): a routine too short for two
-patches, on x64 a routine one of whose exits takes no patch, and on x86 a
-routine without a frame whose first instruction is followed by a call and the
-bodies of anonymous methods. On x64 such a routine is entered through its first
-call, retargeted, and an anonymous method's body (known from `.pdata`) is timed
-as a routine named `<unit>.anonymous method at line N`. On x86 a routine whose exit takes no patch is timed through its
-return address (`returnAddressReplaced`): while the collection runs, the
-program's own stack traces and the debugger's call stack show the runtime's
-thunk in place of that routine's caller.
+patches, on x64 a routine one of whose exits takes no patch, and on x86 the
+bodies of anonymous methods (only a MAP names their entry, and nothing in the
+code proves it). A routine without a frame whose first instruction is followed
+by a call is entered through that call, retargeted, on both bitnesses; on x64
+an anonymous method's body (known from `.pdata`) is timed as a routine named
+`<unit>.anonymous method at line N`. On x86 a routine whose exit takes no patch
+is timed through its return address (`returnAddressReplaced`): while such a
+frame lives, the program's own stack traces show the runtime's thunk
+(`DelphiProfRt32.dll`) in place of that routine's caller. The debugger's call
+stack, its steps and the sampler map it back to the caller.
 
 No raw DAP identifiers cross the boundary: frames carry a semantic `index`,
 breakpoints a `file|line` id, variables a formatted value.

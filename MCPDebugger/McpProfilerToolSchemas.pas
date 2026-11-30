@@ -55,8 +55,7 @@ begin
     [Prop('mode', 'string', '"coverage" (default), "sampling" or "timing". Sampling takes name, startPaused, ' +
        'intervalMs; timing name, startPaused, include, exclude, level.'),
      Prop('intervalMs', 'integer', 'Sampling: milliseconds between samples. Default 1.'),
-     Prop('level', 'string', 'Timing: "routine" (default) or "line": hits, self and total per source line too ' +
-       '(64-bit programs).'),
+     Prop('level', 'string', 'Timing: "routine" (default) or "line": hits, self and total per source line too.'),
      ArrayProp('include', 'What to measure, as kind:pattern entries with * and ?: unit:, file:, class:, ' +
        'routine:, module: (no kind = unit). Default: every source file under the session''s sourceRoot; ' +
        'without a sourceRoot, the main module.', ItemsOfType('string')),
