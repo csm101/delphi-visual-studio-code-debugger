@@ -912,6 +912,27 @@ release with `Setup.exe` (owner, 2026-11-29; not scheduled yet):
   - Windows only: on another OS the server is not started and the plugin says
     why.
 
+A shared results viewer (owner, 2026-12-01; not scheduled yet):
+
+- **`mca-profiler-viewer`**, a repository of its own for the desktop viewer of
+  profiling and coverage results (today NapGui, inside
+  `net-android-debugger-profiler\gui`). Named after neither language because
+  it serves both products, which write the same database schema.
+  - It holds the viewer and the **schema specification**, versioned: the one
+    source of truth that both profilers test their databases against (today
+    this repository compares column by column with the other repository's
+    `ResultSchema.cs`, and `DebuggerTests\ViewerCheck` compiles the viewer's
+    store unit from a sibling folder).
+  - **Not a git submodule** of either profiler: neither compiles the viewer,
+    only its executable is needed; the viewer depends on DevExpress, which an
+    open-source repository must not require to build; and the schema is code
+    in C# there and in Delphi here, so only the specification can be shared.
+  - The installers may offer to download the viewer from its own releases.
+  - It needs: a coverage mode (today it shows a Delphi session as mode
+    "Unknown" with no report), per-line hits joined through
+    `method_identity` / `source_file`, and the timing and sampling views over
+    the native tables.
+
 Everything below keeps its own status and is not scheduled ahead of these.
 
 Integration with delphi-devkit (DDK), in this order:
