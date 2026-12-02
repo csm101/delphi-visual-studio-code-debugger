@@ -182,6 +182,52 @@ recorded, and a count-based classification takes the first body local for the
 missing one. On x64 the offset's sign separates them (parameters above the
 frame, locals below): `MarkX64Parameters`.
 
+### Parameters of an x64 leaf routine — measured
+
+Measured 2026-12-02 with `DevTools\Disasm`, `DevTools\LocalsLookupProbe` and
+`dumpbin /unwindinfo` on routines that call nothing, built with dcc64 and dcc32,
+`-$O-` and `-$O+` (fixture: `BreakpointSample -leaf`).
+
+| shape | dcc64 `-$O-` | dcc64 `-$O+` |
+|---|---|---|
+| no local, no call (method or procedure) | no frame: `.pdata` entry whose `UNWIND_INFO` has 0 codes, prologue size 0, no frame register; starts with one store per register parameter into its home slot | no frame; parameters stay in their registers |
+| a local or a `Result` | a frame (`push rbp; sub rsp, N; mov rbp, rsp`, `SET_FPREG`) like any routine | locals in registers |
+| a value record > 4 bytes | the callee copies it: a frame, the record at a negative offset | -- |
+| nested procedure | always a frame (`push rbp; mov rbp, rsp`) | -- |
+| pure `asm` body | no store, and no record of any parameter (named or not) | same |
+
+- **A leaf does have unwind data.** dcc64 emits a `.pdata` entry for every
+  routine, a leaf included: `UNWIND_INFO` version 1, no flag, `CountOfCodes`
+  0, `FrameRegister` 0. That is the test the engine uses (`RoutineIsLeaf`); the
+  absence of `push rbp` alone does not make a leaf.
+- **The record offsets are those of a frame that does not exist.** Self +16,
+  then +24, +32, +40 for the register parameters, +48 for the fifth: the
+  offsets a routine with `push rbp; mov rbp, rsp` and no allocation would have.
+  So the base is `rsp - 8` with the rsp of the entry, which in a leaf is the rsp
+  of every instruction; the home slot of the first parameter is `rsp + 8`.
+- **The stores** (`-$O-`), in parameter order and before anything else, all
+  under the `begin` line record: `mov [rsp+8], rcx` (8 bytes, `48 89 4C 24 08`),
+  `mov [rsp+10h], edx` (4, `89 54 24 10`), `mov [rsp+18h], r8b` (1,
+  `44 88 44 24 18`), `mov [rsp+20h], r9w` (2, `66 44 89 4C 24 20`),
+  `movsd [rsp+8], xmm0` (`F2 0F 11 44 24 08`), `movss [rsp+10h], xmm1`
+  (`F3 0F 11 4C 24 10`). A stack parameter is then copied onto itself
+  (`mov eax, [rsp+28h]; mov [rsp+28h], eax`). Until its store a register
+  parameter's home slot holds whatever the caller left there -- measured: the
+  value of the previous call.
+- **`-$O+`**: a register parameter has no record at all; a stack parameter has
+  one (+48 for the fifth) and is read through rsp (`add ecx, [rsp+28h]`).
+- **dcc32**: `-$O-` gives every routine a frame (`push ebp; mov ebp, esp; add
+  esp, -N`) and spills the register parameters below ebp (Self -4); `-$O+`
+  keeps a leaf's register parameters in registers with no record, and a routine
+  with stack parameters gets a frame (records +8, +12). No x86 leaf reads
+  anything through esp.
+- **A `const` record parameter larger than 4 bytes is a pointer** on both
+  bitnesses (x64: `mov [rsp+10h], rdx` then `mov rax, [rsp+10h]; add ecx,
+  [rax+4]` for an 8-byte record; x86 the same through `[ebp-8]`), while its
+  record is typed as the record itself. A value record of 8 bytes or more is
+  copied by the callee and its record names the copy. Not read correctly yet:
+  `KNOWN_UNKNOWNS.md`, "A const record parameter passed by reference".
+
 ### How the line tables are stored — and what they used to cost
 
 Two tables come out of `SST_SOURCE_MODULE`: RVA → (file, line), and

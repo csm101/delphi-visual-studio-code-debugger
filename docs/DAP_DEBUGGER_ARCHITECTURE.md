@@ -6840,9 +6840,49 @@ N + ExtraPushBytes + 16` as in a routine with a frame. The frame's stack
 pointer is what `StackWalk64` unwound for it (`TRawStackFrame.StackPtr`).
 Recognised by its first bytes (`RoutineHasNoFramePointer`: pushes of
 non-volatile registers other than `rbp`, then `sub rsp, imm`); the frame size
-still comes from the unwind data, as for any routine. Not covered: a LEAF
-routine, which does not even allocate and has no unwind data -- the frame-size
-probe does not recognise it and no locals are reported, as before.
+still comes from the unwind data, as for any routine.
+
+**A leaf routine** (one that calls nothing and, under `-$O-`, has no local)
+does not even allocate. dcc64 still gives it a `.pdata` entry, whose
+`UNWIND_INFO` has no code and no frame register: that is how it is recognised
+(`RoutineIsLeaf`, part of `RoutineHasNoFramePointer`), from the unwind data and
+not from the absence of a `push rbp`. Because that unwind data is valid,
+`ReadPrologInfo` accepts it with frame size 0, and before 0.10.0 its parameters
+were read at the caller's `rbp + offset`: `Self` read 761200320 and a
+parameter a code address. rsp never moves in a leaf, so the base is the stack
+pointer of frame 0 minus eight, the same rule as above with N = 0; the records
+give the offsets of a `push rbp` that was not made (`TD32_FORMAT_NOTES.md`,
+"Parameters of an x64 leaf routine"). The caller's frame is untouched by a
+leaf (StackWalk64 takes the return address at `[rsp]`, `rbp` is the caller's
+own), so its locals were right before and stay right.
+
+A leaf's register parameters are in memory only once it has stored them, and
+the stores are the first instructions of the routine (`mov [rsp+8], rcx`, ...).
+`CollectLocalsForFrame` decodes them (`DecodeLeafHomeStores`: the register the
+convention assigns to the slot, every width, `movsd`/`movss` for xmm) and, per
+record, by the slot it names (offset - 8 from rsp):
+
+| slot | value |
+|---|---|
+| 40 and up (a stack parameter) | memory, from the call on |
+| 8..32, stored, pc past the store | memory |
+| 8..32, stored, pc at or before the store | the register it arrives in, for a type whose value IS the register (ordinal, character, class, pointer, string, interface, dynamic array, a `var` parameter's pointer); otherwise unavailable, `<T: in rcx: not stored yet>` |
+| 8..32, never stored (an `asm` body, a shape not measured) | unavailable, `<T: kept in a register: the routine does not store it>` |
+| below 8 (a local of a routine with no frame) | unavailable, `<T: not in memory: the routine has no frame>` |
+
+An unavailable local carries its reason in `TLocalValue.Unavailable`, has no
+address and renders `<Type: reason>` in the Variables panel, the frame's
+arguments and an evaluation (where it is the error text); it never takes part
+in the shared-address check (`DropAddressCollisions` exempts every local
+without an address). With `-$O+` a leaf's register parameters have no record at
+all and the frame's arguments name them `<T: no debug record>`; a stack
+parameter has one and is read through rsp like any other. x86 needs none of
+this: dcc32 gives a routine that keeps its parameters in memory a frame.
+
+Not covered: a stop on the first instructions of a routine that HAS a frame,
+before its `mov rbp, rsp` (`push ebp` on x86) -- reached only by an address
+breakpoint or an instruction step; the step-into pivot runs past it
+(`KNOWN_UNKNOWNS.md`).
 
 **A finally funclet.** dcc64 emits a `finally` block a second time as a
 function of its own that the exception dispatch calls -- and `Exit` through
@@ -6877,8 +6917,11 @@ that turns the outer funclet's frame into the routine's. The thunk has no line
 record and its shape is not recognised; a stop there keeps the old base.
 
 Tests: `RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation`,
-`StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals`
-(`BreakpointSample -recurse`, `-locals`).
+`StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals`,
+`LeafRoutines_ShowTheirOwnSelfAndParameters_AndTheCallersLocals`
+(`BreakpointSample -recurse`, `-locals`, `-leaf`),
+`LeafHomeStores_DecodedFromTheMeasuredBytes`,
+`UnavailableLocal_RendersItsReason_AndIsNoCollision`.
 
 ### Cross-unit local disambiguation
 

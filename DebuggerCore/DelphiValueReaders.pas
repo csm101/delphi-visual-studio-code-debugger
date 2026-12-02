@@ -1705,6 +1705,12 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
   end;
 
 begin
+  // Known not to be readable here, and why: said, not read from somewhere else.
+  if V.Unavailable <> '' then begin
+    if V.TypeHint <> '' then
+      Exit(Format('<%s: %s>', [V.TypeHint, V.Unavailable]));
+    Exit(Format('<%s>', [V.Unavailable]));
+  end;
   // Register-allocated local. The value lives in a CPU register at
   // the current PC; we don't yet read the per-thread context register
   // table (Borland's RegId mapping needs verification), so just

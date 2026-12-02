@@ -578,6 +578,9 @@ end;
 
 function TExprEvaluator.LocalToExpr(const L: TLocalValue): TExprValue;
 begin
+  // A local the debugger knows it cannot read here: the reason is the error.
+  if L.Unavailable <> '' then
+    Exit(InvalidValue(Format('<%s: %s>', [L.TypeHint, L.Unavailable])));
   Result          := Default(TExprValue);
   Result.TypeHint    := L.TypeHint;
   Result.ValueKind     := L.TypeKind;

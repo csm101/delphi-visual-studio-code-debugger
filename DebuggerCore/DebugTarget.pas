@@ -264,6 +264,11 @@ type
                              // > 0 = register-allocated; runtime value
                              // read through GetRegisters instead of
                              // ReadProcessMemoryAt(Address).
+    Unavailable: string;     // '' = the value was read. Otherwise why it is
+                             // not readable at this point of the routine (an
+                             // x64 leaf that has not stored the parameter yet,
+                             // or never does): Address is 0, ValueValid False,
+                             // and the value renders as `<Type: reason>`.
   end;
 
   // WHICH mechanism produced a frame. Diagnostic only -- nothing branches on it

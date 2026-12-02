@@ -1939,13 +1939,6 @@ fixed.
   MCP server process: `RUNTESTS_TRACE_CHECKS` sees the runner only, so in
   those two a check exception that a `try..except` swallows (a symbol format
   skipped, a module's callback) shows in the log and nowhere else.
-- **A leaf routine shows no locals on x64.** A compiled routine that makes no
-  call and has no locals has no prologue and no unwind data
-  (`mov [rsp+8], ecx` is its first instruction); the frame-size probe does not
-  recognise it and the engine declines, as it does for a hand-written `asm`
-  body. Its parameters are in their home slots at `rsp+8`, `rsp+16`, ... once
-  spilled; telling a compiled leaf from an `asm` one that never spills them
-  is the open part.
 - **A funclet that is not shaped like dcc64's finally funclet keeps the old
   frame.** The routine's frame is found from the funclet's prologue
   (`push rbp`, pushes, `sub rsp`, `mov rbp, rsp`, then optionally
@@ -2108,15 +2101,6 @@ only `$CC` forms.
   binary's VCL is a system BPL not present here with the same build), so
   whether it is a type-index resolution across packages or a second record at
   the same offset is open.
-- **An x64 leaf method reads `Self` and its parameters from the caller's
-  frame.** Seen while building the fixture of the unread-parameter defect: a
-  method with no locals and no call has no `.pdata` entry and no frame, and at
-  a breakpoint in it `Self` read `761200320` (an integer, not the object) and
-  the parameter a code address -- the values at "rbp + offset" with the
-  caller's rbp. `CollectLocalsForFrame` reads them because `ReadPrologInfo`
-  accepts the routine. A method that calls something (every routine of the
-  field test) is not affected. To be decided: decline (as for a routine
-  without unwind data) or read through rsp.
 - **The x64 "not exported" frame label is untested on a real package.**
   `ExportExtentHolds` follows `.pdata` (chained parts back to the primary) and
   renders `module+$rva (not exported; after X+$off)` when the address is in a
@@ -2125,6 +2109,38 @@ only `$CC` forms.
   rtl290.map); no fixture stops in an unexported routine of an x64 module
   without symbols. A Delphi x64 `finally` funclet of an exported routine would
   also read "not exported" (it is a function of its own in `.pdata`).
+
+## Found while fixing the x64 leaf routines — OPEN
+
+Found 2026-12-02 (`TD32_FORMAT_NOTES.md`, "Parameters of an x64 leaf routine";
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Frames whose locals are not at rbp").
+
+- **A const record parameter passed by reference reads as if it were inline.**
+  Both bitnesses, any routine (not a leaf matter): a `const` record larger than
+  4 bytes is passed as a pointer, but its debug record types the slot as the
+  record, so the fields are read out of the pointer's own bytes
+  (`BreakpointSample -leaf`, `LeafParams`: `Pair.X` read -238027524 on x64,
+  10288352 on x86; `Big.C` 0 / 1). Measured on a scratch program: x64 `const`
+  records of 8 and 16 bytes by reference, of 4 bytes by value; value records of
+  8 bytes and more are copied by the callee and read right. On x64 the record's
+  positive offset plus a record size of 5 or more would identify the pointer;
+  on x86 a `const` 8-byte record (a 4-byte slot holding a pointer, `-8`) and a
+  value one (the 8-byte copy, `-12`) are both parameter records below ebp, and
+  nothing in the record says which is which. Wrong values today; neither
+  bitness is decided.
+- **A stop before a routine's frame is set up reads the caller's frame.** Read
+  from the code, not reproduced: at the first instructions of a routine WITH a
+  frame, before `mov rbp, rsp` (x86: `mov ebp, esp`), frame 0's base is still
+  the caller's `rbp`, so its parameters are read from the caller's frame. Only
+  an address breakpoint or an instruction step stops there (a source
+  breakpoint on `begin` and the step-into pivot run past it); a leaf is
+  handled (`SettledByLeafRule`). The unwind data's prologue size would say
+  where the frame exists.
+- **The arguments of an optimized x64 routine list the recorded ones first.**
+  `LeafOptimized(First, ..., Fifth)` (`-$O+`) reads `Fifth: 59, <Integer: no
+  debug record>, ...` x4: the missing parameters are appended after the
+  recorded one instead of standing in their declared places. Values are
+  right; the order is not.
 
 ## Profiler and code coverage — what the plan still assumes
 

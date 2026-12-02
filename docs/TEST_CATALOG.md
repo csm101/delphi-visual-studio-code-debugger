@@ -4925,6 +4925,48 @@ frame (`.pdata` places an address in another routine; implemented, no fixture
 stops there); `CMShowingChanged`'s `LRect` shown with a wrong type
 (`KNOWN_UNKNOWNS.md`); a console program detached after a launch.
 
+## AZ. x64 leaf routines: Self and the parameters from the leaf's own stack (0.10.0)
+
+A routine that calls nothing has no frame on x64; its parameters were read at
+the caller's `rbp + offset` (`Self` read 761200320). Mechanism in
+`DAP_DEBUGGER_ARCHITECTURE.md`, "Frames whose locals are not at rbp (x64)";
+the measured shapes in `TD32_FORMAT_NOTES.md`, "Parameters of an x64 leaf
+routine". The bracket is the negative control.
+
+- [x] **A leaf's Self and parameters, its frame's arguments, the caller's
+      locals** (`TBreakpointPlacementTests.LeafRoutines_ShowTheirOwnSelfAndParameters_AndTheCallersLocals`,
+      `BreakpointSample -leaf`, both bitnesses, `-$O-` with one routine
+      `{$O+}`): `TLeafHolder.Bump(Delta)` twice, `TwoLines(Delta, Factor)`
+      stopped at its first and second line, `Sum(A, B)` with a local (a frame
+      on x64 too), `LeafParams(const Text; var Total; const Pair; const Big;
+      Extra)` (a `var` parameter and a fifth, stack-passed one), and
+      `LeafOptimized(First, ..., Fifth)` built `-$O+`. At each stop: `Self` is
+      the `TLeafHolder` and `Self.FCount` has the program's value, every
+      parameter reads its value, the frame's arguments name them with those
+      values, and the caller's locals (`Total`, `Pair`, `Big.C`,
+      `Holder.FCount`) read right. x64 also: an address breakpoint on Bump's
+      first byte, before its stores, takes Self from rcx and Delta from rdx;
+      `-$O+`: `Fifth: 59` through rsp. x86: the optimized routine's frame shows
+      its declared signature (no record says which are parameters) [leaf rule
+      off: `Self: 3377128, Delta: 0`, `Text` garbage, `Fifth: 1114128` -- the
+      field symptom, x64 only; stores ignored: Delta reads 5 at the first byte
+      of the second call, the previous call's value].
+- [x] **The stores a leaf starts with**
+      (`TValueReaderTests.LeafHomeStores_DecodedFromTheMeasuredBytes`: the
+      bytes dcc64 emits for 8-, 4-, 1- and 2-byte stores and for `movsd` /
+      `movss`, each with its slot, register, width and end; none decoded from
+      an optimized body, an `asm` body, a frame, the wrong register for the
+      slot, or a stack parameter copied onto itself).
+- [x] **An unavailable local** (`TValueReaderTests.UnavailableLocal_RendersItsReason_AndIsNoCollision`:
+      renders `<Integer: in rdx: not stored yet>`; two locals without an
+      address are not dropped as sharing one).
+
+Not proven here: the reasons `kept in a register` and `not in memory` (no
+compiled leaf has a record without a store, or a local without a frame: an
+`asm` leaf has no record at all), an xmm parameter before its store, and a
+`const` record passed by reference, which reads wrong on both bitnesses and in
+any routine (`KNOWN_UNKNOWNS.md`, "Found while fixing the x64 leaf routines").
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

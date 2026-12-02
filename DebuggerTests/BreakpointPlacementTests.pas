@@ -113,6 +113,14 @@ type
     // parameter is a local, with its value, and the frame's arguments name it;
     // the control method, whose parameter clashes with nothing, alike.
     [Test] procedure AParameterNamedLikeAPropertyOfItsClass_IsListedWithItsValue;
+    // docs/TEST_CATALOG.md, "AZ". BreakpointSample -leaf: routines that call
+    // nothing, on x64 without a frame (Self read 761200320 and a parameter a
+    // code address: the caller's frame). Both bitnesses, stopped at their
+    // lines: Self is the object, each parameter has its value, the frame's
+    // arguments read the same, and the caller's locals stay right. x64: a
+    // stop at the first byte of a leaf takes the parameters from the
+    // registers they arrive in.
+    [Test] procedure LeafRoutines_ShowTheirOwnSelfAndParameters_AndTheCallersLocals;
     // Field test, Vega (docs/TEST_CATALOG.md, "AY"): "No debug info for module"
     // was said for every system DLL, and once per load of a module loaded over
     // and over. BreakpointSample -reload: three loads of NoDebugLib.dll, each
@@ -2554,6 +2562,147 @@ begin
       end;
       var Ended: Boolean;
       RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointPlacementTests.LeafRoutines_ShowTheirOwnSelfAndParameters_AndTheCallersLocals;
+// BreakpointSample -leaf. RunLeaf calls Bump(5), Bump(6), TwoLines(23, 2),
+// Sum(19, 29), LeafParams('abc', Total, Pair, Big, 31) and, built with -$O+,
+// LeafOptimized(41, 43, 47, 53, 59); its own locals are Total = 7, Pair =
+// (11, 13), Big.C = 17 and Holder. On x64 the second Bump is also stopped at
+// its first byte, before it has stored its parameters.
+type
+  TExpectedValue = record
+    Frame: Integer;      // -1: the stopped frame; 1: the caller
+    Expr:  string;
+    Value: string;
+  end;
+  TExpectedStop = record
+    Marker:    string;            // '' for the stop at the first byte of Bump
+    Arguments: TArray<string>;    // what the stopped frame's arguments contain
+    Values:    TArray<TExpectedValue>;
+  end;
+
+  function Here(const Expr, Value: string): TExpectedValue;
+  begin
+    Result.Frame := -1;
+    Result.Expr  := Expr;
+    Result.Value := Value;
+  end;
+
+  function InCaller(const Expr, Value: string): TExpectedValue;
+  begin
+    Result.Frame := 1;
+    Result.Expr  := Expr;
+    Result.Value := Value;
+  end;
+
+  function Stop(const Marker: string; const Arguments: TArray<string>;
+    const Values: TArray<TExpectedValue>): TExpectedStop;
+  begin
+    Result.Marker    := Marker;
+    Result.Arguments := Arguments;
+    Result.Values    := Values;
+  end;
+
+  // Self among the locals of the stopped frame: the object, of its class.
+  function SelfIsTheObject(Session: TDebugSession): Boolean;
+  begin
+    for var Local in Session.GetLocals do
+      if SameText(Local.Name, 'Self') then
+        Exit(Local.Value.StartsWith('$') and Local.Value.Contains('TLeafHolder'));
+    Result := False;
+  end;
+
+  procedure CheckStop(Session: TDebugSession; const Wanted: TExpectedStop; const Where: string);
+  begin
+    if Wanted.Marker <> '' then
+      Check(CurrentStop(Session).Line = MarkerLine(SAMPLE_SOURCE, Wanted.Marker),
+        Format('%s: stopped at line %d', [Where, CurrentStop(Session).Line]));
+    for var Value in Wanted.Values do begin
+      var Got := ValueIn(Session, Value.Expr, Value.Frame);
+      Check(Got = Value.Value, Format('%s: %s in frame %d reads %s, the program has %s',
+        [Where, Value.Expr, Value.Frame, Got, Value.Value]));
+    end;
+    var Frames := Session.GetCallStack;
+    var Arguments := '';
+    if Length(Frames) > 0 then
+      Arguments := Frames[0].Arguments;
+    for var Part in Wanted.Arguments do
+      Check(Arguments.Contains(Part), Format('%s: the frame''s arguments read "%s", expected to contain "%s"',
+        [Where, Arguments, Part]));
+    if (Length(Wanted.Arguments) > 0) and Wanted.Arguments[0].StartsWith('Self') then
+      Check(SelfIsTheObject(Session) and Arguments.Contains('TLeafHolder'),
+        Format('%s: Self is not the TLeafHolder (arguments "%s")', [Where, Arguments]));
+  end;
+
+begin
+  var Expected: TArray<TExpectedStop> := [
+    Stop('BS_LEAF_METHOD',     ['Self: $', 'Delta: 5'], [Here('Delta', '5'), Here('Self.FCount', '0'),
+      InCaller('Total', '7'), InCaller('Pair.X', '11'), InCaller('Holder.FCount', '0')]),
+    // x64 only, inserted below: the first byte of Bump(6).
+    Stop('BS_LEAF_METHOD',     ['Self: $', 'Delta: 6'], [Here('Delta', '6'), Here('Self.FCount', '8'),
+      InCaller('Total', '7')]),
+    Stop('BS_LEAF_FIRST',      ['Self: $', 'Delta: 23', 'Factor: 2'], [Here('Delta', '23'), Here('Factor', '2'),
+      Here('Self.FCount', '17'), InCaller('Holder.FCount', '17')]),
+    Stop('BS_LEAF_SECOND',     ['Self: $', 'Delta: 23', 'Factor: 2'], [Here('Delta', '23'), Here('Factor', '2'),
+      Here('Self.FCount', '43')]),
+    Stop('BS_LEAF_WITH_LOCAL', ['Self: $', 'A: 19', 'B: 29'], [Here('A', '19'), Here('B', '29'),
+      Here('Self.FCount', '89')]),
+    // Pair and Big are passed by reference, on both bitnesses: the slot holds a
+    // pointer that the debug record types as the record itself, a reading
+    // that is not the leaf's (docs/KNOWN_UNKNOWNS.md, "A const record
+    // parameter passed by reference"). The caller's copies are checked.
+    Stop('BS_LEAF_PARAMS',     ['Text: ', 'Extra: 31'], [Here('Text', '''abc'''), Here('Total', '7'),
+      Here('Extra', '31'), InCaller('Total', '7'), InCaller('Pair.Y', '13'), InCaller('Big.C', '17')]),
+    // x64: the four register parameters have no record, the fifth is read
+    // through rsp. x86: a frame, and no record says which are parameters,
+    // so the frame shows the declared signature.
+    Stop('BS_LEAF_OPTIMIZED',  ['Fifth: 59'], [Here('Fifth', '59'), InCaller('Holder.FCount', '89')])];
+
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Stops := Copy(Expected);
+    if Is64 then
+      Insert(Stop('', ['Self: $', 'Delta: 6'], [Here('Delta', '6'), Here('Self.FCount', '8'), InCaller('Total', '7')]),
+        Stops, 1)
+    else
+      Stops[High(Stops)].Arguments := ['Integer, Integer, Integer, Integer, Integer'];
+    var Lines: TArray<Integer> := nil;
+    for var Marker in ['BS_LEAF_METHOD', 'BS_LEAF_FIRST', 'BS_LEAF_SECOND', 'BS_LEAF_WITH_LOCAL', 'BS_LEAF_PARAMS',
+                       'BS_LEAF_OPTIMIZED'] do
+      Lines := Lines + [MarkerLine(SAMPLE_SOURCE, Marker)];
+    var Session := StoppedAtEntryWith(Binary, SAMPLE_SOURCE, Lines, '-leaf');
+    try
+      var Reached := 0;
+      for var Wanted in Stops do begin
+        Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.State <> dsStopped then
+          Break;
+        Inc(Reached);
+        var Where := Format('%s, stop %d (%s)', [Binary.Caption, Reached, Wanted.Marker]);
+        if Wanted.Marker = '' then begin
+          Where := Format('%s, stop %d (the first byte of Bump)', [Binary.Caption, Reached]);
+          Check(CurrentStop(Session).IP = Session.GetCallStack[0].FuncEntryVA,
+            Where + ': not stopped at the routine''s first byte');
+        end;
+        CheckStop(Session, Wanted, Where);
+        // After the first stop in Bump, the first byte of its next call.
+        if Is64 and (Reached = 1) then
+          Check(Session.SetAddressBreakpoint(Session.GetCallStack[0].FuncEntryVA, '', '', '').Verified,
+            Where + ': the breakpoint on Bump''s first byte did not resolve');
+      end;
+      Check(Reached = Length(Stops), Format('%s: %d stop(s) instead of %d: %s',
+        [Binary.Caption, Reached, Length(Stops), HowItEnded]));
+      var Ended: Boolean;
+      var More := RunToTheEnd(Session, Ended);
+      Check(Length(More) = 0, Binary.Caption + ': stopped again after the last expected stop: ' + DescribeStops(More));
       Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
     finally
       EndSession(Session);

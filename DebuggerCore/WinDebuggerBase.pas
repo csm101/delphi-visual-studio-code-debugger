@@ -780,9 +780,15 @@ type
     // same offsets work from. Frames[I] was built from Raws[I].
     procedure AdjustFrameBasesForLocals(var Frames: TArray<TStackFrame>;
       const Raws: TArray<TRawStackFrame>);
-    // The routine at EntryVA allocates its frame without setting rbp:
-    // [push of non-volatile registers other than rbp]* then `sub rsp, imm`.
+    // The routine at EntryVA does not set rbp: a leaf (RoutineIsLeaf), or a
+    // routine that allocates its frame without it -- [push of non-volatile
+    // registers other than rbp]* then `sub rsp, imm`.
     function  RoutineHasNoFramePointer(EntryVA: UInt64): Boolean;
+    // x64. The routine at EntryVA is a leaf: its unwind data has no code at
+    // all (no push, no allocation, no frame register), so rsp is the same at
+    // every instruction of it as at its entry. dcc64 gives such a routine a
+    // .pdata entry all the same.
+    function  RoutineIsLeaf(EntryVA: UInt64): Boolean;
     // Pc lies in a finally funclet of the routine at RoutineEntryVA: a
     // function of its own in .pdata that the routine's scope table names.
     function  FuncletHolding(Pc, RoutineEntryVA: UInt64; out FuncletVA: UInt64): Boolean;
@@ -1787,6 +1793,42 @@ type
 function DropAddressCollisions(const Values: TArray<TLocalValue>;
   out Dropped: Integer): TArray<TLocalValue>;
 
+type
+  /// <summary>One store an x64 leaf routine makes of a register parameter into
+  /// its home slot, among the first instructions of the routine
+  /// (<c>mov [rsp+8], rcx</c>, <c>movsd [rsp+10h], xmm1</c>).</summary>
+  TLeafHomeStore = record
+    /// <summary>Displacement of the home slot from rsp at the entry: 8, 16, 24
+    /// or 32. In debug-record terms the record offset is Slot + 8.</summary>
+    Slot:    Integer;
+    /// <summary>Address of the store instruction.</summary>
+    StoreVA: UInt64;
+    /// <summary>Address of the instruction after it: from here on the slot
+    /// holds the parameter.</summary>
+    NextVA:  UInt64;
+    /// <summary>x64 number of the general register stored (1 rcx, 2 rdx,
+    /// 8 r8, 9 r9); -1 when an xmm register is stored.</summary>
+    GpRegister: Integer;
+    /// <summary>Number of the xmm register stored (0..3); -1 for a general
+    /// register.</summary>
+    XmmRegister: Integer;
+    /// <summary>Bytes stored: 1, 2, 4 or 8.</summary>
+    Width:   Integer;
+  end;
+
+/// <summary>Decodes the stores of register parameters into their home slots
+/// that an x64 leaf routine starts with (dcc64 without optimization), from the
+/// routine's first bytes. The run ends at the first instruction that is not
+/// such a store; only a store of the register the Win64 convention assigns to
+/// that slot counts.</summary>
+/// <param name="EntryVA">Address of the routine's first instruction, the one
+/// at Code[0].</param>
+/// <param name="Code">The routine's first bytes, as the program has them
+/// (breakpoint bytes removed).</param>
+/// <returns>The stores, in program order; empty when the routine starts with
+/// anything else (an <c>asm</c> body, optimized code).</returns>
+function DecodeLeafHomeStores(EntryVA: UInt64; const Code: TBytes): TArray<TLeafHomeStore>;
+
 implementation
 
 uses
@@ -1796,6 +1838,7 @@ uses
   System.SyncObjs,        // TCriticalSection, for the wait-chain probe
   System.Math,            // Min, Max, for the search of memory near a module
   System.Diagnostics,     // TStopwatch, for the load of the timing runtime
+  System.TypInfo,         // TTypeKind, for a leaf's parameter taken from its register
   DebugSessionTypes;      // DEFAULT_STEP_ISOLATION_RELEASE_MS
 
 // ---- Wait Chain Traversal (advapi32, Vista+) --------------------------------
@@ -10358,10 +10401,42 @@ begin
   Result := True;
 end;
 
+function TWinDebugger.RoutineIsLeaf(EntryVA: UInt64): Boolean;
+const
+  UNW_FLAG_CHAININFO = $04;
+begin
+  Result := False;
+  if (EntryVA = 0) or not TargetLayout.Is64Bit then
+    Exit;
+  // dbghelp hands back a pointer into a buffer of its own: copy what is needed.
+  var RF: PRuntimeFunctionEntry := SymFunctionTableAccess64(FProcess, EntryVA);
+  if RF = nil then
+    Exit;
+  var BeginRva := RF.BeginAddress;
+  var UnwindRva := RF.UnwindInfoAddress;
+  var ModBase: UInt64 := SymGetModuleBase64(FProcess, EntryVA);
+  if (ModBase = 0) or (ModBase + BeginRva <> EntryVA) then
+    Exit;
+  // UNWIND_INFO: Version:3 Flags:5 | SizeOfProlog | CountOfCodes | FrameRegister:4 FrameOffset:4
+  var Header: array[0..3] of Byte;
+  if not ReadProcessMemoryAt(ModBase + UnwindRva, @Header[0], SizeOf(Header)) then
+    Exit;
+  var Version := Header[0] and 7;
+  if (Version <> 1) and (Version <> 2) then
+    Exit;
+  if (Header[0] shr 3) and UNW_FLAG_CHAININFO <> 0 then
+    Exit;
+  Result := (Header[2] = 0) and (Header[3] and $0F = 0);
+end;
+
 function TWinDebugger.RoutineHasNoFramePointer(EntryVA: UInt64): Boolean;
 var
   Code: array[0..23] of Byte;
 begin
+  // A leaf has no frame at all: the same offsets, from the rsp it was
+  // entered with.
+  if RoutineIsLeaf(EntryVA) then
+    Exit(True);
   Result := False;
   // Read as code: a breakpoint or a probe on the entry must not hide it.
   var Got := Integer(ReadCodeMemoryAt(EntryVA, @Code[0], SizeOf(Code)));
@@ -14681,7 +14756,9 @@ begin
   Dropped := 0;
   for var I := 0 to High(Values) do begin
     var Collides := False;
-    if Values[I].RegId = 0 then
+    // A local without an address (taken from a register, or unavailable at
+    // this point) is not on the frame either.
+    if (Values[I].RegId = 0) and (Values[I].Address <> 0) then
       for var J := 0 to High(Values) do
         if (J <> I) and (Values[J].RegId = 0) and
            (Values[J].Address = Values[I].Address) then begin
@@ -14695,15 +14772,276 @@ begin
   end;
 end;
 
+// Measured on dcc64 -$O- (docs/TD32_FORMAT_NOTES.md, "Parameters of an x64
+// leaf routine"): a routine that calls nothing and has no local starts with
+// one store per register parameter, in parameter order --
+//   48 89 4C 24 08        mov [rsp+8], rcx         (8 bytes)
+//   89 54 24 10           mov [rsp+10h], edx       (4)
+//   44 88 44 24 18        mov [rsp+18h], r8b       (1)
+//   66 44 89 4C 24 20     mov [rsp+20h], r9w       (2)
+//   F2 0F 11 44 24 08     movsd [rsp+8], xmm0      (8)
+//   F3 0F 11 4C 24 10     movss [rsp+10h], xmm1    (4)
+// and nothing else before the first of them.
+function DecodeLeafHomeStores(EntryVA: UInt64; const Code: TBytes): TArray<TLeafHomeStore>;
+const
+  MAX_STORES = 4;   // four register parameters at most
+  SIB_RSP    = $24; // base rsp, no index
+
+  // The general register the Win64 convention passes the parameter of a home
+  // slot in: rcx, rdx, r8, r9.
+  function GpRegisterOfSlot(Slot: Integer): Integer;
+  begin
+    case Slot of
+      8:  Result := 1;
+      16: Result := 2;
+      24: Result := 8;
+      32: Result := 9;
+    else
+      Result := -1;
+    end;
+  end;
+
+  // One store at Code[At]; False when the instruction is anything else.
+  function DecodeOne(At: Integer; out Store: TLeafHomeStore): Boolean;
+  begin
+    Result := False;
+    Store  := Default(TLeafHomeStore);
+    var P := At;
+    var OperandSize16 := False;
+    var IsXmm := False;
+    var XmmWidth := 0;
+    if (P < Length(Code)) and (Code[P] = $66) then begin
+      OperandSize16 := True;
+      Inc(P);
+    end
+    else if (P < Length(Code)) and (Code[P] in [$F2, $F3]) then begin
+      IsXmm := True;
+      if Code[P] = $F2 then
+        XmmWidth := 8
+      else
+        XmmWidth := 4;
+      Inc(P);
+    end;
+    var Rex: Byte := 0;
+    if (P < Length(Code)) and (Code[P] in [$40..$4F]) then begin
+      Rex := Code[P];
+      Inc(P);
+    end;
+    if P + 4 > Length(Code) then
+      Exit;
+    if IsXmm then begin
+      if (Code[P] <> $0F) or (Code[P + 1] <> $11) then
+        Exit;
+      Inc(P, 2);
+      Store.Width := XmmWidth;
+    end
+    else begin
+      case Code[P] of
+        $88: Store.Width := 1;
+        $89:
+          if Rex and $08 <> 0 then
+            Store.Width := 8
+          else if OperandSize16 then
+            Store.Width := 2
+          else
+            Store.Width := 4;
+      else
+        Exit;
+      end;
+      Inc(P);
+    end;
+    // ModRM: [rsp + disp8] through a SIB byte, or [rsp + disp32].
+    var ModRM := Code[P];
+    var Mode := ModRM shr 6;
+    if ((Mode <> 1) and (Mode <> 2)) or (ModRM and 7 <> 4) or (Code[P + 1] <> SIB_RSP) then
+      Exit;
+    var Reg := ((ModRM shr 3) and 7) or ((Rex and $04) shl 1);
+    Inc(P, 2);
+    if Mode = 1 then begin
+      Store.Slot := ShortInt(Code[P]);
+      Inc(P);
+    end
+    else begin
+      if P + 4 > Length(Code) then
+        Exit;
+      Store.Slot := PInteger(@Code[P])^;
+      Inc(P, 4);
+    end;
+    var Expected := GpRegisterOfSlot(Store.Slot);
+    if Expected < 0 then
+      Exit;
+    if IsXmm then begin
+      if Reg <> Store.Slot div 8 - 1 then
+        Exit;
+      Store.XmmRegister := Reg;
+      Store.GpRegister  := -1;
+    end
+    else begin
+      if Reg <> Expected then
+        Exit;
+      Store.GpRegister  := Reg;
+      Store.XmmRegister := -1;
+    end;
+    Store.StoreVA := EntryVA + UInt64(At);
+    Store.NextVA  := EntryVA + UInt64(P);
+    Result := True;
+  end;
+
+begin
+  Result := nil;
+  var At := 0;
+  while Length(Result) < MAX_STORES do begin
+    var Store: TLeafHomeStore;
+    if not DecodeOne(At, Store) then
+      Break;
+    Result := Result + [Store];
+    At := Integer(Store.NextVA - EntryVA);
+  end;
+end;
+
 function TWinDebugger.CollectLocalsForFrame(FrameRBP: UInt64;
   FuncEntryVA: UInt64; const FuncName, NamePrefix: string;
   FramePcRva: UInt64): TArray<TLocalValue>;
+const
+  // A leaf's first stack-passed parameter is at rsp + 28h: past the return
+  // address and the four home slots.
+  LEAF_FIRST_STACK_SLOT = 40;
+var
+  // x64 leaf only: the home-slot stores it starts with, and the frame's pc
+  // (0 when the caller gave none).
+  LeafStores: TArray<TLeafHomeStore>;
+  FramePC:    UInt64;
 
   // Width of a local's lexical-block scope; 0/0 (function-wide) = widest.
   function BlockWidth(const S: TLocalSymbol): UInt64;
   begin
     if S.BlockEndRva = 0 then Exit(High(UInt64));
     Result := S.BlockEndRva - S.BlockStartRva;
+  end;
+
+  // A var parameter's slot holds a pointer to the caller's storage, so this
+  // reads the POINTEE -- at the POINTEE's width, which is not the pointer's.
+  // Debug info types such a parameter `^Integer`, so sizing the read by that
+  // name would read eight bytes for a four-byte Integer and fold the
+  // neighbouring word into the high half, which is how `AResult` displayed
+  // as -865266791511752704.
+  procedure ReadPointee(var V: TLocalValue);
+  begin
+    var PointeeType := V.TypeHint;
+    if (Length(PointeeType) >= 2) and (PointeeType[1] = '^') then
+      PointeeType := Copy(PointeeType, 2, MaxInt);
+    V.DerefValue := 0;
+    if (V.Kind = lkVarParam) and (V.RawValue <> 0) and
+       ReadProcessMemoryAt(V.RawValue, @V.DerefValue,
+         LocalReadSize(PointeeType, TargetLayout.PointerSize)) then
+      V.DerefValid := True;
+  end;
+
+  procedure MarkUnavailable(var V: TLocalValue; const Reason: string);
+  begin
+    V.Unavailable := Reason;
+    V.Address     := 0;
+    V.RawValue    := 0;
+    V.ValueValid  := False;
+  end;
+
+  function FindLeafStore(Slot: Integer; out Store: TLeafHomeStore): Boolean;
+  begin
+    for var Candidate in LeafStores do
+      if Candidate.Slot = Slot then begin
+        Store := Candidate;
+        Exit(True);
+      end;
+    Store  := Default(TLeafHomeStore);
+    Result := False;
+  end;
+
+  function RegisterName(const Store: TLeafHomeStore): string;
+  begin
+    if Store.XmmRegister >= 0 then
+      Exit(Format('xmm%d', [Store.XmmRegister]));
+    case Store.GpRegister of
+      1: Result := 'rcx';
+      2: Result := 'rdx';
+    else
+      Result := Format('r%d', [Store.GpRegister]);
+    end;
+  end;
+
+  // The register a parameter arrives in IS its value for these kinds (a
+  // pointer for the reference ones); a record, a set or a float is not one
+  // the value readers can take from a register.
+  function ValueIsTheRegister(const V: TLocalValue): Boolean;
+  begin
+    if V.Kind = lkVarParam then
+      Exit(True);
+    // The kind of a predeclared type is often not resolved: named, then.
+    for var Name in ['Integer', 'Cardinal', 'LongInt', 'LongWord', 'Int64', 'UInt64', 'NativeInt', 'NativeUInt',
+                     'SmallInt', 'Word', 'ShortInt', 'Byte', 'Boolean', 'ByteBool', 'WordBool', 'LongBool',
+                     'Char', 'WideChar', 'AnsiChar', 'Pointer'] do
+      if SameText(V.TypeHint, Name) then
+        Exit(True);
+    var Kind := V.TypeKind;
+    if Kind = 0 then
+      Kind := FDebugInfo.LookupTypeKind(V.TypeHint);
+    if (Kind = 0) or (Integer(Kind) > Ord(High(TTypeKind))) then
+      Exit(False);
+    Result := TTypeKind(Kind) in [tkInteger, tkChar, tkEnumeration, tkWChar, tkClass, tkPointer,
+      tkClassRef, tkInterface, tkUString, tkLString, tkWString, tkDynArray, tkInt64, tkProcedure];
+  end;
+
+  // Before its store the parameter is still in the register it was passed in.
+  function TakeFromRegister(var V: TLocalValue; const Store: TLeafHomeStore): Boolean;
+  begin
+    Result := False;
+    if (Store.GpRegister < 0) or not ValueIsTheRegister(V) then
+      Exit;
+    var Regs := GetRegisters;
+    if not Regs.Valid then
+      Exit;
+    var Full: UInt64;
+    case Store.GpRegister of
+      1: Full := Regs.Rcx;
+      2: Full := Regs.Rdx;
+      8: Full := Regs.R8;
+      9: Full := Regs.R9;
+    else
+      Exit;
+    end;
+    if Store.Width < 8 then
+      Full := Full and ((UInt64(1) shl (Store.Width * 8)) - 1);
+    V.Address    := 0;
+    V.RawValue   := Full;
+    V.ValueValid := True;
+    ReadPointee(V);
+    Result := True;
+  end;
+
+  // x64 leaf (RoutineIsLeaf): rsp is the one it was entered with and the
+  // frame base is rsp - 8, so a record at offset D is at rsp + D - 8 at every
+  // instruction. A stack-passed parameter is there from the call on; a
+  // register parameter only once the routine has stored it into its home
+  // slot. True when this settled V (from the register, or unavailable with
+  // the reason); False when it is to be read from memory as usual.
+  function SettledByLeafRule(var V: TLocalValue): Boolean;
+  begin
+    Result := True;
+    var Slot := V.RbpOffset - 8;
+    if Slot >= LEAF_FIRST_STACK_SLOT then
+      Exit(False);
+    if Slot < 8 then begin
+      MarkUnavailable(V, 'not in memory: the routine has no frame');
+      Exit;
+    end;
+    var Store: TLeafHomeStore;
+    if not FindLeafStore(Slot, Store) then begin
+      MarkUnavailable(V, 'kept in a register: the routine does not store it');
+      Exit;
+    end;
+    if (FramePC = 0) or (FramePC >= Store.NextVA) then
+      Exit(False);
+    if not TakeFromRegister(V, Store) then
+      MarkUnavailable(V, Format('in %s: not stored yet', [RegisterName(Store)]));
   end;
 
 var
@@ -14741,6 +15079,18 @@ begin
     Exit(nil);
   var LocalsBase := LocalsOffsetBase(SubRspN, ExtraPushBytes);
   var ParamsBase := ParamsOffsetBase(SubRspN, ExtraPushBytes);
+  // A leaf has no frame: its parameters are where SettledByLeafRule says.
+  var IsLeaf := RoutineIsLeaf(FuncEntryVA);
+  LeafStores := nil;
+  FramePC    := 0;
+  if IsLeaf then begin
+    var Code: TBytes;
+    SetLength(Code, 32);
+    SetLength(Code, Integer(ReadCodeMemoryAt(FuncEntryVA, @Code[0], Length(Code))));
+    LeafStores := DecodeLeafHomeStores(FuncEntryVA, Code);
+    if FramePcRva <> 0 then
+      FramePC := RvaToVA(FramePcRva);
+  end;
   for var Sym in Locals do begin
     // Lexical-block scoping: a block-local (BlockEndRva<>0) is live only when
     // the frame PC is inside its [start,end) range. This hides not-yet-declared
@@ -14751,6 +15101,7 @@ begin
        not ((FramePcRva >= Sym.BlockStartRva) and (FramePcRva < Sym.BlockEndRva)) then
       Continue;
     var V: TLocalValue;
+    V.Unavailable := '';
     V.Name       := NamePrefix + Sym.Name;
     V.TypeHint    := Sym.TypeHint;
     V.TypeKind    := Sym.TypeKind;
@@ -14876,27 +15227,15 @@ begin
     // upper bytes of V.RawValue at zero so the formatter doesn't fold
     // stack garbage into Int64-cast displays of declared 4-byte values.
     V.RawValue := 0;
-    if ReadValueSlotRaw(
+    var Settled := IsLeaf and SettledByLeafRule(V);
+    if (not Settled) and ReadValueSlotRaw(
          function(A: UInt64; Dest: Pointer; Size: Integer): Boolean
          begin
            Result := ReadProcessMemoryAt(A, Dest, Size);
          end,
          V.Address, Sym.TypeHint, TargetLayout.PointerSize, V.RawValue) then begin
       V.ValueValid := True;
-      // A var parameter's slot holds a pointer to the caller's storage, so this
-      // reads the POINTEE -- at the POINTEE's width, which is not the pointer's.
-      // Debug info types such a parameter `^Integer`, so sizing the read by that
-      // name would read eight bytes for a four-byte Integer and fold the
-      // neighbouring word into the high half, which is how `AResult` displayed
-      // as -865266791511752704.
-      var PointeeType := Sym.TypeHint;
-      if (Length(PointeeType) >= 2) and (PointeeType[1] = '^') then
-        PointeeType := Copy(PointeeType, 2, MaxInt);
-      V.DerefValue := 0;
-      if (V.Kind = lkVarParam) and (V.RawValue <> 0) and
-         ReadProcessMemoryAt(V.RawValue, @V.DerefValue,
-           LocalReadSize(PointeeType, TargetLayout.PointerSize)) then
-        V.DerefValid := True;
+      ReadPointee(V);
     end;
     // Innermost-wins dedup: with nested blocks both containing the PC, a
     // same-named inner declaration shadows the outer one. Keep the narrower

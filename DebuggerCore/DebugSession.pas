@@ -4446,6 +4446,10 @@ begin
   Result.Expandable   := False;
   Result.Handle       := 0;
   Result.EvaluateName := LV.Name;
+  // Not readable at this point (an x64 leaf before it stores the parameter):
+  // nothing to point a memory view at and nothing to expand.
+  if LV.Unavailable <> '' then
+    Exit;
   // The local's own storage address (0 for a register-resident local -- every
   // provider already leaves Address unset in that case, which is why the rest
   // of this codebase already tests LV.Address <> 0 as "has a real address").

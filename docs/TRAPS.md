@@ -1079,6 +1079,18 @@ absurdly.
 - **A prologue-matcher miss must mean "refuse to report locals", never "has
   none"** — a pure-`asm` body is frameless yet debug info still lists its params,
   and the RTL is full of these.
+- **A recognised prologue does not mean the routine has an rbp of its own.** An
+  x64 leaf has valid unwind data with no code at all, `ReadPrologInfo` accepts
+  it with frame size 0, and every `rbp + offset` read then lands in the CALLER's
+  frame with plausible values. Whether rbp is the routine's is the unwind
+  data's frame register (`RoutineIsLeaf`, `RoutineHasNoFramePointer`), and a
+  note saying "a leaf has no `.pdata`" was wrong: dcc64 gives every routine an
+  entry (`dumpbin /unwindinfo` settles it in a second).
+- **A local without an address is not "sharing an address".**
+  `DropAddressCollisions` drops locals whose `Address` coincides; two values
+  taken from registers (or unavailable) both have `Address = 0` and vanished
+  together, which turned a correct answer into "not found". Exempt every local
+  without an address, not only `RegId <> 0`.
 - **Anchor VMT reads on an identity-tested `SelfPtr` plus per-bitness deltas**,
   never on absolute offsets.
 - **Do not mechanically sweep the ~70 pointer-read sites in `DelphiRtti` /

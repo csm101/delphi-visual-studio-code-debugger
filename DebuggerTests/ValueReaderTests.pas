@@ -22,6 +22,14 @@ type
     // locals cannot occupy one address, and in the field 22 of them rendered
     // the saved frame pointer as their value with plausible names and types.
     [Test] procedure CollidingLocals_AreDropped_UniqueAndRegisterOnesKept;
+    // docs/TEST_CATALOG.md, "AZ": the stores of register parameters an x64
+    // leaf starts with, decoded from the bytes dcc64 -$O- emits (every width,
+    // both register files), and the shapes that are not such a run.
+    [Test] procedure LeafHomeStores_DecodedFromTheMeasuredBytes;
+    // docs/TEST_CATALOG.md, "AZ": a local known not to be readable renders its
+    // reason, not a value, and two of them are not taken for locals sharing
+    // an address.
+    [Test] procedure UnavailableLocal_RendersItsReason_AndIsNoCollision;
     // A generic class ancestor may be refined by a DESCENDANT CLASS and by
     // nothing else. Letting "any non-suspect type" win turned a constructor's
     // `AOwner: TComponent` into `ByteBool` on a real 797 MB binary.
@@ -512,6 +520,78 @@ begin
   Assert.IsFalse(Names.Contains('bogus'),
     'no member of a colliding group may be kept -- which one is real is not ' +
     'knowable: ' + Names);
+end;
+
+procedure TValueReaderTests.LeafHomeStores_DecodedFromTheMeasuredBytes;
+const
+  ENTRY = $140001000;
+
+  function Decode(const Code: TBytes): TArray<TLeafHomeStore>;
+  begin
+    Result := DecodeLeafHomeStores(ENTRY, Code + [$C3, $CC, $CC, $CC, $CC, $CC, $CC, $CC]);
+  end;
+
+  procedure CheckStore(const Store: TLeafHomeStore; Slot, Gp, Xmm, Width, At, Next: Integer; const What: string);
+  begin
+    Assert.AreEqual(Slot, Store.Slot, What + ': slot');
+    Assert.AreEqual(Gp, Store.GpRegister, What + ': general register');
+    Assert.AreEqual(Xmm, Store.XmmRegister, What + ': xmm register');
+    Assert.AreEqual(Width, Store.Width, What + ': width');
+    Assert.AreEqual(UInt64(ENTRY + At), Store.StoreVA, What + ': address');
+    Assert.AreEqual(UInt64(ENTRY + Next), Store.NextVA, What + ': next address');
+  end;
+
+begin
+  // LeafWide(P: Pointer; Q: Int64; Flag: Boolean; C: Char), then its first
+  // statement (`cmp byte ptr [rsp+18h], 0`).
+  var Stores := Decode([$48, $89, $4C, $24, $08, $48, $89, $54, $24, $10, $44, $88, $44, $24, $18,
+    $66, $44, $89, $4C, $24, $20, $80, $7C, $24, $18, $00]);
+  Assert.AreEqual(4, Integer(Length(Stores)), 'four stores');
+  CheckStore(Stores[0], 8, 1, -1, 8, 0, 5, 'mov [rsp+8], rcx');
+  CheckStore(Stores[1], 16, 2, -1, 8, 5, 10, 'mov [rsp+10h], rdx');
+  CheckStore(Stores[2], 24, 8, -1, 1, 10, 15, 'mov [rsp+18h], r8b');
+  CheckStore(Stores[3], 32, 9, -1, 2, 15, 21, 'mov [rsp+20h], r9w');
+
+  // TLeaf.Bump(Delta: Integer): Self, then a 4-byte parameter.
+  Stores := Decode([$48, $89, $4C, $24, $08, $89, $54, $24, $10, $48, $8B, $44, $24, $08]);
+  Assert.AreEqual(2, Integer(Length(Stores)), 'Bump: two stores');
+  CheckStore(Stores[1], 16, 2, -1, 4, 5, 9, 'mov [rsp+10h], edx');
+
+  // Floats: movsd [rsp+8], xmm0; movss [rsp+10h], xmm1; then a stack
+  // parameter copied onto itself, which is not a home-slot store.
+  Stores := Decode([$F2, $0F, $11, $44, $24, $08, $F3, $0F, $11, $4C, $24, $10, $8B, $44, $24, $28,
+    $89, $44, $24, $28]);
+  Assert.AreEqual(2, Integer(Length(Stores)), 'floats: two stores');
+  CheckStore(Stores[0], 8, -1, 0, 8, 0, 6, 'movsd [rsp+8], xmm0');
+  CheckStore(Stores[1], 16, -1, 1, 4, 6, 12, 'movss [rsp+10h], xmm1');
+
+  // Not a leaf's run of stores: an optimized body, an `asm` body, a frame,
+  // a register that is not the slot's (rdx into the first slot), a slot past
+  // the four home slots.
+  for var Code in [TBytes.Create($01, $51, $08, $C3), TBytes.Create($89, $C8, $01, $C0),
+                   TBytes.Create($55, $48, $83, $EC, $10), TBytes.Create($48, $89, $54, $24, $08),
+                   TBytes.Create($89, $44, $24, $28)] do
+    Assert.AreEqual(0, Integer(Length(Decode(Code))), 'no store decoded from ' + IntToStr(Code[0]));
+end;
+
+procedure TValueReaderTests.UnavailableLocal_RendersItsReason_AndIsNoCollision;
+begin
+  var Readers := TDelphiValueReader.Create(nil, nil, nil);
+  try
+    var Local := Default(TLocalValue);
+    Local.Name        := 'Delta';
+    Local.TypeHint    := 'Integer';
+    Local.Unavailable := 'in rdx: not stored yet';
+    Assert.AreEqual('<Integer: in rdx: not stored yet>', Readers.FormatLocalValue(Local));
+    var Other := Local;
+    Other.Name := 'Self';
+    var Dropped := -1;
+    var Kept := DropAddressCollisions([Local, Other], Dropped);
+    Assert.AreEqual(0, Dropped, 'two locals without an address do not collide');
+    Assert.AreEqual(2, Integer(Length(Kept)));
+  finally
+    Readers.Free;
+  end;
 end;
 
 procedure TValueReaderTests.UnknownOrdinalSubrange_MasksHighDword;

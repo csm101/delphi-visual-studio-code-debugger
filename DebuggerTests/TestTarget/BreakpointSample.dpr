@@ -51,6 +51,8 @@ program BreakpointSample;
 //   -params    methods of a class with a property named like a parameter;
 //   -reload    loads and unloads NoDebugLib.dll three times, stopping in a
 //              callback from it and in one from user32;
+//   -leaf      routines that call nothing (on x64 without a frame), stopped
+//              at their lines and at the first byte of one;
 //   -wait-debugger   first wait for a debugger to attach.
 //
 // Every instruction under a breakpoint in those scenarios starts by loading the
@@ -663,6 +665,100 @@ begin
   end;
 end;
 
+{ ------------------------------------------------------- leaf routines -- }
+
+// A routine that calls nothing and has no local is a LEAF on x64: no frame,
+// unwind data without a single code, rbp still the caller's. dcc64 -$O- starts
+// it with a store of each register parameter into its home slot
+// (`mov [rsp+8], rcx`) and addresses them through rsp; its debug records give
+// the offsets as if a `push rbp` had been made. Read at "rbp + offset", Self
+// and the parameters came out of the caller's frame. With -$O+ the register
+// parameters have no record and a stack parameter (the fifth) is read through
+// rsp. A routine with a local gets a frame even when it calls nothing. dcc32
+// gives every one of them a frame, or (-$O+) keeps them in registers with no
+// record. docs/TEST_CATALOG.md, "AZ".
+type
+  TLeafPair = record
+    X, Y: Integer;
+  end;
+
+  TLeafBig = record
+    A, B, C, D: Int64;
+  end;
+
+  TLeafHolder = class
+  public
+    FCount: Integer;
+    procedure Bump(Delta: Integer);
+    procedure TwoLines(Delta, Factor: Integer);
+    function Sum(A, B: Integer): Integer;
+  end;
+
+procedure TLeafHolder.Bump(Delta: Integer);
+begin
+  FCount := GStep + FCount + Delta;          // {BP:BS_LEAF_METHOD}
+end;
+
+procedure TLeafHolder.TwoLines(Delta, Factor: Integer);
+begin
+  FCount := GStep + FCount + Delta;          // {BP:BS_LEAF_FIRST}
+  FCount := GStep + FCount * Factor;         // {BP:BS_LEAF_SECOND}
+end;
+
+function TLeafHolder.Sum(A, B: Integer): Integer;
+var
+  Twice: Integer;
+begin
+  Twice := GStep + A + B;                    // {BP:BS_LEAF_WITH_LOCAL}
+  Result := Twice + FCount;
+end;
+
+procedure LeafParams(const Text: string; var Total: Integer; const Pair: TLeafPair; const Big: TLeafBig;
+  Extra: Integer);
+begin
+  Total := GStep + Total + Pair.X + Pair.Y + Integer(Big.C) + Extra; // {BP:BS_LEAF_PARAMS}
+  if Pointer(Text) <> nil then
+    Inc(Total);
+end;
+
+{$O+}
+procedure LeafOptimized(First, Second, Third, Fourth, Fifth: Integer);
+begin
+  GAcc := GStep + First + Second + Third + Fourth + Fifth; // {BP:BS_LEAF_OPTIMIZED}
+end;
+{$O-}
+
+procedure RunLeaf;
+var
+  Holder: TLeafHolder;
+  Total:  Integer;
+  Pair:   TLeafPair;
+  Big:    TLeafBig;
+begin
+  Holder := TLeafHolder.Create;
+  try
+    Total  := 7;
+    Pair.X := 11;
+    Pair.Y := 13;
+    Big.A  := 1;
+    Big.B  := 2;
+    Big.C  := 17;
+    Big.D  := 4;
+    // Twice: the tests stop the second call at the routine's first byte.
+    Holder.Bump(5);
+    Holder.Bump(6);
+    Holder.TwoLines(23, 2);
+    var Summed := Holder.Sum(19, 29);
+    LeafParams('abc', Total, Pair, Big, 31);
+    LeafOptimized(41, 43, 47, 53, 59);
+    // FCount: 3 + 0 + 5 = 8, 3 + 8 + 6 = 17, 3 + 17 + 23 = 43, 3 + 43 * 2 = 89.
+    if (Holder.FCount <> 89) or (Summed <> 140) or (Total <> 83) or (GAcc <> 246) then
+      Halt(EXIT_WRONG_SUM);
+  finally
+    Holder.Free;
+  end;
+end;
+
 { ------------------------------------- modules without debug information -- }
 
 // Field test, Vega: the debugger's output said "No debug info for module ..."
@@ -747,6 +843,8 @@ begin
     RunParams
   else if FindCmdLineSwitch('reload') then
     RunReload
+  else if FindCmdLineSwitch('leaf') then
+    RunLeaf
   else
     Result := False;
 end;
