@@ -309,11 +309,11 @@ begin
      Prop('releaseMs', 'integer', 'Optional: the unowned-wait threshold in ms to use while enabled (replaces the configured value for this session).')]));
 
   Result.Add(MakeTool('detach_debugger',
-    'Detach from the debuggee, leaving the process RUNNING. Only meaningful for an ' +
-    'attached session that did not request killOnDetach.', []));
+    'Detach from the debuggee, leaving the process RUNNING, whether it was launched or ' +
+    'attached (killOnDetach does not apply).', []));
 
   Result.Add(MakeTool('terminate_debuggee',
-    'Terminate the debuggee process.', []));
+    'Terminate the debuggee process, an attached one too.', []));
 
   Result.Add(MakeTool('stop_debugging',
     'End the debugging session. Detaches (leaving the process running) for an attached ' +

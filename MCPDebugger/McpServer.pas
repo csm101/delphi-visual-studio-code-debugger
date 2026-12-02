@@ -1337,7 +1337,9 @@ begin
       Exit;
     end;
     if Name = 'terminate_debuggee' then begin
-      FSession.Terminate;
+      // Ends the process, an attached one too: leaving it running is
+      // detach_debugger's job.
+      FSession.Terminate(True);
       SendToolJson(IdJson, StatusJson);
       Exit;
     end;

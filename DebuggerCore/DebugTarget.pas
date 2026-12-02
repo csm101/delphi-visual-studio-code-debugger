@@ -970,6 +970,16 @@ type
     // disconnect depends on `KillOnDetach` (False = leave the target
     // running by calling DebugActiveProcessStop).
     procedure Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
+    /// <summary>Decides what the next <c>Terminate</c> does with the process,
+    /// whoever started it: True ends it, False detaches cleanly and leaves it
+    /// running (kill-on-exit is turned off as well, so the process also
+    /// survives a debugger that dies before the detach). Must be called on the
+    /// thread that owns the debug session.</summary>
+    /// <param name="Kill">True: terminate; False: detach.</param>
+    procedure SetKillOnDetach(Kill: Boolean);
+    /// <summary>Ends the debug session: terminates the process or detaches
+    /// from it, as <c>Attach</c>'s KillOnDetach (launch: terminate) or a later
+    /// <c>SetKillOnDetach</c> decided.</summary>
     procedure Terminate;
     procedure PostCommand(const Cmd: TCommand);
     procedure ProcessOneEvent;

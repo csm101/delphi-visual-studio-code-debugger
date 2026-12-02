@@ -21,6 +21,17 @@ function ReadPESubsystem(const ExePath: string): Word;
 // not-stale (do not block a load on a timestamp hiccup).
 function SymbolFileIsStale(const SymPath, BinPath: string): Boolean;
 
+/// <summary>The name a Delphi export is shown by in a stack frame: the dotted
+/// path of the routine without its signature. dcc32 exports
+/// <c>@Vcl@Controls@TControl@Click$qqrv</c>, dcc64
+/// <c>_ZN3Vcl8Controls8TControl5ClickEv</c>; both read
+/// <c>Vcl.Controls.TControl.Click</c>. A name of neither shape (a system DLL's
+/// <c>CreateFileW</c>), or one this does not understand, comes back as it
+/// is.</summary>
+/// <param name="ExportName">The name in the export table.</param>
+/// <returns>The display name.</returns>
+function DelphiExportDisplayName(const ExportName: string): string;
+
 implementation
 
 uses
@@ -94,6 +105,78 @@ begin
   except
     Result := False;
   end;
+end;
+
+// `@Unit@Class@Routine$signature`: the parts before the signature, dotted. A
+// part left empty (`@@`, a trailing `@`) is a shape this does not know.
+function BorlandDisplayName(const ExportName: string): string;
+begin
+  Result := '';
+  var Body := ExportName.Substring(1);
+  var Signature := Body.IndexOf('$');
+  if Signature >= 0 then
+    Body := Body.Substring(0, Signature);
+  var Parts := Body.Split(['@']);
+  if Length(Parts) < 2 then
+    Exit;
+  for var Part in Parts do
+    if Part = '' then
+      Exit;
+  Result := string.Join('.', Parts);
+end;
+
+// `_ZN` then length-prefixed names up to `E` (nested), or `_Z` and one
+// length-prefixed name: the names, dotted. Templates, substitutions and
+// special names are left to the caller's fallback.
+function ItaniumDisplayName(const ExportName: string): string;
+begin
+  Result := '';
+  var Nested := ExportName.StartsWith('_ZN');
+  var At := 3;
+  if not Nested then
+    At := 2;
+  var Parts: TArray<string> := [];
+  while (At < Length(ExportName)) and CharInSet(ExportName.Chars[At], ['0'..'9']) do begin
+    var Len := 0;
+    while (At < Length(ExportName)) and CharInSet(ExportName.Chars[At], ['0'..'9']) do begin
+      // Longer than the name itself: not a length (and no overflow on the way).
+      if Len > Length(ExportName) then
+        Exit;
+      Len := Len * 10 + Ord(ExportName.Chars[At]) - Ord('0');
+      Inc(At);
+    end;
+    if (Len = 0) or (At + Len > Length(ExportName)) then
+      Exit;
+    Parts := Parts + [ExportName.Substring(At, Len)];
+    Inc(At, Len);
+    if not Nested then
+      Break;
+  end;
+  if Length(Parts) = 0 then
+    Exit;
+  // A constructor or destructor: `C1`..`C3`, `D0`..`D2` in place of a name.
+  if Nested and (At + 1 < Length(ExportName)) and CharInSet(ExportName.Chars[At], ['C', 'D']) and
+     CharInSet(ExportName.Chars[At + 1], ['0'..'9']) then begin
+    if ExportName.Chars[At] = 'C' then
+      Parts := Parts + ['Create']
+    else
+      Parts := Parts + ['Destroy'];
+    Inc(At, 2);
+  end;
+  if Nested and ((At >= Length(ExportName)) or (ExportName.Chars[At] <> 'E')) then
+    Exit;
+  Result := string.Join('.', Parts);
+end;
+
+function DelphiExportDisplayName(const ExportName: string): string;
+begin
+  Result := '';
+  if ExportName.StartsWith('@') then
+    Result := BorlandDisplayName(ExportName)
+  else if ExportName.StartsWith('_Z') then
+    Result := ItaniumDisplayName(ExportName);
+  if Result = '' then
+    Result := ExportName;
 end;
 
 end.

@@ -2091,6 +2091,41 @@ A possible proof, not built: match a relocated method-table pointer to an
 `add eax|[esp+4], imm; jmp body` stub. Coverage already gives such entries
 only `$CC` forms.
 
+## Found in the field test of 0.10.0 (Vega) — OPEN
+
+- **A console program launched by the debugger and then detached loses its
+  standard output.** Its stdout/stderr are a pipe the session reads
+  (`LaunchWithCapturedStdio`); the detach closes the read end with the session
+  (`ReleaseDebuggeeStdio`), so the program's next write fails (a Delphi
+  `Writeln` raises I/O error 232). Keeping a reader alive past the session, or
+  refusing the detach of a captured console program, are the options; neither
+  is decided. GUI programs, attached programs and console programs launched
+  elsewhere are not affected.
+- **`TCustomForm.CMShowingChanged` showed `LRect: $... (TChildFormMessageHandler)`
+  on x64.** The label part is the unread-parameter defect fixed in 0.10.0
+  (`Message` has no record, the first local took its place). The wrong TYPE of
+  the local `LRect` (a `TRect`) is not explained: not reproduced (the field
+  binary's VCL is a system BPL not present here with the same build), so
+  whether it is a type-index resolution across packages or a second record at
+  the same offset is open.
+- **An x64 leaf method reads `Self` and its parameters from the caller's
+  frame.** Seen while building the fixture of the unread-parameter defect: a
+  method with no locals and no call has no `.pdata` entry and no frame, and at
+  a breakpoint in it `Self` read `761200320` (an integer, not the object) and
+  the parameter a code address -- the values at "rbp + offset" with the
+  caller's rbp. `CollectLocalsForFrame` reads them because `ReadPrologInfo`
+  accepts the routine. A method that calls something (every routine of the
+  field test) is not affected. To be decided: decline (as for a routine
+  without unwind data) or read through rsp.
+- **The x64 "not exported" frame label is untested on a real package.**
+  `ExportExtentHolds` follows `.pdata` (chained parts back to the primary) and
+  renders `module+$rva (not exported; after X+$off)` when the address is in a
+  routine that does not start at the export. Implemented from the Win32 field
+  case (`StdWndProc` behind `TDataModule.WriteHeight`, 12 bytes apart in
+  rtl290.map); no fixture stops in an unexported routine of an x64 module
+  without symbols. A Delphi x64 `finally` funclet of an exported routine would
+  also read "not exported" (it is a function of its own in `.pdata`).
+
 ## Profiler and code coverage — what the plan still assumes
 
 `PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:

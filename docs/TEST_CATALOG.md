@@ -4860,6 +4860,71 @@ anonymous-method bodies on x86 (left untimed on purpose); an `except` handler's
 line on x86 counted without time (measured through `LinesOutsideFrame`, 15 of
 15, not asserted line by line).
 
+## AY. Field test of the MCP server on Vega (0.10.0)
+
+Defects found driving the MCP server on a large application (Delphi 12, both
+bitnesses, monolithic and with runtime packages). Mechanisms in
+`DAP_DEBUGGER_ARCHITECTURE.md` ("Ending a session: detach or terminate",
+"Stepping" `smInto`, "Argument values on a frame", "Naming a frame from the
+module's export table", "Symbol loading and the prefetcher"). Every test runs
+both bitnesses; the bracket is the negative control.
+
+- [x] **`detach_debugger` leaves a LAUNCHED program running**
+      (`TMcpAttachTests.Detach_OfALaunchedProgram_LeavesItRunning_ItEndsByItself`:
+      ProfilerSample `-wait-detach -out`, launched, stopped at `PS_MAIN_FIRST`,
+      detached, the server gone; the program runs past its wait for the detach
+      to its last line, writes its record, exit code 0) [`TDebugSession.Detach`
+      without `SetKillOnDetach(False)`: killed -- exit code 0 too, no record].
+- [x] **DAP `disconnect` honours `terminateDebuggee`** (`DisconnectDapTests`:
+      `supportTerminateDebuggee` declared; launched + no argument: ended;
+      launched + `false`: let go, runs to its end; attached + `true`: ended;
+      attached + no argument: let go) [the argument ignored: launched + `false`
+      ended, attached + `true` left running]. `TDapClient.Disconnect` now sends
+      no argument (it always sent `true`); `DisconnectWith` sends one.
+- [x] **Step into a line that tests a call's result**
+      (`TStepLandingTests.StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee`,
+      `StepLandingSample -callresult`: `if NoDebugAdd(2, 3) = 5 then` (DLL
+      without debug info), `if CallingThreadId <> 0 then` (kernel32), `if LibRun
+      > 0 then` (BreakpointSampleLib.dll with line info); stepped onto each line
+      and from a breakpoint on it: the start of the next line, or LibRun's first
+      statement) [return landing not judged: the same line at a later address,
+      the field symptom; thunk stepped as a landing too: the step stops on the
+      `external` declaration's line].
+- [x] **x64: a parameter the routine never reads, a body local never an
+      argument** (`TBreakpointPlacementTests.AParameterNamedLikeAPropertyOfItsClass_IsListedWithItsValue`,
+      `BreakpointSample -params`, `TFormLike` with a property `DataSet`:
+      `DataSetAfterOpen(DataSet)` and `DataSetAfterEdit(Sender)` with a local
+      `Opened` never read their parameter, `SourceAfterOpen(Source)` does; x86
+      and the control: the parameter is a local with its value and in the
+      arguments; x64 unread: the arguments read `Self: $... (TFormLike), <TObject:
+      no debug record>`, never `Opened`) [the count rule on x64: `TObject` alone,
+      and `Self: ..., Opened: 6`]. The name clash with the property was ruled
+      out: the control has none and behaves the same; what matters is whether
+      the routine reads the parameter (dcc64 writes no record otherwise).
+- [x] **"No debug info for module" once per file, never for the system**
+      (`TBreakpointPlacementTests.ModulesWithoutDebugInfo_AnnouncedOncePerFile_SystemModulesNever`,
+      `BreakpointSample -reload`: NoDebugLib.dll loaded three times, a stop in
+      a callback from it and one under user32's `EnumWindows` per pass, the stack
+      asked at each: NoDebugLib.dll once, user32.dll never) [per record:
+      NoDebugLib.dll three times, ntdll, wow64cpu, user32 ... announced].
+- [x] **Sampling: `cpu` and `ran` told apart**
+      (`TMcpSamplingTests.ProfileRun_Sampling_EveryQueryToolAnswersFromTheSession`:
+      the header's `cpu` <= the `how:` line's `ran N (wait frames included)`, no
+      second `cpu` in it; `profile_run` answers `ranSamples`, no `cpuSamples`)
+      [the old note and key: fails].
+- [x] **Delphi export names demangled; the nearest export said**
+      (`TWin32RunControlTests.ExportNames_OfDelphiPackages_AreShownAsWritten`:
+      the shipped vcl290/rtl290 shapes of dcc32 and dcc64, a constructor, a
+      system name and malformed ones unchanged [identity: fails];
+      `CallStack_OsTailFrames_AreNamedFromExports`: x86's outermost frame ends
+      with ` (nearest export)`, x64's `RtlUserThreadStart` is not marked [no
+      extent check: x86 unmarked]).
+
+Not proven here: the x64 `(not exported; after ...)` rendering on a real BPL
+frame (`.pdata` places an address in another routine; implemented, no fixture
+stops there); `CMShowingChanged`'s `LRect` shown with a wrong type
+(`KNOWN_UNKNOWNS.md`); a console program detached after a launch.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

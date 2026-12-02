@@ -244,9 +244,16 @@ tool descriptions do not repeat it.
   `appendTo`, `reference`, `startPaused`), armed before the first instruction
   of the process, or at the attach. The call still stops at entry (at the
   attach). See "Coverage: which lines ran".
-- `detach_debugger` — leave the process running.
-- `terminate_debuggee` — kill it.
-- `stop_debugging` — detach an attached session, terminate a launched one.
+- `detach_debugger` — leave the process running, whether the session launched
+  it or attached to it (`killOnDetach` does not apply): every breakpoint byte,
+  code patch and probe goes back, kill-on-exit is turned off, and the program
+  carries on without a debugger. Before 0.10.0 it killed a launched program and
+  still answered `"state":"detached"`. A console program launched by the
+  server loses its standard output, which went to the session (see
+  `docs/KNOWN_UNKNOWNS.md`).
+- `terminate_debuggee` — kill it, an attached one too.
+- `stop_debugging` — detach an attached session (unless its attach asked for
+  `killOnDetach`), terminate a launched one.
 - `get_debug_session_status` — state + current location when stopped, plus
   `stepIsolation` (`frozenPerStep`, `autoRelease`, `releaseMs`, `text`) and,
   when a coverage collection was started in the session, `profile`
@@ -1001,9 +1008,9 @@ after the program is gone and from another server process.
 | `profile_threads` | `tid samples cpu %cpu first_ms last_ms`, and the routine the thread spent most samples in as the leaf |
 | `profile_annotate_source` | `line incl excl incl_cpu excl_cpu  source`: excl by the line of the program counter, incl by the line of each frame (a call site, or the line itself); `routine`, `context`; `onlyUncovered` is refused |
 | `profile_report` | the ten hottest routines by CPU, the runs, the threads, and the database's path |
-| `profile_status` | JSON: `samples`, `cpuSamples`, `intervalMs`, `meanIntervalMs`, `timer`, `ticks`, `ticksSkipped`, `captures`, `capturesLost`, `meanCaptureUs`, `threads`, `threadsSeen`, `framesInNoModule`, `samplerCpuMs`, `elapsedMs`, `cycleThreshold`, `wow64Suspend`, `stops` |
+| `profile_status` | JSON: `samples`, `ranSamples`, `intervalMs`, `meanIntervalMs`, `timer`, `ticks`, `ticksSkipped`, `captures`, `capturesLost`, `meanCaptureUs`, `threads`, `threadsSeen`, `framesInNoModule`, `samplerCpuMs`, `elapsedMs`, `cycleThreshold`, `wow64Suspend`, `stops` |
 
-`profile_run` answers `samples` and `cpuSamples` beside the run's state. A
+`profile_run` answers `samples` and `ranSamples` beside the run's state. A
 coverage query tool (`coverage_summary`, `coverage_uncovered`, `coverage_diff`)
 asked about a sampling session, or a sampling one about a coverage session,
 says which tools read it.
@@ -1012,13 +1019,22 @@ Every table starts with the same header:
 
 ```text
 session=20261130-132114-SamplingSample-sampling mode=Sampling state=ready samples=4305 cpu=1076 duration=1.5 s
-counts are samples (one thread at one tick); incl = routine on the stack, excl = routine on top; *_cpu = only ticks in which the thread ran and was not in a wait
-how: the program ended; interval 1 ms asked, 1.398 ms got (high-resolution waitable timer); ticks 1079, skipped 2 (debugger holding the program or paused); samples 4305, cpu 1079; captures 1083, lost 0, 22.7 us each; frames in no module 1; sampler cpu 27 ms in 1551 ms
+counts are samples (one thread at one tick); incl = routine on the stack, excl = routine on top; cpu, *_cpu = only ticks in which the thread ran and was not in a wait (how: ran = ran, waits included)
+how: the program ended; interval 1 ms asked, 1.398 ms got (high-resolution waitable timer); ticks 1079, skipped 2 (debugger holding the program or paused); samples 4305, ran 1079 (wait frames included); captures 1083, lost 0, 22.7 us each; frames in no module 1; sampler cpu 27 ms in 1551 ms
 ```
+
+Two counts of "the thread ran", told apart: the header's `cpu` (and every
+`*_cpu` column) leaves out the samples whose leaf is a wait frame; the `how:`
+line's `ran` (and `ranSamples` in `profile_status` / `profile_run`) counts every
+sample of a thread that ran since its previous tick, waits included, and is
+known before the frames are named. Both used to be called cpu: a field test
+read `cpu=1997` in the header and `cpu 3395` below it for the same session.
 
 **Naming.** A frame is named from its module's code map (routine, source file
 and line, the same routine rows a coverage session has), else the export at or
-below it (`ntdll.dll!NtWaitForSingleObject`), else `<module>!(no symbols)`;
+below it (`ntdll.dll!NtWaitForSingleObject`; a Delphi package's mangled export
+as the routine is written, `vcl290.bpl!Vcl.Controls.TControl.Click`), else
+`<module>!(no symbols)`;
 code of no module is `(code in no module)`. A package unloaded during the
 collection is named from its file. A frame inside a counting probe's
 trampoline is the probe's line.

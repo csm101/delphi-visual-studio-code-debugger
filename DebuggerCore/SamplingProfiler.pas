@@ -255,7 +255,7 @@ function IsWaitRoutine(const ModuleName, RoutineName: string): Boolean;
 implementation
 
 uses
-  System.Math, System.Generics.Defaults, LiveCodeAnalysis, ProfileReference;
+  System.Math, System.Generics.Defaults, LiveCodeAnalysis, ProfileReference, PeSymbolSupport;
 
 const
   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = $00000002;
@@ -1559,7 +1559,9 @@ var
     if Mapping.Alive and (Engine <> nil) and
        Engine.ExportedRoutineAt(Mapping.Base + RvaOf(Key), ExportName, Entry) and (Entry >= Mapping.Base) then begin
       var IsWait := IsWaitRoutine(Mapping.Name, ExportName);
-      Name(Key, FStore.EnsureMethod(Mapping.Name, '', ExportName, Mapping.Name + '!' + ExportName,
+      // A package's export is mangled; it is shown as the routine is written.
+      var Shown := DelphiExportDisplayName(ExportName);
+      Name(Key, FStore.EnsureMethod(Mapping.Name, '', Shown, Mapping.Name + '!' + Shown,
         Cardinal(Entry - Mapping.Base), IsWait), 0, 0, IsWait);
       Exit;
     end;
@@ -1979,8 +1981,13 @@ end;
 function TSamplingProfiler.MeasurementNote: string;
 begin
   var S := SamplingStatus;
+  // `ran` is NOT the header's cpu: it counts the samples of a thread that ran
+  // since its previous tick before the wait-frame rule takes out those whose
+  // leaf is a wait, which the cpu counts of every report do. Both used to be
+  // called cpu, and read as two answers to one question.
   Result := Format('interval %d ms asked, %.3f ms got (%s); ticks %d, skipped %d (debugger holding the ' +
-    'program or paused); samples %d, cpu %d; captures %d, lost %d, %.1f us each; frames in no module %d; sampler ' +
+    'program or paused); samples %d, ran %d (wait frames included); captures %d, lost %d, %.1f us each; ' +
+    'frames in no module %d; sampler ' +
     'cpu %.0f ms in %.0f ms', [S.IntervalMs, S.MeanIntervalUs / 1000, S.TimerKind, S.Ticks, S.TicksSkipped,
     S.Samples, S.RanSamples, S.Captures, S.CapturesLost, S.MeanCaptureUs, S.UnknownFrames, S.SamplerCpuMs,
     S.ElapsedMs], TFormatSettings.Invariant);

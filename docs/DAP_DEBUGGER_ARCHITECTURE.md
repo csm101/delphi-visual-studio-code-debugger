@@ -3579,6 +3579,42 @@ is unchanged. If the break cannot be raised -- every thread of the target is
 suspended -- no stop comes and the MCP tool answers `running` after 30 s, as
 before. Tests in `TEST_CATALOG.md`, "AL".
 
+### Ending a session: detach or terminate
+
+`IDebugTarget.Terminate` ends the session one of two ways, as the engine's
+`FKillOnDetach` says: kill (`TerminateProcess`, then the drain of the exit
+events) or the clean detach (every planted byte, code patch and counting site
+back, held events released, trap flags cleared, `DebugActiveProcessStop`). A
+launch sets it True, an attach takes it from `killOnDetach`.
+`IDebugTarget.SetKillOnDetach` changes it before the call; `False` also turns
+kill-on-exit off (`DebugSetProcessKillOnExit(False)`, on the thread that owns
+the debug session, which is the one that calls `Terminate`), so a process let
+go survives a debugger that dies before the detach completes.
+
+| session call | launched process | attached, `killOnDetach` false | attached, `killOnDetach` true |
+|---|---|---|---|
+| `TDebugSession.Detach` (MCP `detach_debugger`) | left running | left running | left running |
+| `TDebugSession.Terminate` | ended | left running | ended |
+| `TDebugSession.Terminate(True)` (MCP `terminate_debuggee`, DAP `terminateDebuggee: true`) | ended | ended | ended |
+| `TDebugSession.StopDebugging` (MCP `stop_debugging`, DAP without the argument) | ended | left running | ended |
+
+Before the field test of 0.10.0 `detach_debugger` on a launched session KILLED
+the program (the launch's `FKillOnDetach`) and answered
+`{"state":"detached","hasExited":false}`; `terminate_debuggee` on an attach
+without `killOnDetach` detached.
+
+DAP `disconnect` (`HandleDisconnect`; `supportTerminateDebuggee` is declared,
+without which VS Code strips the argument): `terminateDebuggee: true` ends the
+process, an attached one too; `false` leaves it running, a launched one too,
+except an attach configured with `killOnDetach: true`, which asked for the end
+whenever the session stops; absent, the convention (`StopDebugging`). Before,
+the argument was ignored. Tests: `DisconnectDapTests`, MCP
+`Detach_OfALaunchedProgram_LeavesItRunning_ItEndsByItself`.
+
+A console program launched by the debugger has its standard output in a pipe
+the session reads (`LaunchWithCapturedStdio`). Detached, the read end is closed
+with the session: the program's next write to it fails (`KNOWN_UNKNOWNS.md`).
+
 ### Run loop / disconnect robustness
 
 The Run loop must terminate cleanly and never burn CPU when idle.
@@ -4650,6 +4686,32 @@ Three modes plus a none state:
 - `smInto`: enable TF, walk single-step events until the source
   location changes or a 10000-step safety cap fires. The "from"
   source location is captured before the first step.
+
+  **Sourceless code pivots to the return address, and the landing there is
+  judged.** A single step that lands where no line exists (a system DLL, a DLL
+  or package without line info) runs to the caller's return address on a
+  one-shot (`smOut`, `FStepOverVA`, and `FStepIntoReturnVA`). That address is
+  usually in the MIDDLE of the line the step started from: on
+  `if IsModuleEnabled('X') then` the call returns to the `test`/`jz` of the
+  same line. It used to be reported as the step's landing -- the same line at a
+  later address (field test, Vega, both bitnesses). Now `StepIntoReturnLanding`
+  judges it like a single step of the step into: back on the from-line, the
+  step goes on single-stepping (`smInto` again, threads frozen again) to a new
+  line; anywhere else it is the landing. All three paths a one-shot landing
+  takes call it (the one-shot hit, a user breakpoint at the address,
+  `StepTargetLandsAt`).
+
+  **An import thunk is not a landing.** The compiler gives the thunk of an
+  `external` declaration (`jmp [IAT]`, `FF 25`, `48 FF 25` on x64) the line of
+  that declaration, so a step into `NoDebugAdd(2, 3)` stopped ON the
+  declaration. A landing whose instruction jumps through memory is stepped
+  through (`IsJumpThroughMemoryAt`): the next landing is the routine it jumps
+  to -- its first statement when it has source (a DLL or package with line
+  info: the step ENTERS it), else the pivot above. Test:
+  `StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee`
+  (`StepLandingSample -callresult`: NoDebugLib.dll, kernel32, and
+  BreakpointSampleLib.dll with line info; stepped onto each line and from a
+  breakpoint on it).
 
   **Entry-preamble skip.** A callee's ENTRY address already maps to a source
   line, so the "new source line" test is satisfied by the callee's very first
@@ -6509,6 +6571,27 @@ On x86 the register-passed parameters are spilled to negative offsets among the
 body locals, and only the stack-passed tail is positive. A sign test would be
 right on x64 and confidently wrong on x86.
 
+**On x64 the count is not enough, and the sign is used.** dcc64 writes NO
+symbol record for a parameter the routine never reads; dcc32 does. Measured in
+the field on `TfrmTABPuntiVendita.DataSetAfterOpen(DataSet: TDataSet)` (its
+Win64 BPL's symbols: `Self` alone; Win32: `Self`, `DataSet`) and on
+`BreakpointSample -params`. Counting the first N records then took a body local
+for the missing parameter (`forzagirobtnClick(Sender)` showed its local `frm`
+as the argument, VCL's `TControl.WndProc` showed `KeyState`, `WheelMsg`), or,
+with fewer records than declared parameters, marked nothing and the frame read
+the bare declared type. So on a PE32+ image (`MarkX64Parameters`) a record is a
+parameter only when it is within the declared count AND above the frame
+(offset > 0); a record below it is a body local; a register record (offset 0)
+stays unknown. x86 keeps the count rule.
+
+A parameter the signature declares but no record stands for is **not left
+out** of the frame's label: `ParametersWithoutARecord` matches the declared
+types against the recorded parameters in order and appends each unmatched one
+as `<TDataSet: no debug record>` (when the order does not line up, only the
+number missing is said). Its value is gone: dcc64 does not spill a parameter it
+never reads, so there is nothing on the frame to read. `get_locals` lists the
+recorded symbols only.
+
 **When a frame has no parameter symbols at all**, the label falls back to the
 routine's DECLARED parameter list, read from its own signature record
 (`TryGetProcSignatureByRva`: `LF_PROCEDURE` argList at payload+8, or
@@ -6552,9 +6635,31 @@ What this can and cannot say is the whole point of the `!` in the rendering: an
 export table records where each **exported** routine starts, so an address inside
 a routine that is not exported is attributed to the exported one before it. On
 x64 that is usually exact for the OS tail (`RtlUserThreadStart` is exported); in
-a WOW64 process the 32-bit ntdll does not export its thread starter, so the same
-frame reads `ntdll.dll!RtlGetAppContainerNamedObjectPath+$230` — coarse, but not
-false, which is what the `+$offset` is there to make clear.
+a WOW64 process the 32-bit ntdll does not export its thread starter.
+
+The `+$offset` alone did not make that clear: in the field a Win32 frame inside
+`System.Classes.StdWndProc` (not exported) read `rtl290.bpl!...WriteHeight+$..`
+and was taken for the routine. Measured on the shipped rtl290.map:
+`StdWndProc` starts 12 bytes after the exported `TDataModule.WriteHeight`, so no
+distance threshold can tell; only the routine's extent can
+(`ExportExtentHolds`):
+
+| what is known | rendering |
+|---|---|
+| offset 0, or x64 `.pdata` puts the address in the export's routine (chained parts followed to the primary) | `rtl290.bpl!System.Classes.TDataModule.WriteHeight+$C` |
+| x64 `.pdata` puts it in another routine | `rtl290.bpl+$1341F8 (not exported; after System.Classes.TDataModule.WriteHeight+$C)`, no entry address |
+| nothing says where the export ends (x86, or no `.pdata` entry) | `ntdll.dll!RtlGetAppContainerNamedObjectPath+$230 (nearest export)` |
+
+A `.map` or `.jdbg` beside the module gives the real name before any of this is
+reached (the ordinary symbol path; `bin\rtl290.map` names `StdWndProc`). The
+export table is the last resort.
+
+**Delphi package exports are demangled** (`PeSymbolSupport.DelphiExportDisplayName`,
+also for the sampling profiler's export-named frames): dcc32's
+`@Vcl@Controls@TControl@Click$qqrv` and dcc64's `_ZN3Vcl8Controls8TControl5ClickEv`
+both read `Vcl.Controls.TControl.Click`, a constructor (`C1`..`C3`) `Create`; any
+other shape (a system DLL's `CreateFileW`, a template, a substitution) is shown
+as it is. The wait-frame rule of the sampler still matches the raw name.
 
 ### Placeholder source for a frame with no source file (DAP)
 
@@ -8547,6 +8652,17 @@ was measured when it was written; none is restated elsewhere in this document.
   next stop, where the drain repost binds it. Modules owning a breakpoint at their
   `LOAD_DLL` event are unaffected (the eager gate loads them synchronously and
   `EnqueuePrefetch` then skips them).
+- **"No debug info for module X"** (`LoadModuleSymbols`, the debugger's output:
+  the "Delphi Debugger" channel, MCP `get_debugger_output`) is said once per
+  module FILE per session (`ShouldAnnounceNoSymbols`, keyed by the lower-case
+  full path), and never for a module under the Windows directory, which never
+  has Delphi debug information (logged to the diagnostic log instead). It used
+  to be said once per module RECORD: a DLL loaded over and over (a printer
+  driver, `hp1100sd.dll`, dozens of times in the field) gets a new record per
+  load, and every system DLL a stack crossed was announced, burying the notice
+  for the program's own modules. Test:
+  `ModulesWithoutDebugInfo_AnnouncedOncePerFile_SystemModulesNever`
+  (`BreakpointSample -reload`).
 
 ### Session and MCP behaviour
 

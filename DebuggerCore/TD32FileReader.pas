@@ -238,6 +238,9 @@ type
     // external `.tds` stores segment offsets as (segment-relative - ImageBase), so
     // the `.tds` path adds ImageBase back onto each segment VA.
     FImageBase:        UInt64;
+    // The image is PE32+ (x64). Decides how a routine's symbols are told apart
+    // into parameters and body locals (MarkParametersByDeclaredCount).
+    FPe32Plus:         Boolean;
 
     // .debug section in file (raw offsets, mapped pointer = FBase + RawOff).
     FDebugRawOff:  Cardinal;
@@ -438,9 +441,11 @@ type
                             const NextLink: TArray<Integer>): TArray<TLocalSymbol>;
     // Classifies a routine's collected symbols into parameters and body locals,
     // using the declared parameter count from its signature record. See the
-    // body for why the offsets cannot answer this.
+    // body for why the offsets cannot answer this on x86.
     procedure MarkParametersByDeclaredCount(ProcRva: UInt64;
                             var Locals: TArray<TLocalSymbol>);
+    // The x64 half: the count and the frame side of each record's offset.
+    procedure MarkX64Parameters(Total: Integer; var Locals: TArray<TLocalSymbol>);
     procedure AppendLocalToScope(const L: TLocalSymbol; NameIdx: Cardinal;
                                  const ScopeName: string; ScopeRva: UInt64);
     procedure HandlePub32(Payload: PByte; PayloadEnd: PByte);
@@ -1093,6 +1098,7 @@ begin
   // ImageBase at optHdr+24; PE32 ($10B) a 4-byte one at optHdr+28.
   var OptHdr := PeOff + 24;
   var OptMagic: Word := PWord(FBase + OptHdr)^;
+  FPe32Plus := OptMagic = $20B;
   if OptMagic = $20B then
     FImageBase := PUInt64(FBase + OptHdr + 24)^
   else
@@ -3175,6 +3181,10 @@ begin
   end;
 
   var Total := ParamCount + Ord(HasSelf);
+  if FPe32Plus then begin
+    MarkX64Parameters(Total, Locals);
+    Exit;
+  end;
   if Total > Length(Locals) then
     // The signature claims more parameters than the routine has symbols. That
     // is not a routine we understand, and marking the first N anyway would put
@@ -3182,6 +3192,30 @@ begin
     Exit;
   for var I := 0 to High(Locals) do
     if I < Total then
+      Locals[I].ParamStatus := spsParameter
+    else
+      Locals[I].ParamStatus := spsLocal;
+end;
+
+procedure TTD32FileReader.MarkX64Parameters(Total: Integer; var Locals: TArray<TLocalSymbol>);
+// x64: the count alone is not enough. dcc64 writes NO symbol record for a
+// parameter the routine never reads (dcc32 does): measured on
+// `TfrmTABPuntiVendita.DataSetAfterOpen(DataSet: TDataSet)`, whose symbols are
+// Self alone, and on BreakpointSample's TFormLike (`-params`). The first N
+// records then include body locals, which were labelled as the arguments
+// (`frm`; `KeyState`, `WheelMsg` in TControl.WndProc).
+//
+// On x64 the location tells them apart where it cannot on x86: every parameter
+// is addressed above the frame (its home slot or the caller's stack, offset
+// > 0), every body local and the result below it (offset < 0). The parameters
+// still come first, so a record past the declared count is never one. A
+// register-allocated record (offset 0) says nothing either way and is left
+// unknown.
+begin
+  for var I := 0 to High(Locals) do
+    if (Locals[I].RegId <> 0) or (Locals[I].RbpOffset = 0) then
+      Locals[I].ParamStatus := spsUnknown
+    else if (I < Total) and (Locals[I].RbpOffset > 0) then
       Locals[I].ParamStatus := spsParameter
     else
       Locals[I].ParamStatus := spsLocal;

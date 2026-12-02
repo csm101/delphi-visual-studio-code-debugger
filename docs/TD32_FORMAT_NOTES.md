@@ -167,6 +167,21 @@ both were measured, not assumed:
 With a deliberate unsafe cache added to `ResolveNameByIndex`, the locals probe
 fails with `EListError: Duplicates not allowed`. Without it, both pass.
 
+### dcc64 writes no record for a parameter the routine never reads — confirmed
+
+Measured with `DevTools\LocalsLookupProbe` (2026-12-02): on Win64,
+`TfrmTABPuntiVendita.DataSetAfterOpen(DataSet: TDataSet)` (body: `inherited;`
+and a call, the parameter never named) has the symbols `Self` alone, and
+`forzagirobtnClick(Sender)` has `Self`, `frm`; on Win32 the same routines have
+`Self`, `DataSet` and `Self`, `Sender`, `frm`. The fixture reproduces it
+(`BreakpointSample -params`): x64 `DataSetAfterEdit(Sender)` with a local
+`Opened` holds `Self` (+16), `Opened` (−4); `SourceAfterOpen(Source)`, which
+reads `Source`, holds `Self` (+16), `Source` (+24). The routine's type record
+still declares every parameter, so the declared count exceeds the parameters
+recorded, and a count-based classification takes the first body local for the
+missing one. On x64 the offset's sign separates them (parameters above the
+frame, locals below): `MarkX64Parameters`.
+
 ### How the line tables are stored — and what they used to cost
 
 Two tables come out of `SST_SOURCE_MODULE`: RVA → (file, line), and

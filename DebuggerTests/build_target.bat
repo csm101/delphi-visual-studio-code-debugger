@@ -10,6 +10,11 @@ rem the adapter sees a module it has no symbols for. Output beside TestTarget.ex
 rem so a relative LoadLibrary finds it.
 dcc64 -$D- -$L- -$Y- -E.\Win64\Debug -NU.\Win64\Debug NoDebugLib.dpr 2>&1
 set DLL_ERR=%errorlevel%
+rem The same DLL for Win32: StepLandingSample imports it statically, on both
+rem bitnesses, as a callee without line info.
+if not exist Win32\Debug md Win32\Debug
+dcc32 -$D- -$L- -$Y- -E.\Win32\Debug -NU.\Win32\Debug NoDebugLib.dpr 2>&1
+set DLL32_ERR=%errorlevel%
 rem No-debug EXE (no -V/-VR/-VN): a blind main module for the "no debug info" diagnostic.
 dcc64 -$D- -$L- -$Y- -E.\Win64\Debug -NU.\Win64\Debug NoDebugExe.dpr 2>&1
 set EXE_ERR=%errorlevel%
@@ -270,6 +275,7 @@ if not "%EXCFIX_ERR%"=="0" exit /b %EXCFIX_ERR%
 if not "%SWSAMPLE_ERR%"=="0" exit /b %SWSAMPLE_ERR%
 if not "%FRAMELESS_ERR%"=="0" exit /b %FRAMELESS_ERR%
 if not "%DLL_ERR%"=="0" exit /b %DLL_ERR%
+if not "%DLL32_ERR%"=="0" exit /b %DLL32_ERR%
 if not "%EXE_ERR%"=="0" exit /b %EXE_ERR%
 if not "%TDS_ERR%"=="0" exit /b %TDS_ERR%
 if not "%MAPONLY64_ERR%"=="0" exit /b %MAPONLY64_ERR%

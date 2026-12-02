@@ -106,7 +106,7 @@ const
   REPORT_TOP_ROWS = 10;
   THREAD_ROOT_METHOD = -1;
   LEGEND = 'counts are samples (one thread at one tick); incl = routine on the stack, excl = routine on top; ' +
-    '*_cpu = only ticks in which the thread ran and was not in a wait';
+    'cpu, *_cpu = only ticks in which the thread ran and was not in a wait (how: ran = ran, waits included)';
 
 type
   TSampleCounts = record
@@ -178,6 +178,8 @@ end;
 function Header(Store: TProfileStore; const Info: TProfileSessionInfo; const State: string;
   const Totals: TSampleTotals): string;
 begin
+  // cpu here is the *_cpu of the legend, wait frames left out; the `how:`
+  // line's `ran` counts them in.
   Result := Format('session=%s mode=%s state=%s samples=%d cpu=%d duration=%.1f s', [Info.Id, Info.Mode, State,
     Totals.Samples, Totals.CpuSamples, Totals.DurationMs / 1000], Invariant);
   if Info.Name <> '' then

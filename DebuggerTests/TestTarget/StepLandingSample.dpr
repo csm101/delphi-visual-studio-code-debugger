@@ -15,6 +15,8 @@
 //   - a loop whose body starts with a line of one instruction;
 //   - a call through an import thunk: a step over by return address;
 //   - with -threads, three threads through the same lines in a tight loop;
+//   - with -callresult, `if Callee(...) then` lines whose callee is in a DLL
+//     with or without line info, or in the system;
 //   - routines whose entry record is their `begin` or their first statement
 //     (without a preamble, with a frame, an x64 leaf with a parameter, a
 //     managed local, nested routines, a loop first).
@@ -296,6 +298,36 @@ begin
   CheckValue(GE5, 3);
 end;
 
+{ ------------------------------- a call whose result the line itself tests -- }
+
+// Field test, Vega: `if IsModuleEnabled('X') then`, the callee in a runtime
+// package. A step into from such a line came back from the callee onto the
+// SAME line, after the call, and stopped there. Three callees, each called
+// through the import thunk of an `external` declaration, run under -callresult
+// only (the static imports load in every run):
+//   - a routine of a DLL built without debug info (NoDebugLib.dll);
+//   - a routine of the system;
+//   - a routine of a DLL WITH line info (BreakpointSampleLib.dll): the step
+//     into enters it.
+
+function NoDebugAdd(A, B: Integer): Integer; stdcall; external 'NoDebugLib.dll';
+function LibRun: Integer; stdcall; external 'BreakpointSampleLib.dll';
+
+var
+  GResults: Integer = 0;
+
+procedure CallResults;
+begin
+  GResults := 0;                             // {SL:CR_BEFORE}
+  if NoDebugAdd(2, 3) = 5 then               // {SL:CR_NODEBUG}
+    Inc(GResults);                           // {SL:CR_NODEBUG_THEN}
+  if CallingThreadId <> 0 then               // {SL:CR_SYSTEM}
+    Inc(GResults);                           // {SL:CR_SYSTEM_THEN}
+  if LibRun > 0 then                         // {SL:CR_SOURCE}
+    Inc(GResults);                           // {SL:CR_SOURCE_THEN}
+  CheckValue(GResults, 3);
+end;
+
 { ------------------------------------------------------------- the frame -- }
 
 procedure Scenarios;
@@ -322,6 +354,8 @@ end;
 begin
   if FindCmdLineSwitch('threads') then
     Threads
+  else if FindCmdLineSwitch('callresult') then
+    CallResults
   else
     Scenarios;
   if GBad <> 0 then                          // {SL:MAIN_LAST}

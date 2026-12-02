@@ -54,6 +54,7 @@ type
     procedure RunFaultScenario(Is64, WithProbes: Boolean);
     procedure RunLoopScenario(Is64, WithProbes: Boolean);
     procedure RunThunkScenario(Is64, WithProbes: Boolean);
+    procedure RunCallResultScenario(Is64, FromBreakpoints: Boolean);
     function  RunThreadScenario(Is64, WithProbes: Boolean; out Completed: Integer): Integer;
   public
     [Setup]    procedure Setup;
@@ -109,12 +110,20 @@ type
     /// <summary>A step over a call whose return address carries a breakpoint that
     /// does not stop lands there, at the start of the next line.</summary>
     [Test] procedure StepOver_ToAReturnAddressThatCarriesABreakpointThatDoesNotStop_LandsThere;
+    /// <summary>Field test, Vega (docs/TEST_CATALOG.md, "AY"): a step into on
+    /// a line like <c>if Callee(...) then</c>, the callee called through an
+    /// import thunk. Into a DLL without line info or into the system: the step
+    /// lands at the start of the next line, not back on the same line after
+    /// the call. Into a DLL with line info: on the callee's first statement.
+    /// Both bitnesses, from a step that reached the line (no breakpoint on it)
+    /// and from a breakpoint on the line (the re-arm path).</summary>
+    [Test] procedure StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee;
   end;
 
 implementation
 
 uses
-  Winapi.Windows, System.StrUtils,
+  Winapi.Windows, System.StrUtils, System.IOUtils,
   DebugTarget, DebugInfoTypes, DebugSessionTypes, DebugSession,
   TD32FileReader, CodeMap, PeImageFile, ZydisApi, ZydisDisassembler,
   CountingProbeForms, LineProbes;
@@ -1305,6 +1314,104 @@ begin
       CheckPlaces(Self, CaptionOf(Is64, WithProbes, 'step over CALL_LINE, a false condition on AFTER_CALL'),
         StepOverWith(Binary, [FalseCondition('AFTER_CALL', 'GC < 0')], WithProbes), CallLine, [AfterCall]);
     end;
+  AssertNoProblems;
+end;
+
+// The 1-based line of a source file that holds Tag; fails the test when none.
+function FindLineOf(const SourcePath, Tag: string): Integer;
+begin
+  var Lines := TFile.ReadAllLines(SourcePath);
+  for var I := 0 to High(Lines) do
+    if Lines[I].Contains(Tag) then
+      Exit(I + 1);
+  Assert.Fail(Format('%s not found in %s', [Tag, SourcePath]));
+  Result := 0;
+end;
+
+// Where the session stands, with the file: a landing in the DLL is on a line of
+// another source.
+function CallResultPlace(Session: TDebugSession; Is64: Boolean; out FileName: string): TPlace;
+begin
+  Result := Here(Session, Is64);
+  FileName := '';
+  if not Result.Valid then
+    Exit;
+  var Routine: string;
+  var Line: Integer;
+  Session.GetCurrentLocation(Routine, FileName, Line);
+  FileName := ExtractFileName(FileName);
+end;
+
+procedure TStepLandingTests.RunCallResultScenario(Is64, FromBreakpoints: Boolean);
+const
+  LIB_SOURCE = 'BreakpointSampleLib.dpr';
+begin
+  var Binary := SampleBinary(Is64);
+  var Caption := Format('%s %s, %s', [SAMPLE_NAME, BITNESS_NAME[Is64],
+    IfThen(FromBreakpoints, 'from a breakpoint on each call line', 'stepped onto each call line')]);
+  var LibFirst := FindLineOf(TargetDir + LIB_SOURCE, '{BP:BSL_RUN_FIRST}');
+  // The step into each call line, and where it must land: the start of a line
+  // of the sample, or a line of the DLL.
+  var CallLines: TArray<string> := ['CR_NODEBUG', 'CR_SYSTEM', 'CR_SOURCE'];
+  var Expected: TArray<string> := ['CR_NODEBUG_THEN', 'CR_SYSTEM_THEN', ''];
+  var Session := Launch(Binary, '-callresult', [], False);
+  try
+    if FromBreakpoints then
+      SetLineBreakpoints(Session, [MarkerLine('CR_NODEBUG'), MarkerLine('CR_SYSTEM'), MarkerLine('CR_SOURCE')])
+    else
+      SetLineBreakpoints(Session, [MarkerLine('CR_BEFORE')]);
+    if not RunToNextStop(Session) then begin
+      Check(False, Caption + ': the first breakpoint did not stop: ' + HowItEnded);
+      Exit;
+    end;
+    for var I := 0 to High(CallLines) do begin
+      var CallLine := MarkerLine(CallLines[I]);
+      // Onto the call line: by a breakpoint there, or by one step into from
+      // the line before it.
+      if FromBreakpoints then begin
+        if (I > 0) and not RunToNextStop(Session) then begin
+          Check(False, Format('%s: the breakpoint on line %d did not stop: %s', [Caption, CallLine, HowItEnded]));
+          Exit;
+        end;
+      end
+      else if not StepAndWait(Session, skInto) then begin
+        Check(False, Format('%s: the step onto line %d did not stop: %s', [Caption, CallLine, HowItEnded]));
+        Exit;
+      end;
+      var FileName: string;
+      var OnCall := CallResultPlace(Session, Is64, FileName);
+      if not (OnCall.Valid and (OnCall.Line = CallLine) and OnCall.AtLineStart) then begin
+        Check(False, Format('%s: %s, expected a stop at the start of line %d', [Caption, OnCall.Text, CallLine]));
+        Exit;
+      end;
+      if not StepAndWait(Session, skInto) then begin
+        Check(False, Format('%s: the step into from line %d did not stop: %s', [Caption, CallLine, HowItEnded]));
+        Exit;
+      end;
+      var Landed := CallResultPlace(Session, Is64, FileName);
+      if Expected[I] <> '' then begin
+        var Next := MarkerLine(Expected[I]);
+        Check(Landed.Valid and (Landed.Reason = srStep) and (Landed.Line = Next) and Landed.AtLineStart,
+          Format('%s: step into from line %d (%s): %s, expected a step stop at the start of line %d',
+          [Caption, CallLine, CallLines[I], Landed.Text, Next]));
+        Continue;
+      end;
+      Check(Landed.Valid and (Landed.Reason = srStep) and SameText(FileName, LIB_SOURCE) and (Landed.Line = LibFirst) and
+        Landed.Routine.Contains('LibRun'), Format('%s: step into from line %d (%s): %s in %s, expected a step stop ' +
+        'on line %d of %s, in LibRun', [Caption, CallLine, CallLines[I], Landed.Text, FileName, LibFirst, LIB_SOURCE]));
+    end;
+    Session.RemoveAllBreakpoints;
+    Check(RunToTheEnd(Session), Caption + ': the program did not end normally: ' + HowItEnded);
+  finally
+    EndSession(Session);
+  end;
+end;
+
+procedure TStepLandingTests.StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee;
+begin
+  for var Is64 in [False, True] do
+    for var FromBreakpoints in [False, True] do
+      RunCallResultScenario(Is64, FromBreakpoints);
   AssertNoProblems;
 end;
 

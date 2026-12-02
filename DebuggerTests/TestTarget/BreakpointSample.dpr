@@ -48,6 +48,9 @@ program BreakpointSample;
 //              base, so that the loader has to relocate it;
 //   -locals    routines whose locals are not at rbp on x64: one without a
 //              frame pointer, and finally blocks run as funclets;
+//   -params    methods of a class with a property named like a parameter;
+//   -reload    loads and unloads NoDebugLib.dll three times, stopping in a
+//              callback from it and in one from user32;
 //   -wait-debugger   first wait for a debugger to attach.
 //
 // Every instruction under a breakpoint in those scenarios starts by loading the
@@ -76,6 +79,7 @@ const
   LOOP_PASSES  = 5;
   FAULT_PASSES = 4;
   RECURSE_DEPTH = 3;
+  RELOAD_PASSES = 3;
   // BreakpointSampleLib's fixed image base, and what its LibRun returns.
   LIB_PREFERRED_BASE = $3A000000;
   LIB_EXPECTED       = 437;
@@ -597,6 +601,115 @@ begin
     Halt(EXIT_WRONG_SUM);
 end;
 
+{ --------------------------------- a parameter named like a property -- }
+
+// Field test, Vega: `TfrmTABPuntiVendita.DataSetAfterOpen(DataSet: TDataSet)`,
+// a method of a class that also has a property `DataSet`, whose body never
+// reads its parameter. On x64 the locals listed only Self and the frame's
+// arguments read the bare type; in a method of the same shape with a local,
+// the local was listed as its argument (`frm`, and in VCL `TControl.WndProc`:
+// `KeyState`, `WheelMsg`). dcc64 writes no symbol record for a parameter the
+// routine never reads; dcc32 does. The control reads its parameter.
+type
+  TFormLike = class
+  private
+    FDataSet: TObject;
+    FOpened:  Integer;
+  public
+    procedure DataSetAfterOpen(DataSet: TObject);
+    procedure DataSetAfterEdit(Sender: TObject);
+    procedure SourceAfterOpen(Source: TObject);
+    property DataSet: TObject read FDataSet write FDataSet;
+  end;
+
+function ModuleEnabled(const Name: string): Boolean;
+begin
+  Result := Name <> '';
+end;
+
+procedure TFormLike.DataSetAfterOpen(DataSet: TObject);
+begin
+  if ModuleEnabled('X') then                 // {BP:BS_PARAM_UNUSED}
+    FOpened := GStep + FOpened;
+end;
+
+procedure TFormLike.DataSetAfterEdit(Sender: TObject);
+var
+  Opened: Integer;
+begin
+  Opened := GStep + FOpened;
+  if ModuleEnabled('X') then                 // {BP:BS_PARAM_UNUSED_LOCAL}
+    FOpened := Opened;
+end;
+
+procedure TFormLike.SourceAfterOpen(Source: TObject);
+begin
+  if ModuleEnabled('X') and (Source <> nil) then // {BP:BS_PARAM_CONTROL}
+    FOpened := GStep + FOpened;
+end;
+
+procedure RunParams;
+begin
+  var Form := TFormLike.Create;
+  try
+    Form.DataSet := Form;
+    Form.DataSetAfterOpen(Form);
+    Form.DataSetAfterEdit(Form);
+    Form.SourceAfterOpen(Form);
+    if Form.FOpened <> 3 * GStep then
+      Halt(EXIT_WRONG_SUM);
+  finally
+    Form.Free;
+  end;
+end;
+
+{ ------------------------------------- modules without debug information -- }
+
+// Field test, Vega: the debugger's output said "No debug info for module ..."
+// for every system DLL, and dozens of times for a printer driver loaded and
+// unloaded over and over. Each pass loads NoDebugLib.dll (no debug info, not
+// a system module), stops in a callback with its frame on the stack, unloads
+// it, then stops in a callback of user32's EnumWindows.
+type
+  TNoDebugCallback = procedure(Value: Integer); stdcall;
+  TCallBackEntry = procedure(Callback: TNoDebugCallback; Value: Integer); stdcall;
+
+procedure FromTheLibrary(Value: Integer); stdcall;
+begin
+  GAcc := GStep + GAcc + Value;              // {BP:BS_RELOAD_LIBRARY}
+end;
+
+function FromTheSystem(Wnd: HWND; Param: LPARAM): BOOL; stdcall;
+begin
+  GAcc := GStep + GAcc;                      // {BP:BS_RELOAD_SYSTEM}
+  Result := False;
+end;
+
+procedure RunReload;
+begin
+  GAcc := 0;
+  for var Pass := 1 to RELOAD_PASSES do begin
+    var Handle := LoadLibrary(PChar(ExtractFilePath(ParamStr(0)) + 'NoDebugLib.dll'));
+    if Handle = 0 then
+      Halt(EXIT_NO_LIBRARY);
+    try
+      var CallBack := TCallBackEntry(GetProcAddress(Handle, 'NoDebugCallBack'));
+      if not Assigned(CallBack) then
+        Halt(EXIT_NO_LIBRARY);
+      CallBack(FromTheLibrary, Pass);
+    finally
+      FreeLibrary(Handle);
+    end;
+    EnumWindows(@FromTheSystem, 0);
+  end;
+  // Each pass: GStep and Pass + 1 from the library, GStep from the system.
+  var Expected := 0;
+  for var Pass := 1 to RELOAD_PASSES do
+    Expected := Expected + 2 * GStep + Pass + 1;
+  if GAcc <> Expected then
+    Halt(EXIT_WRONG_SUM);
+end;
+
 procedure WaitForADebugger;
 begin
   for var Round := 1 to 2000 do begin
@@ -630,6 +743,10 @@ begin
     RunLib
   else if FindCmdLineSwitch('locals') then
     RunLocals
+  else if FindCmdLineSwitch('params') then
+    RunParams
+  else if FindCmdLineSwitch('reload') then
+    RunReload
   else
     Result := False;
 end;

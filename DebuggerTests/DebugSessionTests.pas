@@ -98,6 +98,12 @@ type
     // the UI had nothing to show for them but an address. Their export
     // directories name them, on both bitnesses.
     [Test] procedure CallStack_OsTailFrames_AreNamedFromExports;
+    // Field test, Vega (docs/TEST_CATALOG.md, "AY"): a frame in a system BPL
+    // without line info read `vcl290.bpl!@Vcl@Controls@TControl@Click$qqrv+$78`.
+    // Delphi export names, dcc32's and dcc64's as they are in the shipped
+    // vcl290.bpl / rtl290.bpl, read as the routine is written; any other name
+    // is left as it is.
+    [Test] procedure ExportNames_OfDelphiPackages_AreShownAsWritten;
     // A WOW64 process has BOTH loaders mapped and the 64-bit debug loop is told
     // about all of them, so the 64-bit ntdll used to arrive under the same file
     // name as the 32-bit one the target actually executes and overwrite it in a
@@ -743,7 +749,7 @@ implementation
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.IOUtils,
   DebugSession, DebugSessionTypes, DebugInfoTypes, DebugTarget, LaunchConfig,
-  ModuleSymbolLoader, TestTempDirs, ZydisApi;
+  ModuleSymbolLoader, TestTempDirs, ZydisApi, PeSymbolSupport;
 
 const
   EVAL_MARKER = 'EVAL_BODY';
@@ -7906,6 +7912,21 @@ begin
   end;
 end;
 
+procedure TWin32RunControlTests.ExportNames_OfDelphiPackages_AreShownAsWritten;
+begin
+  var Cases: TArray<TArray<string>> := [
+    ['@Vcl@Controls@TControl@Click$qqrv', 'Vcl.Controls.TControl.Click'],
+    ['@System@Classes@TDataModule@WriteHeight$qqrp22System@Classes@TWriter',
+      'System.Classes.TDataModule.WriteHeight'],
+    ['_ZN3Vcl8Controls8TControl5ClickEv', 'Vcl.Controls.TControl.Click'],
+    ['_ZN3Vcl8Controls8TControlC3EPN6System7Classes10TComponentE', 'Vcl.Controls.TControl.Create'],
+    ['CreateFileW', 'CreateFileW'],
+    ['@@Broken$qqrv', '@@Broken$qqrv'],
+    ['_ZN3Vcl99Short', '_ZN3Vcl99Short']];
+  for var C in Cases do
+    Assert.AreEqual(C[1], DelphiExportDisplayName(C[0]), 'the display name of ' + C[0]);
+end;
+
 procedure TWin32RunControlTests.CallStack_OsTailFrames_AreNamedFromExports;
 
   function OsFrameNames(const Exe, Map, Rsm: string; Line: Integer): TArray<string>;
@@ -7951,6 +7972,16 @@ procedure TWin32RunControlTests.CallStack_OsTailFrames_AreNamedFromExports;
       Assert.IsTrue(Names[High(Names)].ToLower.Contains('threadstart'),
         Which + ': outermost frame is "' + Names[High(Names)] +
         '", expected the OS thread starter');
+    // Field test, Vega (docs/TEST_CATALOG.md, "AY"): a name from the nearest
+    // export was read as certain. x64 knows the export's extent from .pdata,
+    // and the thread starter is inside it: no marker. x86 cannot know: the
+    // frame says the name is the nearest export.
+    if ExpectThreadStarterByName then
+      Assert.IsFalse(Names[High(Names)].Contains('(nearest export)') or Names[High(Names)].Contains('not exported'),
+        Which + ': outermost frame "' + Names[High(Names)] + '" is marked although .pdata places it in the export')
+    else
+      Assert.IsTrue(Names[High(Names)].EndsWith(' (nearest export)'),
+        Which + ': outermost frame "' + Names[High(Names)] + '" does not say it is named after the nearest export');
     var Anonymous := 0;
     for var Name in Names do
       if Name = '' then

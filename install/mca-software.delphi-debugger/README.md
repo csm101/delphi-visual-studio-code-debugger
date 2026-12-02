@@ -512,6 +512,10 @@ ends:
 Note that stopping the session while the target is paused at a breakpoint still
 resumes it before detaching, so the application continues from where it stopped.
 
+VS Code's two ways of ending a session are honoured as such: **Stop** ends the
+process (an attached one too), **Disconnect** leaves it running (a launched one
+too, unless an attach configuration says `killOnDetach: true`).
+
 ---
 
 ## Exception handling

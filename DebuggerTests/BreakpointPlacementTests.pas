@@ -107,6 +107,19 @@ type
     // --- 7. what a stop shows where the frame is not at rbp (x64) ---
     [Test] procedure RoutineWithoutAFramePointer_ShowsItsOwnParameterInEveryActivation;
     [Test] procedure StopsInFuncletsAndFramelessRoutines_ShowTheRoutinesOwnLocals;
+    // Field test, Vega (docs/TEST_CATALOG.md, "AY"): a method whose parameter
+    // is named like a property of its class. On x64 the locals listed only
+    // Self and the frame's arguments read the bare type. Both bitnesses: the
+    // parameter is a local, with its value, and the frame's arguments name it;
+    // the control method, whose parameter clashes with nothing, alike.
+    [Test] procedure AParameterNamedLikeAPropertyOfItsClass_IsListedWithItsValue;
+    // Field test, Vega (docs/TEST_CATALOG.md, "AY"): "No debug info for module"
+    // was said for every system DLL, and once per load of a module loaded over
+    // and over. BreakpointSample -reload: three loads of NoDebugLib.dll, each
+    // with a stop whose stack holds its frame, and three stops under user32's
+    // EnumWindows. Both bitnesses: NoDebugLib.dll is announced once, user32.dll
+    // never.
+    [Test] procedure ModulesWithoutDebugInfo_AnnouncedOncePerFile_SystemModulesNever;
 
     // --- 8. a module mapped below the executable ---
     [Test] procedure StopInAModuleMappedBelowTheExecutable_HasItsSourceLine;
@@ -2468,6 +2481,129 @@ begin
       var More := RunToTheEnd(Session, Ended);
       Check(Length(More) = 0, Binary.Caption + ': stopped again after the last expected stop: ' + DescribeStops(More));
       Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointPlacementTests.AParameterNamedLikeAPropertyOfItsClass_IsListedWithItsValue;
+// BreakpointSample -params, three methods of TFormLike (which has a property
+// `DataSet`): DataSetAfterOpen(DataSet) and DataSetAfterEdit(Sender, with a
+// local Opened) never read their parameter, SourceAfterOpen(Source) does.
+// dcc32 records every parameter; dcc64 none that is never read. Where there is
+// a record the parameter is a local with its value and is in the frame's
+// arguments; where there is none the arguments name its type as unrecorded;
+// a body local is never an argument.
+type
+  TParamStop = record
+    Marker:   string;
+    Param:    string;
+    Recorded: array[Boolean] of Boolean;  // by Is64
+  end;
+
+  function ParamStop(const Marker, Param: string; RecordedOnX64: Boolean): TParamStop;
+  begin
+    Result.Marker := Marker;
+    Result.Param  := Param;
+    Result.Recorded[False] := True;
+    Result.Recorded[True]  := RecordedOnX64;
+  end;
+
+begin
+  var Stops: TArray<TParamStop> := [ParamStop('BS_PARAM_UNUSED', 'DataSet', False),
+    ParamStop('BS_PARAM_UNUSED_LOCAL', 'Sender', False), ParamStop('BS_PARAM_CONTROL', 'Source', True)];
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Lines: TArray<Integer> := [];
+    for var Wanted in Stops do
+      Lines := Lines + [MarkerLine(SAMPLE_SOURCE, Wanted.Marker)];
+    var Session := StoppedAtEntryWith(Binary, SAMPLE_SOURCE, Lines, '-params');
+    try
+      for var Wanted in Stops do begin
+        Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.State <> dsStopped then begin
+          Check(False, Format('%s: no stop at %s: %s', [Binary.Caption, Wanted.Marker, HowItEnded]));
+          Break;
+        end;
+        var Where := Format('%s, %s', [Binary.Caption, Wanted.Marker]);
+        var Names: TArray<string> := nil;
+        var Found := False;
+        for var Local in Session.GetLocals do begin
+          Names := Names + [Local.Name];
+          if SameText(Local.Name, Wanted.Param) then
+            Found := Local.Value.StartsWith('$') and Local.Value.Contains('TFormLike');
+        end;
+        var Frames := Session.GetCallStack;
+        var Arguments := '';
+        if Length(Frames) > 0 then
+          Arguments := Frames[0].Arguments;
+        Check(Arguments.StartsWith('Self: $') and not Arguments.Contains('Opened'),
+          Format('%s: the frame''s arguments read "%s"', [Where, Arguments]));
+        if Wanted.Recorded[Is64] then begin
+          Check(Found, Format('%s: the parameter is not among the locals with its value: %s', [Where,
+            string.Join(', ', Names)]));
+          Check(Arguments.Contains(Wanted.Param + ': $') and not Arguments.Contains('no debug record'),
+            Format('%s: the frame''s arguments read "%s"', [Where, Arguments]));
+        end
+        else
+          Check(Arguments.EndsWith(', <TObject: no debug record>'), Format('%s: the frame''s arguments do not ' +
+            'name the unrecorded parameter: "%s"', [Where, Arguments]));
+      end;
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+    finally
+      EndSession(Session);
+    end;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TBreakpointPlacementTests.ModulesWithoutDebugInfo_AnnouncedOncePerFile_SystemModulesNever;
+const
+  PASSES = 3;   // RELOAD_PASSES in the fixture
+  NOTICE = 'No debug info for module ';
+
+  function Count(const Lines: TArray<string>; const Module: string): Integer;
+  begin
+    Result := 0;
+    for var Line in Lines do
+      if Line.StartsWith(NOTICE) and Line.ToLower.Contains(Module) then
+        Inc(Result);
+  end;
+
+begin
+  for var Is64 in [False, True] do begin
+    var Binary := SampleBinary('BreakpointSample', Is64);
+    var Session := StoppedAtEntryWith(Binary, SAMPLE_SOURCE, [MarkerLine(SAMPLE_SOURCE, 'BS_RELOAD_LIBRARY'),
+      MarkerLine(SAMPLE_SOURCE, 'BS_RELOAD_SYSTEM')], '-reload');
+    try
+      var Output: TArray<string> := Session.DrainDebuggerOutput;
+      var Stops := 0;
+      for var Stop := 1 to 2 * PASSES do begin
+        Session.ContinueExecution;
+        PumpUntilStoppedOrExited(Session, STOP_TIMEOUT_MS);
+        if Session.State <> dsStopped then
+          Break;
+        Inc(Stops);
+        // What a client asks at every stop: the stack, which names each
+        // frame's module and loads its symbols.
+        Session.GetCallStack;
+        Output := Output + Session.DrainDebuggerOutput;
+      end;
+      Check(Stops = 2 * PASSES, Format('%s: %d stop(s) instead of %d: %s', [Binary.Caption, Stops, 2 * PASSES,
+        HowItEnded]));
+      var Ended: Boolean;
+      RunToTheEnd(Session, Ended);
+      Check(Ended, Binary.Caption + ': the program did not run to its end, ' + HowItEnded);
+      Output := Output + Session.DrainDebuggerOutput;
+      Check(Count(Output, 'nodebuglib.dll') = 1, Format('%s: NoDebugLib.dll announced %d time(s), not once: %s',
+        [Binary.Caption, Count(Output, 'nodebuglib.dll'), string.Join(' | ', Output)]));
+      Check(Count(Output, 'user32.dll') = 0, Format('%s: user32.dll announced %d time(s): %s',
+        [Binary.Caption, Count(Output, 'user32.dll'), string.Join(' | ', Output)]));
     finally
       EndSession(Session);
     end;

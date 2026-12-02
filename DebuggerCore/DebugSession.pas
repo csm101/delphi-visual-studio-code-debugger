@@ -339,6 +339,8 @@ type
     procedure AppendClosureCapturedLocals(var Locals: TArray<TSessionVariable>);
     procedure AppendFrameArguments(var Frames: TArray<TSessionFrame>);
     function  DeclaredSignatureOf(const F: TSessionFrame): string;
+    function  ParametersWithoutARecord(const F: TSessionFrame;
+                const Recorded: TArray<TLocalValue>): TArray<string>;
     procedure RestoreFrameSelection;
     procedure AppendBareHandlerException(var Vars: TArray<TSessionVariable>);
     // Surface the anon method's own declared parameters (arg1..argN) from the
@@ -439,7 +441,7 @@ type
     procedure StartProfileOfTheLaunch(const Spec: TProfileSpec);
     procedure EndProfileRunAtItsDeadline;
     // The engine is gone (detach or kill): a running collection ends.
-    procedure EndProfileWithTheEngine;
+    procedure EndProfileWithTheEngine(Detached: Boolean);
     // Address breakpoints (docs/DISASSEMBLY_PLAN.md increment 5). Identity is
     // (ModuleName, Rva), resolved from the caller's absolute address at SET
     // time against GetModules -- never a bare VA, which is meaningless across
@@ -482,9 +484,17 @@ type
     function  Launch(const Opts: TLaunchOptions): Boolean;
     function  Attach(Pid: Cardinal; KillOnDetach: Boolean;
                 const Opts: TAttachOptions): Boolean;
-    procedure Detach;      // leave the target running (dsDetached)
-    procedure Terminate;   // kill the target (dsTerminated)
-    procedure StopDebugging; // detach an attached session, terminate a launched one
+    /// <summary>Ends the session and leaves the process running, whether it
+    /// was launched or attached to (dsDetached).</summary>
+    procedure Detach;
+    /// <summary>Ends the session: a launched process is terminated, an
+    /// attached one as its attach's KillOnDetach says (dsTerminated).</summary>
+    /// <param name="EndAnAttachedProcessToo">True: an attached process is
+    /// terminated as well, whatever its attach said.</param>
+    procedure Terminate(EndAnAttachedProcessToo: Boolean = False);
+    /// <summary>The usual end: detach from a process attached without
+    /// KillOnDetach, terminate any other.</summary>
+    procedure StopDebugging;
     procedure Pump;        // process one debug event; must run on the launch thread
     /// <summary>Pump for a front end's main loop. An exception that escapes the
     /// pump is reported as a debugger notice (once for as long as it stays the
@@ -1365,39 +1375,46 @@ procedure TDebugSession.Detach;
 begin
   if FDebugger = nil then
     Exit;
-  // Terminate() on the engine honours the KillOnDetach flag captured at Attach.
-  // For a detach request the caller must have attached with KillOnDetach=False,
-  // so the engine's Terminate performs a clean DebugActiveProcessStop.
+  // A detach leaves the process running, whoever started it: a launched
+  // process too (its kill-on-exit is turned off first), and an attached one
+  // whose attach asked for KillOnDetach. Ending it is Terminate's job.
   FRunDeadline := 0;
   // A sampler stops before the engine lets the process go.
   if FProfiler.Active then
     FProfiler.EngineGoing;
+  FDebugger.SetKillOnDetach(False);
   FDebugger.Terminate;
   KeepLineProbeResults;
   FDebugger := nil;
-  EndProfileWithTheEngine;
+  EndProfileWithTheEngine(True);
   SetState(dsDetached);
   ReleaseSymbolProviders;   // unlock the target's symbol files (F17)
 end;
 
-procedure TDebugSession.Terminate;
+procedure TDebugSession.Terminate(EndAnAttachedProcessToo: Boolean);
 begin
   FRunDeadline := 0;
   // A sampler stops, and names its frames, while the process still answers.
   if FProfiler.Active and (FDebugger <> nil) then
     FProfiler.EngineGoing;
-  if FDebugger <> nil then
+  // A launched process ends; an attached one as its attach's KillOnDetach
+  // says, unless the caller asks for its end explicitly (DAP's
+  // terminateDebuggee: true).
+  if FDebugger <> nil then begin
+    if EndAnAttachedProcessToo then
+      FDebugger.SetKillOnDetach(True);
     FDebugger.Terminate;
+  end;
   KeepLineProbeResults;
   FDebugger := nil;
-  EndProfileWithTheEngine;
+  EndProfileWithTheEngine(FStartedByAttach and not FKillOnDetach and not EndAnAttachedProcessToo);
   SetState(dsTerminated);
   ReleaseSymbolProviders;   // unlock the target's symbol files (F17)
 end;
 
 procedure TDebugSession.StopDebugging;
 begin
-  if FStartedByAttach then
+  if FStartedByAttach and not FKillOnDetach then
     Detach
   else
     Terminate;
@@ -1710,10 +1727,10 @@ begin
   raise Exception.Create('The profile was refused: ' + Error);
 end;
 
-procedure TDebugSession.EndProfileWithTheEngine;
+procedure TDebugSession.EndProfileWithTheEngine(Detached: Boolean);
 begin
   if FProfiler.Active then
-    FProfiler.EngineGone(FStartedByAttach and not FKillOnDetach);
+    FProfiler.EngineGone(Detached);
 end;
 
 function TDebugSession.StartProfile(const Spec: TProfileSpec; out Error: string): Boolean;
@@ -3705,22 +3722,33 @@ begin
       FDebugger.SetActiveFrame(Frames[I].FrameRBP, Frames[I].FuncEntryVA,
         Frames[I].FunctionName, Frames[I].IP);
       var Parts: TArray<string> := [];
+      var Recorded: TArray<TLocalValue> := [];
+      var Cut := False;
       for var LV in FDebugger.GetLocalValues do begin
         if LV.ParamStatus <> spsParameter then
           Continue;
+        Recorded := Recorded + [LV];
         Parts := Parts + [Rendered(LV)];
         if Length(Parts) >= MAX_ARGUMENTS_PER_FRAME then begin
           // Say that the list was cut rather than present a partial one as
           // complete: a frame with nine arguments must not read like a frame
           // with eight.
           Parts := Parts + ['...'];
+          Cut := True;
           Break;
         end;
       end;
-      if Length(Parts) > 0 then
-        Frames[I].Arguments := string.Join(', ', Parts)
-      else
+      if Length(Parts) = 0 then begin
         Frames[I].Arguments := DeclaredSignatureOf(Frames[I]);
+        Continue;
+      end;
+      // A parameter the debug info holds no record of (dcc64 writes none for
+      // one the routine never reads) is named by its declared type, not left
+      // out: a frame must not read as if it took fewer arguments than it does.
+      if not Cut then
+        for var Missing in ParametersWithoutARecord(Frames[I], Recorded) do
+          Parts := Parts + ['<' + Missing + ': no debug record>'];
+      Frames[I].Arguments := string.Join(', ', Parts);
     end;
   finally
     RestoreFrameSelection;
@@ -3756,6 +3784,52 @@ begin
     else
       Parts := Parts + ['?'];
   Result := string.Join(', ', Parts);
+end;
+
+function TDebugSession.ParametersWithoutARecord(const F: TSessionFrame;
+  const Recorded: TArray<TLocalValue>): TArray<string>;
+// The declared types of the parameters no symbol record stands for, in
+// declaration order. The declared list (types only, no Self) is matched
+// against the recorded parameters by type, in order; when that does not line
+// up, only how many are missing is known.
+
+  function SameParameterType(const Hint, Declared: string): Boolean;
+  begin
+    if SameText(Hint, Declared) then
+      Exit(True);
+    // A var or const parameter passed by reference is recorded as a pointer
+    // to its type on one side or the other.
+    Result := SameText(Hint.TrimLeft(['^']), Declared.TrimLeft(['^']));
+  end;
+
+begin
+  Result := [];
+  if (FDebugInfo = nil) or (F.FuncEntryVA = 0) or (FDebugger = nil) then
+    Exit;
+  var Params: TArray<TMethodParam>;
+  var HasSelf: Boolean;
+  if not FDebugInfo.TryGetProcSignatureByRva(FDebugger.VAToRva(F.FuncEntryVA), Params, HasSelf) then
+    Exit;
+  var Explicit: TArray<TLocalValue> := [];
+  for var LV in Recorded do
+    if not SameText(LV.Name, 'Self') then
+      Explicit := Explicit + [LV];
+  if Length(Params) <= Length(Explicit) then
+    Exit;
+  var Next := 0;
+  for var P in Params do begin
+    if (Next < Length(Explicit)) and SameParameterType(Explicit[Next].TypeHint, P.TypeName) then begin
+      Inc(Next);
+      Continue;
+    end;
+    var TypeName := P.TypeName;
+    if TypeName = '' then
+      TypeName := '?';
+    Result := Result + [TypeName];
+  end;
+  if Next = Length(Explicit) then
+    Exit;
+  Result := [Format('%d parameter(s)', [Length(Params) - Length(Explicit)])];
 end;
 
 procedure TDebugSession.RestoreFrameSelection;

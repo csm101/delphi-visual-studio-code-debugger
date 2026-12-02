@@ -244,6 +244,11 @@ type
   /// stand for a handler that fails before it continues its event.</summary>
   TDebugEventHookForTests = reference to procedure(const Ev: TDebugEvent; InSyntheticCall: Boolean);
 
+  /// <summary>What is known of an address named after the nearest export
+  /// before it: inside that routine, in another routine (not exported), or
+  /// nobody can say.</summary>
+  TExportExtent = (eeInside, eeOutside, eeUnknown);
+
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
     ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget,
     ISamplingSupport, ITimingPatchTarget)
@@ -297,6 +302,11 @@ type
     // dispatch -- docs/EH_FORMAT_NOTES.md).
     FStepMode:     (smNone, smInto, smOver, smOut, smInstr, smToHandler);
     FStepOverVA:   UInt64;  // temp one-shot BP address for step-over/out
+    // A step into that met sourceless code runs to the return address into its
+    // caller (FStepOverVA): this is that address while it does, so that the
+    // landing there is judged like a single step of the step into
+    // (StepIntoReturnLanding). 0 otherwise.
+    FStepIntoReturnVA: UInt64;
     // Range-based step-over: single-step inside the current function's RVA
     // range; when a CALL leaves the function (or recurses into it) run
     // full-speed to the return address, then resume single-stepping. Membership
@@ -835,6 +845,10 @@ type
     function  ExportIndexOf(ModBase: UInt64): TExportSymbolIndex;
     procedure NameFromModuleExports(VA: UInt64; AtReturnAddress: Boolean;
                 var Frame: TStackFrame);
+    // Whether the address is inside the exported routine that starts at
+    // EntryVA: known on x64 from `.pdata` (the routine the address is in, its
+    // chained parts followed back to the primary), unknown on x86.
+    function  ExportExtentHolds(Lookup, EntryVA, Offset: UInt64): TExportExtent;
     function  ModuleNameForBase(ModBase: UInt64): string;
     // True when VA lies in a module that has been mapped into the target.
     function  ModuleRangeFor(VA: UInt64; out Base, Size: UInt64): Boolean;
@@ -947,6 +961,13 @@ type
     // address, a step over's or out's return address, an exception handler
     // block) and Tid is its thread: the step stops there. True when reported.
     function  StepTargetLandsAt(BpVA: UInt64; Tid: DWORD): Boolean;
+    // The return of a step into from sourceless code, at FStepIntoReturnVA:
+    // back on the line the step started from, the step into goes on
+    // single-stepping (True); anywhere else it is the landing (False).
+    function  StepIntoReturnLanding(BpVA: UInt64; Tid: DWORD): Boolean;
+    // True when the instruction at VA jumps through a memory operand
+    // (`jmp [mem]`, FF /4 with ModRM $25): an import thunk.
+    function  IsJumpThroughMemoryAt(VA: UInt64): Boolean;
     // Drops a thread's run (its one-shot goes); the re-arm it owed is the
     // caller's to complete.
     procedure AbandonRunPast(Tid: DWORD);
@@ -1592,6 +1613,8 @@ type
     function  ReadSyntheticCallResult(TH: THandle;
                 out IntResult, FloatResultLow: UInt64): Boolean; virtual;
   public
+    /// <summary>See IDebugTarget.SetKillOnDetach.</summary>
+    procedure SetKillOnDetach(Kill: Boolean);
     procedure Terminate;
     // IDebugTarget event accessors. Method-style getter/setter pairs are
     // required by the interface; the field-backed property is kept for
@@ -1767,6 +1790,7 @@ function DropAddressCollisions(const Values: TArray<TLocalValue>;
 implementation
 
 uses
+  PeSymbolSupport,        // DelphiExportDisplayName, for frames named from exports
   System.StrUtils,        // ContainsText, for the language-handler name check
   System.Generics.Defaults,
   System.SyncObjs,        // TCriticalSection, for the wait-chain probe
@@ -3736,11 +3760,48 @@ begin
   end;
   if (FStepMode in [smOver, smOut]) and (FStepOverVA <> 0) and (BpVA = FStepOverVA) and
      not StepTargetHitByOtherThread(Tid) then begin
+    if StepIntoReturnLanding(BpVA, Tid) then
+      Exit(True);
     FStepOverVA := 0;
     ReportStopped(srStep, BpVA);
     Exit(True);
   end;
   Result := False;
+end;
+
+function TWinDebugger.StepIntoReturnLanding(BpVA: UInt64; Tid: DWORD): Boolean;
+begin
+  if (FStepIntoReturnVA = 0) or (BpVA <> FStepIntoReturnVA) or (FStepMode <> smOut) then
+    Exit(False);
+  FStepIntoReturnVA := 0;
+  if not FStepHasFromLoc then
+    Exit(False);
+  var Loc: TSourceLocation;
+  if not FDebugInfo.RvaToSourceLine(VAToRva(BpVA), Loc) then
+    Exit(False);
+  if (not SameText(Loc.SourceFile, FStepFromLoc.SourceFile)) or (Loc.Line <> FStepFromLoc.Line) then
+    Exit(False);
+  // The callee returned into the middle of the line the step started from
+  // (`if Callee then`): the plain single-step judgement goes on to a new line.
+  DapLog(Format('Step into: back from sourceless code at $%x, still on line %d: stepping on', [BpVA, Loc.Line]));
+  FStepOverVA := 0;
+  FStepMode   := smInto;
+  if not FStepFreezeActive then
+    FreezeThreadsForStep(Tid);
+  KeepSingleStepping(Tid, BpVA);
+  Result := True;
+end;
+
+function TWinDebugger.IsJumpThroughMemoryAt(VA: UInt64): Boolean;
+begin
+  var Bytes: array[0..2] of Byte;
+  if ReadCodeMemoryAt(VA, @Bytes[0], Length(Bytes)) <> NativeUInt(Length(Bytes)) then
+    Exit(False);
+  var At := 0;
+  // A REX.W prefix is allowed on x64 (`rex.w jmp [rip+disp32]`).
+  if (TargetLayout.PointerSize = 8) and (Bytes[0] = $48) then
+    At := 1;
+  Result := (Bytes[At] = $FF) and (Bytes[At + 1] = $25);
 end;
 
 function TWinDebugger.FinishRunPastAt(const Ev: TDebugEvent; BpVA: UInt64; out StepLandsOnRecord: Boolean): Boolean;
@@ -6622,13 +6683,73 @@ begin
   var ModBase, ModSize: UInt64;
   if ModuleRangeFor(Lookup, ModBase, ModSize) then
     ModuleName := ModuleNameForBase(ModBase);
-  if ModuleName <> '' then
-    Frame.FunctionName := ModuleName + '!' + Name
-  else
-    Frame.FunctionName := Name;
+  // A Delphi package exports mangled names (`@Vcl@Controls@TControl@Click$qqrv`
+  // from dcc32, `_ZN3Vcl8Controls8TControl5ClickEv` from dcc64): shown dotted,
+  // as the routine is written.
+  var Routine := DelphiExportDisplayName(Name);
   if Offset > 0 then
-    Frame.FunctionName := Frame.FunctionName + Format('+$%x', [Offset]);
+    Routine := Routine + Format('+$%x', [Offset]);
+  var Prefix := '';
+  if ModuleName <> '' then
+    Prefix := ModuleName + '!';
   Frame.FuncEntryVA := EntryVA;
+  case ExportExtentHolds(Lookup, EntryVA, Offset) of
+    eeInside:
+      Frame.FunctionName := Prefix + Routine;
+    eeOutside: begin
+      // The address is in a routine of its own that is not exported
+      // (`System.Classes.StdWndProc` right behind the exported
+      // `TDataModule.WriteHeight` in rtl290.bpl): the export is NOT its name.
+      Frame.FuncEntryVA := 0;
+      if ModuleName <> '' then
+        Frame.FunctionName := Format('%s+$%x (not exported; after %s)', [ModuleName, VA - ModBase, Routine])
+      else
+        Frame.FunctionName := Format('$%x (not exported; after %s)', [VA, Routine]);
+    end;
+  else
+    // Nothing says where the export ends (x86 has no .pdata): the name is the
+    // nearest export before the address, which a routine that is not exported
+    // also has. Said, rather than presented as certain.
+    Frame.FunctionName := Prefix + Routine + ' (nearest export)';
+  end;
+end;
+
+function TWinDebugger.ExportExtentHolds(Lookup, EntryVA, Offset: UInt64): TExportExtent;
+begin
+  if Offset = 0 then
+    Exit(eeInside);
+  if TargetLayout.PointerSize <> 8 then
+    Exit(eeUnknown);
+  EnsureSymInitialized;
+  var RF: PRuntimeFunctionEntry := SymFunctionTableAccess64(FProcess, Lookup);
+  if RF = nil then
+    Exit(eeUnknown);
+  var ImageBase: UInt64 := SymGetModuleBase64(FProcess, Lookup);
+  if ImageBase = 0 then
+    Exit(eeUnknown);
+  // A routine split in parts has one entry per part, each chained to the one
+  // before; the primary starts the routine.
+  const UNW_FLAG_CHAININFO = $04;
+  const MAX_CHAIN = 8;
+  var BeginRva := RF.BeginAddress;
+  var UnwindRva := RF.UnwindInfoAddress;
+  for var Depth := 1 to MAX_CHAIN do begin
+    var Header: array[0..3] of Byte;
+    if not ReadProcessMemoryAt(ImageBase + UnwindRva, @Header[0], SizeOf(Header)) then
+      Exit(eeUnknown);
+    if (Header[0] shr 3) and UNW_FLAG_CHAININFO = 0 then
+      Break;
+    // The chained entry follows the unwind codes, which are padded to an even count.
+    var Chained: TRuntimeFunctionEntry;
+    var CodesBytes := UInt64(((Header[2] + 1) and not 1) * 2);
+    if not ReadProcessMemoryAt(ImageBase + UnwindRva + 4 + CodesBytes, @Chained, SizeOf(Chained)) then
+      Exit(eeUnknown);
+    BeginRva  := Chained.BeginAddress;
+    UnwindRva := Chained.UnwindInfoAddress;
+  end;
+  if ImageBase + BeginRva = EntryVA then
+    Exit(eeInside);
+  Result := eeOutside;
 end;
 
 function TWinDebugger.ResymbolicateFrames(
@@ -8033,6 +8154,7 @@ begin
     [ReasonStr, VA, SF, SL]));
   FStepMinSP             := 0;
   FStepMode              := smNone;
+  FStepIntoReturnVA      := 0;
   FIsStopped             := True;
   FPendingContinueStatus := DBG_CONTINUE;
   // No sample is taken while the program is stopped.
@@ -8978,6 +9100,15 @@ begin
     var CurRva := VAToRva(ExcAddr);
     var CurLoc: TSourceLocation;
     var HasCurLoc := FDebugInfo.RvaToSourceLine(CurRva, CurLoc);
+    // An import thunk (`jmp [IAT]`) is no landing: the compiler gives the
+    // thunk of an `external` declaration the line of that declaration, and the
+    // step stopped there. Stepped through, the next landing is the routine it
+    // jumps to: its first statement when it has source, else the sourceless
+    // pivot below.
+    if HasCurLoc and IsJumpThroughMemoryAt(ExcAddr) then begin
+      KeepSingleStepping(Ev.dwThreadId, ExcAddr);
+      Exit;
+    end;
     var AtNewLine := HasCurLoc and
       (not FStepHasFromLoc or
        not SameText(CurLoc.SourceFile, FStepFromLoc.SourceFile) or
@@ -9038,6 +9169,10 @@ begin
         FStepMode   := smOut;
         FStepOverVA := RetAddr;
         FStepMinSP  := 0;
+        // The landing there is judged as a single step of this step into
+        // would be (StepIntoReturnLanding): back on the line the step started
+        // from -- `if Callee then`, the call returning mid-line -- it goes on.
+        FStepIntoReturnVA := RetAddr;
         // If a persistent BP already exists at the return address, rely on
         // the BP hit handler to report srStep -- don't plant a duplicate.
         if FindBreakpointByVA(RetAddr) < 0 then begin
@@ -9377,6 +9512,8 @@ begin
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
+          if StepIntoReturnLanding(BpVA, Ev.dwThreadId) then
+            Exit;
           FStepOverVA := 0;
           ReportStopped(srStep, BpVA);
           Exit;
@@ -9456,6 +9593,8 @@ begin
           EndExceptionStep;
           ReportStopped(srStep, BpVA);
         end else if StepTargetLanded then begin
+          if StepIntoReturnLanding(BpVA, Ev.dwThreadId) then
+            Exit;
           FStepOverVA := 0;
           ReportStopped(srStep, BpVA);
         end else begin
@@ -12434,6 +12573,19 @@ begin
     CloseHandle(FProcess);
     FProcess := 0;
   end;
+end;
+
+procedure TWinDebugger.SetKillOnDetach(Kill: Boolean);
+begin
+  FKillOnDetach := Kill;
+  if Kill or (FProcess = 0) then
+    Exit;
+  // A launched process is killed by the system when the debug object that owns
+  // it goes away (the debugger thread ends, the debugger crashes) unless this is
+  // turned off. The detach that follows removes the process from the debug
+  // object anyway; this covers a debugger that dies before it gets there.
+  if not DebugSetProcessKillOnExit(False) then
+    DapLog(Format('SetKillOnDetach: DebugSetProcessKillOnExit(False) failed, error %d', [GetLastError]));
 end;
 
 procedure TWinDebugger.Terminate;

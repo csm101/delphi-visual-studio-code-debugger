@@ -291,8 +291,21 @@ type
     // Background prefetcher (created lazily on the first enqueue).
     FPrefetch: TSymbolPrefetcher;
 
+    // The module files already announced as having no debug information
+    // (lower-case full path). A module loaded and unloaded over and over (a
+    // printer driver, once per print) gets a new record each time; the notice
+    // goes out once per file for as long as the loader lives (one session).
+    FNoSymbolsAnnounced: TDictionary<string, Boolean>;
+    // The Windows directory with a trailing backslash, lower case: the system's
+    // own modules, which never have Delphi debug information and are not
+    // announced.
+    FWindowsDir: string;
+
     procedure Log(const Msg: string);
     procedure Console(const Msg: string);
+    // True when the "no debug info" notice should be said for this module:
+    // not one of the system's, and not said for its file already.
+    function  ShouldAnnounceNoSymbols(Module: TModuleSymbols): Boolean;
     function  PublishPrefetch(const Outcome: TPrefetchOutcome): Boolean;
     function  SnapshotForPrefetch(Module: TModuleSymbols;
                 out Req: TPrefetchRequest): Boolean;
@@ -929,6 +942,11 @@ begin
   FMainRsm     := TRsmFile.Create;
   FModules     := TObjectList<TModuleSymbols>.Create(True);
   FModuleClass := TModuleSymbols;
+  FNoSymbolsAnnounced := TDictionary<string, Boolean>.Create;
+  var Buffer: array[0..MAX_PATH] of Char;
+  var Len := GetWindowsDirectory(@Buffer[0], Length(Buffer));
+  if (Len > 0) and (Len < Cardinal(Length(Buffer))) then
+    FWindowsDir := IncludeTrailingPathDelimiter(string(PChar(@Buffer[0]))).ToLower;
 end;
 
 destructor TModuleSymbolLoader.Destroy;
@@ -951,6 +969,7 @@ begin
       end;
     FModules.Free;
   end;
+  FNoSymbolsAnnounced.Free;
   // FMainMap / FMainTD32 / FMainRsm are TInterfacedObject, ref-counted via the
   // interfaces held by FDebugInfo; freeing the raw object here is a double-free.
   // They auto-destroy when FDebugInfo releases its provider refs. An unused
@@ -1679,9 +1698,28 @@ begin
   if (not Quiet) and (not Module.HasAnySymbols) and (not Module.NoSymbolsReported) and
      (not Module.PrefetchInFlight) and not ShouldRetry(Module.Name) then begin
     Module.NoSymbolsReported := True;
-    Console(Format('No debug info for module %s -- symbols unavailable ' +
-      '(looked for embedded TD32 / .map / .rsm / .dcp / .jdbg)', [Module.Name]));
+    if ShouldAnnounceNoSymbols(Module) then
+      Console(Format('No debug info for module %s -- symbols unavailable ' +
+        '(looked for embedded TD32 / .map / .rsm / .dcp / .jdbg)', [Module.Name]));
   end;
+end;
+
+function TModuleSymbolLoader.ShouldAnnounceNoSymbols(Module: TModuleSymbols): Boolean;
+begin
+  var Path := Module.FullPath.ToLower;
+  if Path = '' then
+    Path := Module.Name.ToLower;
+  // The system's own modules never carry Delphi debug information: saying so
+  // for each of them buried the notice for the program's own modules, where
+  // it matters.
+  if (FWindowsDir <> '') and Path.StartsWith(FWindowsDir) then begin
+    Log('No debug info for system module ' + Module.Name + ' (not announced)');
+    Exit(False);
+  end;
+  if FNoSymbolsAnnounced.ContainsKey(Path) then
+    Exit(False);
+  FNoSymbolsAnnounced.Add(Path, True);
+  Result := True;
 end;
 
 procedure TModuleSymbolLoader.EnsureModuleForPC(PC: UInt64);

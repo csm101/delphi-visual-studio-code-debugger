@@ -226,6 +226,9 @@ type
     FExtraSourcePaths: TArray<string>;
     FStopAtEntry: Boolean;
     FLaunched:   Boolean;
+    // An attach whose configuration says killOnDetach: true (False for a
+    // launch: one session per adapter process).
+    FAttachKillOnDetach: Boolean;
     FQuit:       Boolean;  // set by HandleDisconnect / wrAbandoned to break the Run loop cleanly
     FConfigDone: Boolean;
     // Breakpoint plant/verify/pending are owned by FSession now. The DAP layer keeps
@@ -505,7 +508,7 @@ type
     procedure HandleVariables(Seq: Integer; Args: TJSONObject);
     procedure HandleEvaluate(Seq: Integer; Args: TJSONObject);
     procedure HandleSetVariable(Seq: Integer; Args: TJSONObject);
-    procedure HandleDisconnect(Seq: Integer);
+    procedure HandleDisconnect(Seq: Integer; Args: TJSONObject);
     procedure HandleThreads(Seq: Integer);
     procedure HandleGotoTargets(Seq: Integer; Args: TJSONObject);
     procedure HandleGoto(Seq: Integer; Args: TJSONObject);
@@ -1978,6 +1981,10 @@ begin
     // is the standard one, because any DAP client can then ask.
     Caps.AddPair('supportsModulesRequest',           TJSONBool.Create(True));
     Caps.AddPair('supportsSteppingGranularity',      TJSONBool.Create(True));
+    // `disconnect` honours terminateDebuggee (HandleDisconnect). Without this
+    // VS Code strips the argument, and its "Disconnect" of a launched program
+    // could only kill it.
+    Caps.AddPair('supportTerminateDebuggee',         TJSONBool.Create(True));
     // NOTE: `supportsProgressReporting` is a CLIENT capability in the DAP spec
     // (InitializeRequestArguments), not an adapter one. VS Code ignores it in the
     // initialize response, so it does not gate whether progress toasts appear --
@@ -2202,6 +2209,7 @@ begin
   end;
 
   KillOnDetach := Args.GetValue<Boolean>('killOnDetach', False);
+  FAttachKillOnDetach := KillOnDetach;
   ParseRawStackScan(Args);
   ParseDiagnosticsLocation(Args);
 
@@ -4858,7 +4866,7 @@ begin
   end;
 end;
 
-procedure TDapServer.HandleDisconnect(Seq: Integer);
+procedure TDapServer.HandleDisconnect(Seq: Integer; Args: TJSONObject);
 begin
   // Terminate BEFORE sending the response: the client's TDapClient.Disconnect
   // waits for the response, then immediately calls Stop -> TerminateProcess on
@@ -4866,8 +4874,27 @@ begin
   // DebugActiveProcessStop runs, leaving the target's debug port in a dirty state
   // that prevents a later re-attach from receiving exception events (the planted
   // INT3 fires unhandled in the target instead of stopping the new debugger).
-  if FLaunched then
-    FSession.StopDebugging;  // terminate a launched target / detach an attached one
+  //
+  // `terminateDebuggee` (honoured: supportTerminateDebuggee is declared):
+  //   true   -> the process ends, an attached one too;
+  //   false  -> the process is left running, a launched one too -- except an
+  //             attach whose configuration says killOnDetach: true, which asked
+  //             for its end whenever the session stops;
+  //   absent -> the DAP convention: a launched process ends, an attached one
+  //             is left running unless killOnDetach says otherwise.
+  if FLaunched then begin
+    var Requested: TJSONValue := nil;
+    if Args <> nil then
+      Requested := Args.FindValue('terminateDebuggee');
+    if not (Requested is TJSONBool) then
+      FSession.StopDebugging
+    else if TJSONBool(Requested).AsBoolean then
+      FSession.Terminate(True)
+    else if FAttachKillOnDetach then
+      FSession.Terminate
+    else
+      FSession.Detach;
+  end;
   FIO.SendResponse(Seq, 'disconnect', True);
   FQuit := True;
 end;
@@ -5028,7 +5055,7 @@ begin
     else if Cmd = 'threads'           then HandleThreads(Seq)
     else if Cmd = 'gotoTargets'       then HandleGotoTargets(Seq, Args)
     else if Cmd = 'goto'              then HandleGoto(Seq, Args)
-    else if Cmd = 'disconnect'        then HandleDisconnect(Seq)
+    else if Cmd = 'disconnect'        then HandleDisconnect(Seq, Args)
     else if Cmd = 'modules'           then HandleModules(Seq, Args)
     else if Cmd = 'delphiSetRawStackScan' then HandleSetRawStackScan(Seq, Args)
     else if Cmd = 'delphiSetStepIsolationRelease' then HandleSetStepIsolationRelease(Seq, Args)

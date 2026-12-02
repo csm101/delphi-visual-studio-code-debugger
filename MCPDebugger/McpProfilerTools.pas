@@ -384,7 +384,10 @@ begin
     Json.AddPair('runEndsInSeconds', TJSONNumber.Create(SecondsLeft));
   if Status.IsSampling then begin
     Json.AddPair('samples', TJSONNumber.Create(Status.Sampling.Samples));
-    Json.AddPair('cpuSamples', TJSONNumber.Create(Status.Sampling.RanSamples));
+    // The samples of a thread that ran, waits included: the `how:` line's
+    // `ran`, not the reports' cpu (which leaves wait frames out, and is known
+    // only once the frames are named).
+    Json.AddPair('ranSamples', TJSONNumber.Create(Status.Sampling.RanSamples));
     Exit;
   end;
   if Status.IsTiming then begin

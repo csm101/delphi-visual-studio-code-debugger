@@ -60,6 +60,7 @@ uses
   SafelistDapTests in 'SafelistDapTests.pas',
   TestTempDirs    in 'TestTempDirs.pas',
   RegisterWriteDapTests in 'RegisterWriteDapTests.pas',
+  DisconnectDapTests in 'DisconnectDapTests.pas',
   PlaceholderDisassemblyTests in 'PlaceholderDisassemblyTests.pas',
   WinDebuggerX86  in '..\DebuggerCore\WinDebuggerX86.pas',
   ExceptionStepTests in 'ExceptionStepTests.pas',

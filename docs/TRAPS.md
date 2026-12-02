@@ -1241,6 +1241,13 @@ absurdly.
 
 - **Read `%TEMP%\dap_adapter.log` FIRST.** It is append-only and survives the
   session; three defects were diagnosed from it without re-running anything.
+- **A parameter missing on x64, or a local shown as an argument: ask the
+  binary before guessing.** `DevTools\LocalsLookupProbe <exe-or-bpl> <Routine>`
+  on the field binary showed in one call that dcc64 had written no record for
+  the parameter at all -- because the routine never reads it, not because of
+  the property named like it (the report's guess, which a fixture built around
+  the name clash could only fail to reproduce). A fixture must copy the
+  routine's USE of its parameters, not its names.
 - **PowerShell may drop an empty `""` argument to a native program**, and every
   later argument then shifts one place left without a word.
   `McpStdioProbe <server> <program> "" delphi 5000` ran with `delphi` as the

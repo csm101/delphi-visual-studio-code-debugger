@@ -369,7 +369,15 @@ type
     procedure AttachWithAProfile(Is64: Boolean);
     procedure SessionAttach(Is64, AskForTheStop: Boolean);
     procedure RemoveAHotBreakpointAndRunOn(Is64: Boolean);
+    procedure DetachALaunchedProgram(Is64: Boolean);
   public
+    // Field test, Vega (docs/TEST_CATALOG.md, "AY"): detach_debugger on a
+    // session that LAUNCHED its program killed it and answered "detached".
+    // Launched, stopped at a breakpoint, detached: the program carries on
+    // without a debugger, past its wait for the detach, to its last line and
+    // its record, and ends with exit code 0 -- the server gone meanwhile.
+    // Both bitnesses. A kill also exits with 0 here: the record is the proof.
+    [Test] procedure Detach_OfALaunchedProgram_LeavesItRunning_ItEndsByItself;
     // Both bitnesses, a program that is running (parked in a wait): the answer
     // comes at once, with state stopped, the reason, the main thread and its
     // location; the session then continues to a breakpoint and detaches, and
@@ -533,7 +541,7 @@ uses
   Winapi.Windows, System.SysUtils, System.Classes, System.JSON, System.IOUtils,
   System.Generics.Collections, System.RegularExpressions, System.Diagnostics, System.Math,
   DebugSession, DebugSessionTypes, DebugTarget,
-  TestTempDirs;
+  DapClient, TestTempDirs;
 
 const
   EVAL_MARKER = 'EVAL_BODY';
@@ -578,7 +586,14 @@ type
     procedure CloseInput;
     // True when the server process ended by itself within the time.
     function WaitForExit(TimeoutMs: Cardinal): Boolean;
+    // The server's process id.
+    function ServerProcessId: DWORD;
   end;
+
+function TMcpTestClient.ServerProcessId: DWORD;
+begin
+  Result := FProc.dwProcessId;
+end;
 
 constructor TMcpTestClient.Start(const ExePath: string; const ExtraArgs: string);
 var
@@ -7416,6 +7431,59 @@ begin
   AssertNoProblems;
 end;
 
+procedure TMcpAttachTests.DetachALaunchedProgram(Is64: Boolean);
+begin
+  var Caption := 'ProfilerSample ' + CovBits(Is64) + ', launched';
+  var Exe := CovFixture('ProfilerSample.exe', Is64);
+  var OutFile := TPath.Combine(FScratch, 'record_launch_detach_' + CovBits(Is64) + '.txt');
+  System.SysUtils.DeleteFile(OutFile);
+  var Process: THandle := 0;
+  try
+    var C := TMcpTestClient.Start(CovMcpExe);
+    try
+      C.Call('initialize', nil).Free;
+      CovToolJson(C, 'launch_debuggee', CovLaunchArgs(Exe, '-wait-detach -out "' + OutFile + '"')).Free;
+      LifeBreakpointAt(C, COV_SAMPLE_SOURCE, 'PS_MAIN_FIRST');
+      Assert.AreEqual('stopped', LifeContinue(C), Caption + ': the program did not reach its breakpoint');
+      var Pid := ChildProcessIdOf(C.ServerProcessId, ExtractFileName(Exe));
+      Process := OpenProcess(SYNCHRONIZE or PROCESS_QUERY_INFORMATION or PROCESS_TERMINATE, False, Pid);
+      Assert.IsTrue(Process <> 0, Format('%s: the launched process (pid %d) cannot be opened', [Caption, Pid]));
+      var Detached := CovToolJson(C, 'detach_debugger', nil);
+      try
+        Check((Detached.GetValue<string>('state', '') = 'detached') and not Detached.GetValue<Boolean>('hasExited', True),
+          Caption + ': not detached: ' + Detached.ToJSON);
+      finally
+        Detached.Free;
+      end;
+    finally
+      // The server goes away as well: nothing of the debug session may take
+      // the program with it.
+      C.Free;
+    end;
+    var Ended := WaitForSingleObject(Process, 30000) = WAIT_OBJECT_0;
+    var ExitCode: DWORD := DWORD(-1);
+    if Ended then
+      GetExitCodeProcess(Process, ExitCode);
+    Check(Ended and (ExitCode = 0), Format('%s: after the detach the program did not end normally (exit code %d)',
+      [Caption, Integer(ExitCode)]));
+    Check(FileExists(OutFile), Caption + ': the program did not run to its last line after the detach (no record): ' +
+      'it was ended, not let go');
+  finally
+    if Process <> 0 then begin
+      if WaitForSingleObject(Process, 0) <> WAIT_OBJECT_0 then
+        TerminateProcess(Process, 9);
+      CloseHandle(Process);
+    end;
+  end;
+end;
+
+procedure TMcpAttachTests.Detach_OfALaunchedProgram_LeavesItRunning_ItEndsByItself;
+begin
+  for var Is64 in [True, False] do
+    DetachALaunchedProgram(Is64);
+  AssertNoProblems;
+end;
+
 { TMcpCollectionLifecycleTests }
 
 procedure TMcpCollectionLifecycleTests.RunLongerThanTheWait(Is64: Boolean);
@@ -8997,6 +9065,10 @@ begin
         Check(Run.GetValue<string>('run', '') = 'ended', Caption + ': the run did not end: ' + Run.ToJSON);
         Check(Run.GetValue<Integer>('exitCode', -1) = 0, Caption + ': exit code: ' + Run.ToJSON);
         Check(Run.GetValue<Int64>('samples', 0) > 0, Caption + ': the run reports no samples: ' + Run.ToJSON);
+        // Field test, Vega (docs/TEST_CATALOG.md, "AY"): the samples of a thread
+        // that ran, waits included, are `ranSamples`, not a second "cpu".
+        Check((Run.GetValue('ranSamples') <> nil) and (Run.GetValue('cpuSamples') = nil), Caption +
+          ': the run does not label its ran samples: ' + Run.ToJSON);
         SessionId := Run.GetValue<string>('sessionId', '');
       finally
         Run.Free;
@@ -9008,6 +9080,14 @@ begin
       // within 30 %.
       var Hot := CovTool(C, 'profile_hotspots', CovSessionArg(SessionId));
       Check(Hot.Contains('mode=Sampling') and Hot.Contains('*_cpu'), Caption + ': the hotspots header: ' + Hot);
+      // The header's cpu leaves wait frames out; the how: line's count of the
+      // samples of a thread that ran keeps them, and is labelled `ran`, not cpu
+      // a second time (field test: cpu=1997 above, cpu 3395 below).
+      var HeaderCpu := TRegEx.Match(Hot, ' cpu=(\d+) ');
+      var HowRan := TRegEx.Match(Hot, '(?m)^how: .*; samples \d+, ran (\d+) \(wait frames included\);');
+      Check(HeaderCpu.Success and HowRan.Success and not TRegEx.IsMatch(Hot, '(?m)^how: .*samples \d+, cpu \d+') and
+        (StrToInt64(HeaderCpu.Groups[1].Value) <= StrToInt64(HowRan.Groups[1].Value)), Caption +
+        ': the header''s cpu and the how: line''s ran samples are not told apart: ' + Hot);
       var ThreeAt := SampRowIndex(Hot, THREE);
       var OneAt := SampRowIndex(Hot, ONE);
       Check((ThreeAt > 0) and (OneAt > ThreeAt), Format('%s: BusyThree at row %d, BusyOne at row %d:%s%s',

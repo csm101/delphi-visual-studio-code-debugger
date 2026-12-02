@@ -238,6 +238,7 @@ type
     procedure SetExceptionRules(const Rules: TArray<TExceptionRule>);
     procedure Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
     procedure Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
+    procedure SetKillOnDetach(Kill: Boolean);
     procedure Terminate;
     procedure PostCommand(const Cmd: TCommand);
     procedure ProcessOneEvent;
@@ -447,6 +448,7 @@ procedure TFakeMemTarget.SetDelphiClassFilter(const ClassNames: string); begin e
 procedure TFakeMemTarget.SetExceptionRules(const Rules: TArray<TExceptionRule>); begin end;
 procedure TFakeMemTarget.Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean); begin end;
 procedure TFakeMemTarget.Attach(ProcessId: Cardinal; KillOnDetach: Boolean); begin end;
+procedure TFakeMemTarget.SetKillOnDetach(Kill: Boolean); begin end;
 procedure TFakeMemTarget.Terminate; begin end;
 procedure TFakeMemTarget.PostCommand(const Cmd: TCommand); begin end;
 procedure TFakeMemTarget.ProcessOneEvent; begin end;

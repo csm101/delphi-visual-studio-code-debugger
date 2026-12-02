@@ -10,8 +10,19 @@ begin
   Result := A + B;   // {BP:NODEBUG_DLL_FUNC}
 end;
 
+type
+  TNoDebugCallback = procedure(Value: Integer); stdcall;
+
+// Calls back into its host: a stop in the callback has a frame of this module
+// on its stack (BreakpointSample -reload).
+procedure NoDebugCallBack(Callback: TNoDebugCallback; Value: Integer); stdcall;
+begin
+  Callback(Value + 1);
+end;
+
 exports
-  NoDebugAdd;
+  NoDebugAdd,
+  NoDebugCallBack;
 
 begin
 end.

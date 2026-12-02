@@ -13,6 +13,15 @@ uses
 type
   EDapError = class(Exception);
 
+/// <summary>The id of a process the given process started, found by its
+/// executable's file name; 0 when there is none. For a debuggee a debugger
+/// launched: neither DAP nor MCP reports its process id.</summary>
+/// <param name="ParentPid">The process that started it.</param>
+/// <param name="ExeName">Its executable's file name, without a directory.</param>
+function ChildProcessIdOf(ParentPid: DWORD; const ExeName: string): DWORD;
+
+type
+
   TDapClient = class
   private
     FProc:        THandle;
@@ -91,6 +100,8 @@ type
     // `initialize` is answered before any launch configuration exists.
     procedure   Start(const AdapterExe: string; const ExtraArgs: string = '');
     procedure   Stop;
+    /// <summary>The process id of the adapter this client started.</summary>
+    function    AdapterProcessId: DWORD;
 
     // DAP requests — all return the response body (or raise EDapError on failure)
     // SupportsMemoryEvent mirrors the client capability of the same name. It is
@@ -248,6 +259,8 @@ type
     // that an invalid write is rejected cleanly.
     function    SetVariableRaw(VarsRef: Integer; const Name, Value: string): TJSONObject;
     function    Disconnect: TJSONObject;
+    // `disconnect` with an explicit terminateDebuggee.
+    function    DisconnectWith(TerminateDebuggee: Boolean): TJSONObject;
 
     // --- Test injection of malformed / edge-case input ---
     // Send a fully-formed raw JSON message verbatim (no seq/command synthesis).
@@ -293,7 +306,32 @@ function FindBpLine(const SourceFile, Marker: string): Integer;
 implementation
 
 uses
-  System.IOUtils, System.StrUtils, TestTempDirs;
+  Winapi.TlHelp32, System.IOUtils, System.StrUtils, TestTempDirs;
+
+function ChildProcessIdOf(ParentPid: DWORD; const ExeName: string): DWORD;
+begin
+  Result := 0;
+  var Snapshot := CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if Snapshot = INVALID_HANDLE_VALUE then
+    Exit;
+  try
+    var Entry := Default(TProcessEntry32);
+    Entry.dwSize := SizeOf(Entry);
+    var More := Process32First(Snapshot, Entry);
+    while More do begin
+      if (Entry.th32ParentProcessID = ParentPid) and SameText(string(Entry.szExeFile), ExeName) then
+        Exit(Entry.th32ProcessID);
+      More := Process32Next(Snapshot, Entry);
+    end;
+  finally
+    CloseHandle(Snapshot);
+  end;
+end;
+
+function TDapClient.AdapterProcessId: DWORD;
+begin
+  Result := GetProcessId(FProc);
+end;
 
 { --------------------------------------------------------------------------- }
 { Reader thread }
@@ -1333,11 +1371,20 @@ begin
 end;
 
 function TDapClient.Disconnect: TJSONObject;
-var
-  Args: TJSONObject;
 begin
-  Args := TJSONObject.Create;
-  Args.AddPair('terminateDebuggee', TJSONBool.Create(True));
+  // No terminateDebuggee: the adapter's convention decides (a launched process
+  // ends, an attached one as its killOnDetach says).
+  try
+    Result := WaitResp(SendCmd('disconnect', TJSONObject.Create), 3000);
+  except
+    Result := TJSONObject.Create; // adapter may die before responding
+  end;
+end;
+
+function TDapClient.DisconnectWith(TerminateDebuggee: Boolean): TJSONObject;
+begin
+  var Args := TJSONObject.Create;
+  Args.AddPair('terminateDebuggee', TJSONBool.Create(TerminateDebuggee));
   try
     Result := WaitResp(SendCmd('disconnect', Args), 3000);
   except
