@@ -70,7 +70,7 @@ uses
   System.SysUtils, System.Classes, System.Generics.Collections,
   System.SyncObjs, System.IOUtils, System.Diagnostics,
   Winapi.Windows,
-  DebugInfoTypes;
+  DebugInfoTypes, ParameterPassing;
 
 const
   // Container signature. Delphi stamps 'FB09'; C++Builder stamps 'FB0A' on a
@@ -141,6 +141,16 @@ type
     TypeId:   Cardinal; // GPROC32/LPROC32 proctype field (+30): the LF_PROCEDURE
                         // type id. Resolves to parmCount for free-function arity.
                         // 0 when the record was too short to carry it.
+    NameIdx:  Cardinal; // The mangled name, for how it states each parameter.
+  end;
+
+  // What an LF_PROCEDURE / LF_MFUNCTION record says about a routine.
+  TTD32Signature = record
+    ParamCount: Integer;   // declared parameters, without Self
+    HasSelf:    Boolean;
+    CallConv:   Byte;      // raw; see ConventionFamilyOf
+    HasArgList: Boolean;   // the record is long enough to name one
+    ArgListId:  Cardinal;  // LF_ARGLIST: count(u16), then that many type ids
   end;
 
   // Head/tail of one singly-linked chain of locals inside the reader's flat
@@ -444,6 +454,28 @@ type
     // body for why the offsets cannot answer this on x86.
     procedure MarkParametersByDeclaredCount(ProcRva: UInt64;
                             var Locals: TArray<TLocalSymbol>);
+    // The signature record of the routine at FProcs[ProcIdx].
+    function  TryGetSignature(ProcIdx: Integer; out Signature: TTD32Signature): Boolean;
+    // States for each symbol whether its slot holds the value or a pointer to
+    // it (ParameterPassing). After MarkParametersByDeclaredCount.
+    // What the home or stack slot of an x64 parameter of this type holds.
+    function  HomeSlotContentX64(TypeId: Cardinal; CallConv: Byte): TSlotContent;
+    procedure StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
+    // The shape and size the passing rule asks for, through type aliases.
+    function  PassedShapeOf(TypeId: Cardinal; out Size: Cardinal): TPassedShape;
+    // The type is, or contains, a record with custom management operators.
+    function  IsCustomManaged(TypeId: Cardinal; Depth: Integer = 0): Boolean;
+    // The first method of a field list whose name Accept takes: its leaf
+    // (LF_METHOD: EntryTypeId is a method list; LF_ONEMETHOD: the signature).
+    function  FindMethodEntry(FieldListId: Cardinal; const Accept: TFunc<string, Boolean>;
+                out Leaf: Word; out EntryTypeId: Cardinal): Boolean;
+    // The code of that routine up to its first statement: the bytes of the line
+    // it starts on.
+    function  RoutinePreamble(ProcIdx: Integer): TBytes;
+    // The code of the routine at FProcs[ProcIdx], from the image file; capped.
+    function  RoutineCode(ProcIdx: Integer): TBytes;
+    // The width of a pointer of the image the debug information describes.
+    function  PointerBytes: Cardinal;
     // The x64 half: the count and the frame side of each record's offset.
     procedure MarkX64Parameters(Total: Integer; var Locals: TArray<TLocalSymbol>);
     procedure AppendLocalToScope(const L: TLocalSymbol; NameIdx: Cardinal;
@@ -615,6 +647,13 @@ type
     function    GetTypeRecord(TypeId: Cardinal; out Rec: TTD32TypeRecord): Boolean;
     function    FindTypeByName(const Name: string;
                   out Rec: TTD32TypeRecord): Boolean;
+    /// <summary>Diagnostic: the calling convention byte of a routine's signature
+    /// record and its mangled name, both as stored.</summary>
+    /// <param name="Rva">Any address in the routine.</param>
+    /// <param name="CallConv">The raw convention byte.</param>
+    /// <param name="Mangled">The mangled name.</param>
+    /// <returns>False when no procedure or signature record covers it.</returns>
+    function    DiagSignature(Rva: UInt64; out CallConv: Byte; out Mangled: string): Boolean;
     // Diagnostic: resolves a NAMES section index to its string. Public
     // so probe tools can dump raw fieldlist sub-record references.
     function    DiagResolveName(Idx: Cardinal): string;
@@ -708,7 +747,23 @@ type
 implementation
 
 uses
-  System.Math, System.Generics.Defaults;
+  System.Math, System.StrUtils, System.Generics.Defaults;
+
+const
+  // Field-list leaves of a method: overloaded or not.
+  LF_METHOD    = $0408;
+  LF_ONEMETHOD = $040B;
+
+// The convention byte of a signature record (docs/TD32_FORMAT_NOTES.md).
+function ConventionFamilyOf(CallConv: Byte): TConventionFamily;
+begin
+  case CallConv of
+    $02, $0C: Result := cfPascal;   // pascal, register
+    $00, $07: Result := cfC;        // cdecl; stdcall and safecall alike
+  else
+    Result := cfUnknown;
+  end;
+end;
 
 { ------------------------- helpers ------------------------- }
 
@@ -2035,6 +2090,7 @@ begin
   R.StartRva := Rva;
   R.EndRva   := Rva + ProcLen;
   R.Name     := Friendly;
+  R.NameIdx  := NameIdx;
   // GPROC32/LPROC32 proctype (LF_PROCEDURE type id) sits at +32: Seg(+28,u16),
   // then 2 pad bytes, then the u32 typind, then NameIdx(+36). Kept for
   // free-function arity. (Verified empirically: the u32 at +30 reads 2 bytes low.)
@@ -2275,7 +2331,7 @@ begin
   var Nm:   Cardinal := PCardinal(Payload + 8)^;
   // Emptiness is checked without building the name: CollectChain builds it.
   if not HasNameAt(Nm) then Exit;
-  var L: TLocalSymbol;
+  var L := Default(TLocalSymbol);
   L.RbpOffset := Offs;
   L.TypeId    := Integer(Typ);
   // TD32 does not distinguish var-parameter (lkVarParam) from value
@@ -2336,7 +2392,7 @@ begin
   var RegId: Word     := PWord(Payload + 4)^;
   var Nm:    Cardinal := PCardinal(Payload + 6)^;
   if not HasNameAt(Nm) then Exit;   // name built by CollectChain
-  var L: TLocalSymbol;
+  var L := Default(TLocalSymbol);
   L.RbpOffset       := 0;
   L.TypeId          := Integer(Typ);
   L.Kind            := lkLocal;
@@ -3130,6 +3186,48 @@ begin
   Result := Result + Lines;
 end;
 
+function TTD32FileReader.TryGetSignature(ProcIdx: Integer; out Signature: TTD32Signature): Boolean;
+begin
+  Signature := Default(TTD32Signature);
+  Result    := False;
+  if (ProcIdx < 0) or (ProcIdx >= Length(FProcs)) then
+    Exit;
+  var Rec: TTD32TypeRecord;
+  if (FProcs[ProcIdx].TypeId < $1000) or not GetTypeRecord(FProcs[ProcIdx].TypeId, Rec) or
+     (Rec.PayloadPtr = nil) then
+    Exit;
+  case Rec.Kind of
+    tkProcedure:
+      begin
+        // retType u32, callConv u8, funcAttr u8, parmCount u16, argList u32.
+        if Rec.PayloadLen < 8 then
+          Exit;
+        Signature.CallConv   := PByte(Rec.PayloadPtr + 4)^;
+        Signature.ParamCount := PWord(Rec.PayloadPtr + 6)^;
+        Signature.HasArgList := Rec.PayloadLen >= 12;
+        if Signature.HasArgList then
+          Signature.ArgListId := PCardinal(Rec.PayloadPtr + 8)^;
+      end;
+    tkMFunction:
+      begin
+        // retType u32, classType u32, thisType u32, callConv u8, funcAttr u8,
+        // parmCount u16, argList u32. A zero thisType is a class (static)
+        // method, which has no Self to account for.
+        if Rec.PayloadLen < 16 then
+          Exit;
+        Signature.CallConv   := PByte(Rec.PayloadPtr + 12)^;
+        Signature.ParamCount := PWord(Rec.PayloadPtr + 14)^;
+        Signature.HasSelf    := PCardinal(Rec.PayloadPtr + 8)^ <> 0;
+        Signature.HasArgList := Rec.PayloadLen >= 20;
+        if Signature.HasArgList then
+          Signature.ArgListId := PCardinal(Rec.PayloadPtr + 16)^;
+      end;
+  else
+    Exit;
+  end;
+  Result := True;
+end;
+
 procedure TTD32FileReader.MarkParametersByDeclaredCount(ProcRva: UInt64;
   var Locals: TArray<TLocalSymbol>);
 // Says which of a routine's symbols are its PARAMETERS, so a caller can render
@@ -3148,39 +3246,10 @@ procedure TTD32FileReader.MarkParametersByDeclaredCount(ProcRva: UInt64;
 // Anything the type record cannot answer for is left spsUnknown rather than
 // guessed at, so a consumer can tell "not a parameter" from "nobody knows".
 begin
-  var ProcIdx := FindProcIndex(ProcRva);
-  if (ProcIdx < 0) or (ProcIdx >= Length(FProcs)) then Exit;
-  var Tid := FProcs[ProcIdx].TypeId;
-  if Tid < $1000 then Exit;
-  var Idx: Integer;
-  if not FTypeIdToRecord.TryGetValue(Tid, Idx) then Exit;
-  if (Idx < 0) or (Idx >= Length(FTypes)) then Exit;
-  var Rec := FTypes[Idx];
-  if Rec.PayloadPtr = nil then Exit;
-
-  var ParamCount := 0;
-  var HasSelf    := False;
-  case Rec.Kind of
-    tkProcedure:
-      begin
-        // retType u32, callConv u8, funcAttr u8, parmCount u16.
-        if Rec.PayloadLen < 8 then Exit;
-        ParamCount := PWord(Rec.PayloadPtr + 6)^;
-      end;
-    tkMFunction:
-      begin
-        // retType u32, classType u32, thisType u32, callConv u8, funcAttr u8,
-        // parmCount u16. A zero thisType is a class (static) method, which has
-        // no Self to account for.
-        if Rec.PayloadLen < 16 then Exit;
-        ParamCount := PWord(Rec.PayloadPtr + 14)^;
-        HasSelf    := PCardinal(Rec.PayloadPtr + 8)^ <> 0;
-      end;
-  else
+  var Signature: TTD32Signature;
+  if not TryGetSignature(FindProcIndex(ProcRva), Signature) then
     Exit;
-  end;
-
-  var Total := ParamCount + Ord(HasSelf);
+  var Total := Signature.ParamCount + Ord(Signature.HasSelf);
   if FPe32Plus then begin
     MarkX64Parameters(Total, Locals);
     Exit;
@@ -3208,17 +3277,332 @@ procedure TTD32FileReader.MarkX64Parameters(Total: Integer; var Locals: TArray<T
 // On x64 the location tells them apart where it cannot on x86: every parameter
 // is addressed above the frame (its home slot or the caller's stack, offset
 // > 0), every body local and the result below it (offset < 0). The parameters
-// still come first, so a record past the declared count is never one. A
+// still come first, so a record past the declared count is never one, and one
+// ahead of a parameter is a parameter wherever it is: a record passed by value
+// that the routine copied below its frame. (Copies with no such record after
+// them cannot be told from the first body locals, and are not claimed.) The
+// hidden Result pointer is above the frame too, but is recorded last. A
 // register-allocated record (offset 0) says nothing either way and is left
 // unknown.
 begin
+  var LastAboveTheFrame := -1;
+  for var I := 0 to Min(Total, Length(Locals)) - 1 do
+    if (Locals[I].RegId = 0) and (Locals[I].RbpOffset > 0) and not SameText(Locals[I].Name, 'Result') then
+      LastAboveTheFrame := I;
   for var I := 0 to High(Locals) do
     if (Locals[I].RegId <> 0) or (Locals[I].RbpOffset = 0) then
       Locals[I].ParamStatus := spsUnknown
-    else if (I < Total) and (Locals[I].RbpOffset > 0) then
+    else if (I <= LastAboveTheFrame) or ((I < Total) and (Locals[I].RbpOffset > 0)) then
       Locals[I].ParamStatus := spsParameter
     else
       Locals[I].ParamStatus := spsLocal;
+end;
+
+function TTD32FileReader.RoutineCode(ProcIdx: Integer): TBytes;
+const
+  MAX_BYTES = 32 * 1024;
+begin
+  Result := nil;
+  if (ProcIdx < 0) or (ProcIdx >= Length(FProcs)) or (FProcs[ProcIdx].EndRva <= FProcs[ProcIdx].StartRva) then
+    Exit;
+  {$IFOPT Q+}{$DEFINE TD32_RESTORE_Q}{$Q-}{$ENDIF}
+  var ImageRva := Cardinal(FProcs[ProcIdx].StartRva - FOutputRvaShift);   // wraps: see SegOffsetToRva
+  {$IFDEF TD32_RESTORE_Q}{$Q+}{$UNDEF TD32_RESTORE_Q}{$ENDIF}
+  var Count := Min(FProcs[ProcIdx].EndRva - FProcs[ProcIdx].StartRva, MAX_BYTES);
+  var First := RvaToFilePtr(ImageRva);
+  if (First = nil) or (RvaToFilePtr(ImageRva + Cardinal(Count) - 1) <> First + Count - 1) then
+    Exit;
+  SetLength(Result, Count);
+  Move(First^, Result[0], Count);
+end;
+
+function TTD32FileReader.RoutinePreamble(ProcIdx: Integer): TBytes;
+const
+  MAX_BYTES = 256;
+begin
+  Result := Copy(RoutineCode(ProcIdx), 0, MAX_BYTES);
+  if Result = nil then
+    Exit;
+  var FirstRow := FindLineRow(FProcs[ProcIdx].StartRva);
+  if (FirstRow < 0) or (FirstRow = High(FLineRows)) then
+    Exit;
+  var PreambleBytes := FLineRows[FirstRow + 1].Rva - FProcs[ProcIdx].StartRva;
+  if PreambleBytes < UInt64(Length(Result)) then
+    SetLength(Result, PreambleBytes);
+end;
+
+function TTD32FileReader.PointerBytes: Cardinal;
+begin
+  if FPe32Plus then
+    Exit(8);
+  Result := 4;
+end;
+
+function TTD32FileReader.PassedShapeOf(TypeId: Cardinal; out Size: Cardinal): TPassedShape;
+const
+  LF_MODIFIER     = $0001;
+  LF_STATIC_ARRAY = $0032;
+  LF_NAMED_ARRAY  = $0033;   // ShortString and string[N]
+  LF_VARIANT      = $0037;
+  MAX_ALIASES     = 8;
+begin
+  Size := 0;
+  for var Depth := 1 to MAX_ALIASES do begin
+    var Rec: TTD32TypeRecord;
+    if (TypeId < $1000) or not GetTypeRecord(TypeId, Rec) then
+      Exit(psOther);
+    if (Rec.LeafCode = LF_MODIFIER) and (Rec.BaseTypeId <> 0) then begin
+      TypeId := Rec.BaseTypeId;
+      Continue;
+    end;
+    Size := Rec.Size;
+    case Rec.Kind of
+      tkStructure, tkClass, tkUnion: Exit(psRecord);
+      tkArray:                       Exit(psStaticArray);
+      tkSet:                         Exit(psSet);
+      tkMethodPtr:
+        begin
+          Size := 2 * PointerBytes;
+          Exit(psMethodPointer);
+        end;
+    end;
+    case Rec.LeafCode of
+      LF_NAMED_ARRAY:
+        begin
+          // elem u32, count u32, nameIdx u32: single-byte characters.
+          if (Rec.PayloadPtr <> nil) and (Rec.PayloadLen >= 8) then
+            Size := PCardinal(Rec.PayloadPtr + 4)^;
+          Exit(psShortString);
+        end;
+      LF_VARIANT:
+        begin
+          Size := 8 + 2 * PointerBytes;   // TVarData
+          Exit(psVariant);
+        end;
+    end;
+    Exit(psOther);
+  end;
+  Result := psOther;
+end;
+
+function TTD32FileReader.IsCustomManaged(TypeId: Cardinal; Depth: Integer): Boolean;
+// The operators are methods of the record type: entries of its field list named
+// `&op_Initialize`, `&op_Finalize`, `&op_Assign`. A record is one as well when a
+// field of it is.
+const
+  MAX_DEPTH = 8;
+begin
+  Result := False;
+  var Rec: TTD32TypeRecord;
+  if (Depth > MAX_DEPTH) or (TypeId < $1000) or not GetTypeRecord(TypeId, Rec) then
+    Exit;
+  if Rec.Kind in [tkArray, tkModifier] then
+    Exit(IsCustomManaged(Rec.BaseTypeId, Depth + 1));
+  if not (Rec.Kind in [tkStructure, tkUnion]) then
+    Exit;
+  var Leaf: Word;
+  var EntryTypeId: Cardinal;
+  if FindMethodEntry(Rec.FieldListId,
+       function(Name: string): Boolean
+       begin
+         Result := MatchText(Name, ['&op_Initialize', '&op_Finalize', '&op_Assign']);
+       end, Leaf, EntryTypeId) then
+    Exit(True);
+  for var Member in Rec.Members do
+    if IsCustomManaged(Member.TypeId, Depth + 1) then
+      Exit(True);
+end;
+
+function TTD32FileReader.HomeSlotContentX64(TypeId: Cardinal; CallConv: Byte): TSlotContent;
+const
+  FIRST_HOME_OFFSET = 16;   // any offset above the frame reads the same
+begin
+  if not FPe32Plus then
+    Exit(spUnstated);
+  var Symbol := Default(TPassedSymbol);
+  Symbol.Shape := PassedShapeOf(TypeId, Symbol.Size);
+  if Symbol.Shape = psOther then
+    Exit(spUnstated);
+  Symbol.CustomManaged := IsCustomManaged(TypeId);
+  Symbol.Family        := ConventionFamilyOf(CallConv);
+  Symbol.Offset        := FIRST_HOME_OFFSET;
+  Result := SlotContentX64(Symbol);
+end;
+
+procedure TTD32FileReader.StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
+var
+  Signature: TTD32Signature;
+  Declared:  TArray<Cardinal>;           // the declared parameters' type ids
+  Mangled:   TArray<TMangledPassing>;    // x86: the same parameters in the name
+  SymbolsFollowTheDeclaration: Boolean;
+  Code: TBytes;                          // the routine's (x64: its preamble), read when needed
+  ProcIdx: Integer;
+
+  procedure ReadDeclaredTypes;
+  begin
+    var Payload: PByte;
+    var Len: Integer;
+    if not GetTypeRecordPayload(Signature.ArgListId, Payload, Len) or (Len < 2) then
+      Exit;
+    for var I := 0 to PWord(Payload)^ - 1 do begin
+      if 2 + I * 4 + 4 > Len then
+        Break;
+      Declared := Declared + [PCardinal(Payload + 2 + I * 4)^];
+    end;
+  end;
+
+  // The first symbols are the declared parameters, one for one: only then does
+  // a symbol's position say which parameter it is.
+  function FirstSymbolsAreTheParameters: Boolean;
+  begin
+    if Length(Declared) + Ord(Signature.HasSelf) > Length(Locals) then
+      Exit(False);
+    // Optimized code records no Self it keeps in a register.
+    if Signature.HasSelf and not SameText(Locals[0].Name, 'Self') then
+      Exit(False);
+    for var I := 0 to High(Declared) do
+      if Cardinal(Locals[I + Ord(Signature.HasSelf)].TypeId) <> Declared[I] then
+        Exit(False);
+    Result := True;
+  end;
+
+  function IsADeclaredType(TypeId: Cardinal): Boolean;
+  begin
+    for var Candidate in Declared do
+      if Candidate = TypeId then
+        Exit(True);
+    Result := False;
+  end;
+
+  // MarkParametersByDeclaredCount trusts the count alone; here a symbol that is
+  // not a parameter must not be read as a pointer.
+  function StatusOf(Index: Integer): TSymbolParamStatus;
+  begin
+    if SymbolsFollowTheDeclaration then begin
+      if Index < Length(Declared) + Ord(Signature.HasSelf) then
+        Exit(spsParameter);
+      Exit(spsLocal);
+    end;
+    if IsADeclaredType(Cardinal(Locals[Index].TypeId)) then
+      Exit(spsUnknown);
+    Result := spsLocal;
+  end;
+
+  // The name's statement for the parameter this symbol is; where the position
+  // does not say, the one all the parameters of its type share.
+  function MangledPassingOf(Index: Integer): TMangledPassing;
+  begin
+    var Position := Index - Ord(Signature.HasSelf);
+    if SymbolsFollowTheDeclaration then begin
+      if (Position >= 0) and (Position < Length(Mangled)) then
+        Exit(Mangled[Position]);
+      Exit(mpUnknown);
+    end;
+    Result := mpUnknown;
+    for var I := 0 to High(Declared) do begin
+      if Declared[I] <> Cardinal(Locals[Index].TypeId) then
+        Continue;
+      if (I > High(Mangled)) or ((Result <> mpUnknown) and (Mangled[I] <> Result)) then
+        Exit(mpUnknown);
+      Result := Mangled[I];
+    end;
+  end;
+
+  procedure StateX64(const Symbol: TPassedSymbol; var Local: TLocalSymbol);
+  begin
+    Local.SlotContent := SlotContentX64(Symbol);
+    if (Symbol.Offset >= 0) or not IsADeclaredType(Cardinal(Local.TypeId)) then
+      Exit;
+    // Below the frame: a copy of the value, a body local, or (optimized code)
+    // the pointer.
+    var AtHome := Symbol;
+    AtHome.Offset := -Symbol.Offset;
+    if SlotContentX64(AtHome) <> spPointer then
+      Exit;
+    if Code = nil then
+      Code := RoutinePreamble(ProcIdx);
+    var StoredAt: Integer;
+    if not X64PointerSpill(Code, Symbol.Offset, StoredAt) then
+      Exit;
+    Local.SlotContent   := spPointer;
+    Local.SlotStoredRva := FProcs[ProcIdx].StartRva + UInt64(StoredAt);
+  end;
+
+  // The symbol with the lowest offset above the one at Index; -1 when none.
+  function NextSymbolAbove(Index: Integer): Integer;
+  begin
+    Result := -1;
+    for var I := 0 to High(Locals) do
+      if (Locals[I].RegId = 0) and (Locals[I].RbpOffset > Locals[Index].RbpOffset) and
+         ((Result < 0) or (Locals[I].RbpOffset < Locals[Result].RbpOffset)) then
+        Result := I;
+  end;
+
+  function DeclaredBeforeTheLast(TypeId: Cardinal): Boolean;
+  begin
+    for var I := 0 to High(Declared) - 1 do
+      if Declared[I] = TypeId then
+        Exit(True);
+    Result := False;
+  end;
+
+  // Upper is declared right after Lower: true of every declared parameter that
+  // has Lower's type, so it does not matter which one Lower is.
+  function DeclaredRightAfter(Lower, Upper: Integer): Boolean;
+  begin
+    Result := False;
+    for var I := 0 to High(Declared) do begin
+      if Declared[I] <> Cardinal(Locals[Lower].TypeId) then
+        Continue;
+      if (I = High(Declared)) or (Declared[I + 1] <> Cardinal(Locals[Upper].TypeId)) then
+        Exit(False);
+      Result := True;
+    end;
+  end;
+
+begin
+  ProcIdx := FindProcIndex(ProcRva);
+  var HasSignature := TryGetSignature(ProcIdx, Signature);
+  if HasSignature then begin
+    ReadDeclaredTypes;
+    if not FPe32Plus then
+      Mangled := MangledParametersX86(ResolveNameByIndex(FProcs[ProcIdx].NameIdx));
+  end;
+  Code := nil;
+  SymbolsFollowTheDeclaration := HasSignature and FirstSymbolsAreTheParameters;
+  for var I := 0 to High(Locals) do begin
+    if Locals[I].RegId <> 0 then
+      Continue;
+    var Symbol := Default(TPassedSymbol);
+    var TypeId := Cardinal(Locals[I].TypeId);
+    Symbol.Shape := PassedShapeOf(TypeId, Symbol.Size);
+    if Symbol.Shape = psOther then
+      Continue;
+    Symbol.Offset        := Locals[I].RbpOffset;
+    Symbol.CustomManaged := IsCustomManaged(TypeId);
+    if HasSignature then
+      Symbol.Family := ConventionFamilyOf(Signature.CallConv);
+    if FPe32Plus then begin
+      StateX64(Symbol, Locals[I]);
+      Continue;
+    end;
+    Symbol.Status  := StatusOf(I);
+    Symbol.Mangled := MangledPassingOf(I);
+    Symbol.IsLastDeclared := (Length(Declared) > 0) and (Declared[High(Declared)] = TypeId) and
+      not DeclaredBeforeTheLast(TypeId);
+    var Next := NextSymbolAbove(I);
+    if (Symbol.Offset > 0) and (Next >= 0) then begin
+      Symbol.NextOffset     := Locals[Next].RbpOffset;
+      Symbol.NextIsAdjacent := DeclaredRightAfter(I, Next) or
+        (Symbol.IsLastDeclared and SameText(Locals[Next].Name, 'Result'));
+    end;
+    if Code = nil then
+      Code := RoutineCode(ProcIdx);
+    var StoredAt: Integer;
+    Locals[I].SlotContent := SlotContentX86(Symbol, Code, StoredAt);
+    if StoredAt > 0 then
+      Locals[I].SlotStoredRva := FProcs[ProcIdx].StartRva + UInt64(StoredAt);
+  end;
 end;
 
 function TTD32FileReader.GetLocalsForFunction(const FunctionName: string;
@@ -3231,8 +3615,10 @@ begin
   if not FProcLocalChains.TryGetValue(AnsiLowerCase(FunctionName), Chain) then Exit;
   Locals := CollectChain(Chain.Head, FLocalNextByName);
   var Rva: UInt64;
-  if FNameToRva.TryGetValue(AnsiLowerCase(FunctionName), Rva) then
+  if FNameToRva.TryGetValue(AnsiLowerCase(FunctionName), Rva) then begin
     MarkParametersByDeclaredCount(Rva, Locals);
+    StateSlotContents(Rva, Locals);
+  end;
   Result := True;
 end;
 
@@ -3246,6 +3632,7 @@ begin
   if not FRvaLocalChains.TryGetValue(InnerRva, Chain) then Exit;
   Locals := CollectChain(Chain.Head, FLocalNextByRva);
   MarkParametersByDeclaredCount(InnerRva, Locals);
+  StateSlotContents(InnerRva, Locals);
   Result := True;
 end;
 
@@ -4449,6 +4836,19 @@ begin
   end;
 end;
 
+function TTD32FileReader.DiagSignature(Rva: UInt64; out CallConv: Byte; out Mangled: string): Boolean;
+begin
+  CallConv := 0;
+  Mangled  := '';
+  var ProcIdx := FindProcIndex(Rva);
+  var Signature: TTD32Signature;
+  if not TryGetSignature(ProcIdx, Signature) then
+    Exit(False);
+  CallConv := Signature.CallConv;
+  Mangled  := ResolveNameByIndex(FProcs[ProcIdx].NameIdx);
+  Result   := True;
+end;
+
 function TTD32FileReader.DiagResolveName(Idx: Cardinal): string;
 begin
   Result := ResolveNameByIndex(Idx);
@@ -4720,38 +5120,16 @@ begin
   Result  := False;
   Params  := nil;
   HasSelf := False;
-  var ProcIdx := FindProcIndex(Rva);
-  if (ProcIdx < 0) or (ProcIdx >= Length(FProcs)) then Exit;
-  var Tid := FProcs[ProcIdx].TypeId;
-  if Tid < $1000 then Exit;
-  var Idx: Integer;
-  if not FTypeIdToRecord.TryGetValue(Tid, Idx) then Exit;
-  if (Idx < 0) or (Idx >= Length(FTypes)) then Exit;
-
-  var Rec := FTypes[Idx];
-  if Rec.PayloadPtr = nil then Exit;
-  var ArgListId: Cardinal;
-  case Rec.Kind of
-    tkProcedure:
-      begin
-        if Rec.PayloadLen < 12 then Exit;
-        ArgListId := PCardinal(Rec.PayloadPtr + 8)^;
-      end;
-    tkMFunction:
-      begin
-        if Rec.PayloadLen < 20 then Exit;
-        HasSelf   := PCardinal(Rec.PayloadPtr + 8)^ <> 0;
-        ArgListId := PCardinal(Rec.PayloadPtr + 16)^;
-      end;
-  else
+  var Signature: TTD32Signature;
+  if not TryGetSignature(FindProcIndex(Rva), Signature) or not Signature.HasArgList then
     Exit;
-  end;
+  HasSelf := Signature.HasSelf;
 
   // A signature with no argument list is a valid answer -- a parameterless
   // routine -- not a failure to decode one.
   var AP: PByte;
   var AL: Integer;
-  if not GetTypeRecordPayload(ArgListId, AP, AL) or (AL < 2) then
+  if not GetTypeRecordPayload(Signature.ArgListId, AP, AL) or (AL < 2) then
     Exit(True);
   var N := PWord(AP)^;
   for var I := 0 to Integer(N) - 1 do begin
@@ -4759,9 +5137,60 @@ begin
     var Prm := Default(TMethodParam);
     Prm.TypeId   := PCardinal(AP + 2 + I * 4)^;
     Prm.TypeName := GetTypeName(Prm.TypeId);
+    Prm.SlotContent := HomeSlotContentX64(Prm.TypeId, Signature.CallConv);
     Params := Params + [Prm];
   end;
   Result := True;
+end;
+
+function TTD32FileReader.FindMethodEntry(FieldListId: Cardinal; const Accept: TFunc<string, Boolean>;
+  out Leaf: Word; out EntryTypeId: Cardinal): Boolean;
+// Sub-record sizing mirrors DecodeFieldList. Conservative: an unrecognised leaf
+// stops the walk.
+begin
+  Leaf        := 0;
+  EntryTypeId := 0;
+  Result      := False;
+  var P: PByte;
+  var Len: Integer;
+  if not GetTypeRecordPayload(FieldListId, P, Len) then
+    Exit;
+  var Pos := 0;
+  while Pos + 2 <= Len do begin
+    while (Pos < Len) and (P[Pos] >= $F1) do   // CV padding
+      Inc(Pos);
+    if Pos + 2 > Len then
+      Break;
+    var EntryLeaf := PWord(P + Pos)^;
+    case EntryLeaf of
+      $040A: Inc(Pos, 8);                       // LF_VFUNCTAB
+      $0400: Inc(Pos, 12);                      // LF_BCLASS
+      $0407, $0409: Inc(Pos, 8);                // LF_STMEMBER / LF_NESTTYPE
+      $0406:                                    // LF_MEMBER + numeric offset
+        begin
+          if Pos + 18 > Len then
+            Break;
+          Inc(Pos, 16);
+          if PWord(P + Pos)^ < $8000 then
+            Inc(Pos, 2)
+          else
+            Inc(Pos, 6);
+        end;
+      LF_METHOD, LF_ONEMETHOD:                  // leaf(2) attr or count(2) typeId(4) nameIdx(4)
+        begin
+          if Pos + 12 > Len then
+            Break;
+          if Accept(DecodeFriendlyTypeName(ResolveNameByIndex(PCardinal(P + Pos + 8)^))) then begin
+            Leaf        := EntryLeaf;
+            EntryTypeId := PCardinal(P + Pos + 4)^;
+            Exit(True);
+          end;
+          Inc(Pos, 12);
+        end;
+    else
+      Break;
+    end;
+  end;
 end;
 
 function TTD32FileReader.TryGetMethodParams(const ClassName, MethodName: string;
@@ -4777,55 +5206,28 @@ function TTD32FileReader.TryGetMethodParams(const ClassName, MethodName: string;
         AnsiLowerCase(ClassName.Replace('$', '_')), Idx);
   end;
 
-  // Walk the class FIELDLIST for an LF_METHOD ($0408) / LF_ONEMETHOD ($040B)
-  // named MethodName; yield its LF_MFUNCTION type id. Sub-record sizing mirrors
-  // DecodeFieldList. Conservative: an unrecognised leaf stops the walk.
+  // The LF_MFUNCTION type id of the method named MethodName.
   function FindMethodMFunction(FieldListId: Cardinal; out MFunId: Cardinal): Boolean;
-  var
-    P: PByte; Len: Integer;
   begin
-    Result := False; MFunId := 0;
-    if not GetTypeRecordPayload(FieldListId, P, Len) then Exit;
-    var Pos := 0;
-    while Pos + 2 <= Len do begin
-      while (Pos < Len) and (P[Pos] >= $F1) do Inc(Pos);   // CV padding
-      if Pos + 2 > Len then Break;
-      case PWord(P + Pos)^ of
-        $040A: Inc(Pos, 8);                                 // LF_VFUNCTAB
-        $0400: Inc(Pos, 12);                                // LF_BCLASS
-        $0407, $0409: Inc(Pos, 8);                          // LF_STMEMBER / LF_NESTTYPE
-        $0406: begin                                        // LF_MEMBER + numeric offset
-          if Pos + 18 > Len then Break;
-          var C := Pos + 16;
-          if PWord(P + C)^ < $8000 then Inc(C, 2) else Inc(C, 6);
-          Pos := C;
-        end;
-        $0408: begin                                        // LF_METHOD -> methodlist
-          if Pos + 12 > Len then Break;
-          var Nm := DecodeFriendlyTypeName(ResolveNameByIndex(PCardinal(P + Pos + 8)^));
-          if SameText(Nm, MethodName) then begin
-            var MP: PByte; var ML: Integer;
-            // Borland LF_METHODLIST entry: attr(2) + mfunction(4). First entry wins.
-            if GetTypeRecordPayload(PCardinal(P + Pos + 4)^, MP, ML) and (ML >= 6) then begin
-              MFunId := PCardinal(MP + 2)^;
-              Exit(MFunId <> 0);
-            end;
-          end;
-          Inc(Pos, 12);
-        end;
-        $040B: begin                                        // LF_ONEMETHOD -> direct mfunction
-          if Pos + 12 > Len then Break;
-          var Nm := DecodeFriendlyTypeName(ResolveNameByIndex(PCardinal(P + Pos + 8)^));
-          if SameText(Nm, MethodName) then begin
-            MFunId := PCardinal(P + Pos + 4)^;
-            Exit(MFunId <> 0);
-          end;
-          Inc(Pos, 12);
-        end;
-      else
-        Break;                                              // unknown leaf: stop
-      end;
+    MFunId := 0;
+    var Leaf: Word;
+    var EntryTypeId: Cardinal;
+    if not FindMethodEntry(FieldListId,
+         function(Name: string): Boolean
+         begin
+           Result := SameText(Name, MethodName);
+         end, Leaf, EntryTypeId) then
+      Exit(False);
+    if Leaf = LF_ONEMETHOD then
+      MFunId := EntryTypeId
+    else begin
+      // Borland LF_METHODLIST entry: attr(2) + mfunction(4). First entry wins.
+      var MP: PByte;
+      var ML: Integer;
+      if GetTypeRecordPayload(EntryTypeId, MP, ML) and (ML >= 6) then
+        MFunId := PCardinal(MP + 2)^;
     end;
+    Result := MFunId <> 0;
   end;
 
   // Decode LF_MFUNCTION -> LF_ARGLIST. Borland ARGLIST: count(u16) + count*type(u32).
@@ -4848,6 +5250,7 @@ function TTD32FileReader.TryGetMethodParams(const ClassName, MethodName: string;
       // pointer-to-class, `TWidget` -> `^TWidget`) to the class name, so it
       // displays + expands as the instance.
       Prm.TypeName := GetTypeName(Prm.TypeId);
+      Prm.SlotContent := HomeSlotContentX64(Prm.TypeId, PByte(P + 12)^);
       Params := Params + [Prm];
     end;
     Result := True;

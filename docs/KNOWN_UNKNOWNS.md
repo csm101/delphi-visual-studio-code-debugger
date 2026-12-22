@@ -2115,19 +2115,6 @@ only `$CC` forms.
 Found 2026-12-02 (`TD32_FORMAT_NOTES.md`, "Parameters of an x64 leaf routine";
 `DAP_DEBUGGER_ARCHITECTURE.md`, "Frames whose locals are not at rbp").
 
-- **A const record parameter passed by reference reads as if it were inline.**
-  Both bitnesses, any routine (not a leaf matter): a `const` record larger than
-  4 bytes is passed as a pointer, but its debug record types the slot as the
-  record, so the fields are read out of the pointer's own bytes
-  (`BreakpointSample -leaf`, `LeafParams`: `Pair.X` read -238027524 on x64,
-  10288352 on x86; `Big.C` 0 / 1). Measured on a scratch program: x64 `const`
-  records of 8 and 16 bytes by reference, of 4 bytes by value; value records of
-  8 bytes and more are copied by the callee and read right. On x64 the record's
-  positive offset plus a record size of 5 or more would identify the pointer;
-  on x86 a `const` 8-byte record (a 4-byte slot holding a pointer, `-8`) and a
-  value one (the 8-byte copy, `-12`) are both parameter records below ebp, and
-  nothing in the record says which is which. Wrong values today; neither
-  bitness is decided.
 - **A stop before a routine's frame is set up reads the caller's frame.** Read
   from the code, not reproduced: at the first instructions of a routine WITH a
   frame, before `mov rbp, rsp` (x86: `mov ebp, esp`), frame 0's base is still
@@ -2141,6 +2128,39 @@ Found 2026-12-02 (`TD32_FORMAT_NOTES.md`, "Parameters of an x64 leaf routine";
   debug record>, ...` x4: the missing parameters are appended after the
   recorded one instead of standing in their declared places. Values are
   right; the order is not.
+
+## Found while fixing parameters passed by reference — OPEN
+
+Found 2026-12-22 (`TD32_FORMAT_NOTES.md`, "Parameters passed by reference under
+the type of the value"). None of these shows a wrong value for a record.
+
+- **x86: some parameters of interface methods are not settled.** Optimized
+  stdcall methods that implement an interface, whose last recorded parameter is
+  larger than 4 bytes and which end without a readable `ret n` (12 in a large
+  application). Shown as unavailable.
+- **Without TD32 the parameter is a raw slot.** With a `.rsm` alone the slot has
+  no type and shows its own number; `Pair.X` reports that it was not found.
+- **Rendering, not reading.** A static array shows its first element or a number
+  as its own text (its elements read right); `string[N]` with N < 255 and method
+  pointers show as numbers; a `Variant` local expands to fields that mean
+  nothing.
+
+## A step into a module whose symbols are still being parsed steps over it — OPEN
+
+Found 2026-12-22, from one failure of
+`StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee` under 8
+workers. A race in the engine, not test timing. The step asks the registered
+readers whether the callee has source. While the symbol prefetcher is still
+parsing that module, or has finished and not published yet (it publishes only at
+a stop), the answer is no: the callee is taken for sourceless code and the step
+lands after the call. Holding the worker back three seconds for that one DLL
+reproduces the failure in all four variants, same text. A user can meet it on
+the first step into a package that has just been loaded; the next one enters it.
+
+Not fixed: the step would have to hold the process at the callee's first
+instruction until the module is published, without blocking the pump, and the
+prefetcher's design forbids both waiting for the worker and publishing outside a
+stop (`DAP_DEBUGGER_ARCHITECTURE.md`, "Symbol prefetcher").
 
 ## Profiler and code coverage — what the plan still assumes
 

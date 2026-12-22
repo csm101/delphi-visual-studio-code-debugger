@@ -6840,7 +6840,10 @@ N + ExtraPushBytes + 16` as in a routine with a frame. The frame's stack
 pointer is what `StackWalk64` unwound for it (`TRawStackFrame.StackPtr`).
 Recognised by its first bytes (`RoutineHasNoFramePointer`: pushes of
 non-volatile registers other than `rbp`, then `sub rsp, imm`); the frame size
-still comes from the unwind data, as for any routine.
+still comes from the unwind data, as for any routine. What lies BELOW the frame
+of such a routine (an optimized one that spills or keeps a local in memory)
+counts from the stack pointer itself, eight bytes higher
+(`CollectLocalsForFrame`).
 
 **A leaf routine** (one that calls nothing and, under `-$O-`, has no local)
 does not even allocate. dcc64 still gives it a `.pdata` entry, whose
@@ -6883,6 +6886,49 @@ Not covered: a stop on the first instructions of a routine that HAS a frame,
 before its `mov rbp, rsp` (`push ebp` on x86) -- reached only by an address
 breakpoint or an instruction step; the step-into pivot runs past it
 (`KNOWN_UNKNOWNS.md`).
+
+**Parameters passed by reference under the type of the value.** A `const`
+record of 8 bytes is passed as a pointer, while its debug record types the slot
+as the record (`TD32_FORMAT_NOTES.md`, section of that name, has the whole table).
+Before 0.10.0 the pointer's own bytes were decoded as the record: `Pair.X` read
+-238027524.
+
+- **Who decides.** The TD32 reader, once per routine when its locals are read
+  (`TTD32FileReader.StateSlotContents`), from the rules in
+  `ParameterPassing.pas`: type shape and size, convention, offset, and on x86
+  the code, the stack layout and the mangled name, in that order. No rule looks
+  at the value. The verdict is `TLocalSymbol.SlotContent`:
+
+| `SlotContent` | what the engine does |
+|---|---|
+| `spValue` | reads the slot as before |
+| `spPointer` | reads a pointer from the slot and the value at its target |
+| `spUndecided` | unavailable: `the debug information does not say whether it was passed by value or by reference` |
+| `spUnstated` | a type the rule does not concern, or another reader: as before |
+
+- **One place follows the pointer.** `TWinDebugger.FollowToTheValue`, inside
+  `CollectLocalsForFrame`. The local's `Address` is then the record's and
+  `SlotAddress` the slot's, so locals, expansion, frame arguments, evaluation
+  and assignment all work on the record without knowing about the pointer, and
+  a write cannot land on it. Two parameters given the same record share an
+  address without colliding: `DropAddressCollisions` compares slots.
+- **Before the pointer is stored** (`TLocalSymbol.SlotStoredRva`) the slot holds
+  old bytes: `<TR8: in a register: not stored yet>`; an x64 leaf reads the
+  pointer from the register instead. A pointer to nothing reads `<TR16: passed
+  by reference: nothing can be read at $0>`.
+- **`var`, `out` and `[ref] const`** of a record, set or static array go through
+  the same step.
+- **An anonymous method's parameters** have no record; `ReadParamAtHomeSlot`
+  applies the x64 rule to the home slot. One passed by value is copied where
+  nothing records it: `<TR16: the routine keeps it where no debug record says>`.
+- **In the call stack** a record argument reads `Pair: $12F8A0 (TLeafPair)`, the
+  text of the Variables panel. A recorded parameter that cannot be told from the
+  body's locals (a trailing by-value copy on x64) reads `<T: not told apart from
+  the locals>`.
+- **Without TD32** (a `.rsm` alone) such a parameter has no type and is shown as
+  the raw slot, as before.
+
+Tests: `ParameterValueTests.pas` (`ParameterSample`, both bitnesses).
 
 **A finally funclet.** dcc64 emits a `finally` block a second time as a
 function of its own that the exception dispatch calls -- and `Exit` through

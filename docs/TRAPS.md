@@ -593,6 +593,12 @@ absurdly.
     `WS_EX_NOACTIVATE` and shown with `SW_SHOWNOACTIVATE`.
   - `DevTools\WindowWatch.exe` lists every window shown and every foreground
     change while it runs: the way to check a suite run against this rule.
+- **A rule about where dcc keeps a parameter is not proven by a `-$O-` fixture.**
+  Build the whole fixture `-$O+` as well: optimized code spills a `const`
+  record's pointer below the frame only under register pressure or in a
+  protected block, with a record identical to that of a copied value, and it was
+  found only that way. `DevTools\ParamPassingProbe <exe> <text> -tally` then runs
+  the rule over a large binary without starting it.
 
 ## What the suite cannot prove
 

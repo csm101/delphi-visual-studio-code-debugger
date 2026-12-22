@@ -26,6 +26,21 @@ type
   // separates them -- so "nobody told us" must not be read as "it is a local".
   TSymbolParamStatus = (spsUnknown, spsLocal, spsParameter);
 
+  /// <summary>What the stack slot of a symbol holds. A record names the type of
+  /// the VALUE: for a <c>const</c> record it is the record type whether the
+  /// compiler passed the record or its address (ParameterPassing.pas).</summary>
+  TSlotContent = (
+    /// <summary>Not stated: a type for which the question does not arise, or a
+    /// format that does not tell.</summary>
+    spUnstated,
+    /// <summary>The value itself.</summary>
+    spValue,
+    /// <summary>A pointer to the value.</summary>
+    spPointer,
+    /// <summary>One of the two, and nothing says which.</summary>
+    spUndecided
+  );
+
   TLocalSymbol = record
     Name:            string;
     RbpOffset:       Integer;    // signed offset from RBP; may be negative (locals) or positive (parameters)
@@ -48,6 +63,13 @@ type
     // conflating them is what turns a missing fact into a wrong answer. RSM
     // tags every symbol; TD32 calls them all locals and so records nothing.
     ParamStatus:     TSymbolParamStatus;
+    // Whether the slot holds the value or a pointer to it, when the type names
+    // the value either way. Stated by TD32 only.
+    SlotContent:     TSlotContent;
+    // A pointer that arrives in a register and is stored below the frame
+    // pointer: the address of the first instruction after the store. 0 when it
+    // is not that case.
+    SlotStoredRva:   UInt64;
     Kind:            TLocalKind;
     TypeHint:        string;     // optional type name, empty if unknown
     UseDirectOffset: Boolean;    // True for TYPEREF_MARKER_MAIN ($46) locals: RbpOffset is the direct RBP slot, not RSM-encoded (no div-2/FrameSize)
@@ -567,6 +589,11 @@ type
                         // then labels it positionally (arg1, arg2, ...).
     TypeId:   Cardinal; // CV type id of the parameter's declared type
     TypeName: string;   // resolved type name (e.g. 'Integer'), '' if unknown
+    // x64: what the parameter's own home or stack slot holds under the
+    // compiler's passing rule. spPointer says so whether it was declared const
+    // or not; by value the routine then works on a copy of its own. Unstated for
+    // x86 and by a format that does not tell.
+    SlotContent: TSlotContent;
   end;
 
   // Decode a class method's DECLARED parameters from the type tables (TD32:

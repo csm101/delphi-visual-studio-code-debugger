@@ -4963,9 +4963,49 @@ routine". The bracket is the negative control.
 
 Not proven here: the reasons `kept in a register` and `not in memory` (no
 compiled leaf has a record without a store, or a local without a frame: an
-`asm` leaf has no record at all), an xmm parameter before its store, and a
-`const` record passed by reference, which reads wrong on both bitnesses and in
-any routine (`KNOWN_UNKNOWNS.md`, "Found while fixing the x64 leaf routines").
+`asm` leaf has no record at all), and an xmm parameter before its store. The two
+`const` records of `LeafParams` are checked in the leaf itself since section BA.
+
+## BA. Parameters passed by reference under the type of the value (0.10.0)
+
+A `const` record larger than 4 bytes is passed as a pointer that its debug
+record types as the record; the pointer's bytes were shown as the fields.
+Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "Parameters passed by reference
+under the type of the value"; the measured table in `TD32_FORMAT_NOTES.md`, same
+title. `ParameterValueTests.pas` on `ParameterSample`, both bitnesses. The
+bracket is the negative control (the reader's rule off).
+
+- [x] **Every record parameter reads right**
+      (`RecordParameters_OfEverySizeAndConvention_ReadRight`): 66 routines per
+      bitness, records of 1 to 40 bytes, with a string field and with management
+      operators, `const` and by value, register / pascal / cdecl / stdcall /
+      safecall, with a frame and leaf. The fields through an expression, the
+      expansion, the local's text, the parameter after it, and the frame's
+      arguments [`Const_TR16`: `V.X` reads 957347452 on x64, 14679384 on x86,
+      instead of 11].
+- [x] **An assignment lands in the record**
+      (`RecordParameters_AssigningAField_WritesTheRecordNotThePointer`): `V.X :=
+      21` at each of those stops; the program's next statement computes with 21,
+      the caller's variable changes for a shared `const` and never for a value
+      [the write goes over the pointer and the program ends at its next
+      statement].
+- [x] **The related shapes** (`RelatedShapes_ReadRight_OrSayWhyNot`,
+      `-shapes`): static arrays, a 5-byte set, `ShortString`, `Variant`,
+      `Extended`, `var` / `out` / `[ref] const`, a record result, stack
+      parameters, two `{$O+}` routines (one that spills the pointer below its
+      frame), one record passed twice, a method, a nested routine reading its
+      parent's parameters, an anonymous method, a nil reference [`Numbers[0]`
+      reads 681048084 instead of 10].
+- [x] **Before the pointer is stored**
+      (`ConstRecord_BeforeThePointerIsStored_IsNeverTheSlotsOldBytes`): x64 leaf
+      at its first byte reads 11 through the register; x86 after `mov ebp, esp`
+      says `in a register: not stored yet`.
+- [x] **The rules on their own** (`SlotContentX64_...`, `SlotContentX86_...`,
+      `X86SlotUse_...`, `X64PointerSpill_...`, `MangledParametersX86_...`): pure,
+      on byte sequences and names emitted by dcc.
+
+Not proven here: the undecided verdict in a session (no fixture routine reaches
+it; the pure test does), and a binary with a `.rsm` and no TD32.
 
 ## What the suite does NOT prove (2026-08-08)
 

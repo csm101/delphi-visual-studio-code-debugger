@@ -374,6 +374,23 @@ procedure index, in both directions, and also dumps sample locals and globals.
 Reach for this when locals resolve under one reader but not the other: any name
 TD32 emits that RSM does not recognize fails the locals lookup downstream.
 
+#### ParamPassingProbe
+
+How each parameter of a routine is recorded and what its slot holds: the value,
+or a pointer to it under the type of the value (`docs\TD32_FORMAT_NOTES.md`,
+"Parameters passed by reference under the type of the value").
+
+```powershell
+DevTools\Win64\Debug\ParamPassingProbe.exe DebuggerTests\TestTarget\Win64\Debug\ParameterSample.exe Const_TR8
+DevTools\Win64\Debug\ParamPassingProbe.exe <exe-or-bpl> <text in the routine's name> -tally
+```
+
+For every routine whose name contains the text: its RVA (which `Disasm` takes),
+the convention byte and declared types, the mangled name, and per local its
+offset, type, size and the reader's verdict; the same symbol from the `.rsm` when
+one lies beside the binary. `-tally` prints only the totals and every slot
+nothing settles. Reads files only.
+
 #### Td32ProcNesting
 
 ```bat

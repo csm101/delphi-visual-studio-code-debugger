@@ -105,6 +105,7 @@
         <DCCReference Include="..\DebuggerCore\DebugInfoSet.pas"/>
         <DCCReference Include="..\DebuggerCore\MapFileReader.pas"/>
         <DCCReference Include="..\DebuggerCore\TD32FileReader.pas"/>
+        <DCCReference Include="..\DebuggerCore\ParameterPassing.pas"/>
         <DCCReference Include="..\DebuggerCore\DebugSourceIndex.pas"/>
         <DCCReference Include="..\DebuggerCore\RsmFileReader.pas"/>
         <DCCReference Include="..\DebuggerCore\WinDebuggerBase.pas"/>

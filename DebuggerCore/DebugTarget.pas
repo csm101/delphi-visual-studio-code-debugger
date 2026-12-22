@@ -269,6 +269,11 @@ type
                              // x64 leaf that has not stored the parameter yet,
                              // or never does): Address is 0, ValueValid False,
                              // and the value renders as `<Type: reason>`.
+    SlotAddress: UInt64;     // 0 = the value is in its own slot, at Address.
+                             // Otherwise the parameter was passed by reference
+                             // under the type of the value (a const record, for
+                             // one): the slot at SlotAddress holds the pointer
+                             // and Address is where the value is.
   end;
 
   // WHICH mechanism produced a frame. Diagnostic only -- nothing branches on it
@@ -757,6 +762,15 @@ type
     // Used to surface parameters of a frame no local/param provider describes
     // (an anonymous-method body), placing each declared param at its ABI slot.
     function  CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64;
+    /// <summary>The value of a declared parameter of the same frame, found
+    /// through its home slot: for a routine whose parameters have no symbol
+    /// record.</summary>
+    /// <param name="ParamIndex">As for <c>CurrentFrameParamHomeAddr</c>.</param>
+    /// <param name="Param">The declared parameter.</param>
+    /// <param name="Value">The value, or why it is unavailable. The name is left
+    /// to the caller.</param>
+    /// <returns>False when the frame has no home slots to look at.</returns>
+    function  ReadParamAtHomeSlot(ParamIndex: Integer; const Param: TMethodParam; out Value: TLocalValue): Boolean;
     function  EvaluateName(const Name: string; out Value: TLocalValue): Boolean;
     // Local-only / global-only variants used by ExprEval to enforce the
     // local -> Self.<name> -> global resolution priority.

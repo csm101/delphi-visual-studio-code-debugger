@@ -908,8 +908,10 @@ begin
   if ByteWidth > 32 then
     ByteWidth := 32;
   FillChar(Buf, SizeOf(Buf), 0);
-  // Up to 8 bytes fit in the value register; a wider set lives in memory.
-  if ByteWidth <= 8 then
+  // Up to a pointer's width the slot was read whole; a wider set is read from
+  // memory. (Five to eight bytes are wider on a 32-bit target: the members past
+  // bit 31 were missing.)
+  if ByteWidth <= Debugger.TargetLayout.PointerSize then
     Move(RawValue, Buf[0], ByteWidth)
   else if not ((Address <> 0) and Debugger.ReadProcessMemoryAt(Address, @Buf[0], ByteWidth)) then
     Move(RawValue, Buf[0], 8);   // best effort when there is no readable address
@@ -1230,7 +1232,7 @@ begin
   Locals := Debugger.GetLocalValues;
   FoundIdx := -1;
   for var I := 0 to High(Locals) do
-    if Locals[I].Address = Address then begin
+    if (Locals[I].Address = Address) and (Locals[I].SlotAddress = 0) then begin
       FoundIdx := I;
       Break;
     end;
@@ -1241,7 +1243,7 @@ begin
   CurAddr  := Locals[FoundIdx].Address;
   NextAddr := 0;
   for var I := 0 to High(Locals) do
-    if (Locals[I].RbpOffset < 0) and (Locals[I].Address > CurAddr) and
+    if (Locals[I].RbpOffset < 0) and (Locals[I].SlotAddress = 0) and (Locals[I].Address > CurAddr) and
        ((NextAddr = 0) or (Locals[I].Address < NextAddr)) then
       NextAddr := Locals[I].Address;
   if NextAddr = 0 then

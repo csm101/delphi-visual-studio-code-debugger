@@ -197,6 +197,7 @@ type
     procedure SetActiveFrame(FrameRBP, FuncEntryVA: UInt64; const FuncName: string; FramePC: UInt64 = 0);
     procedure ClearActiveFrame;
     function  CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64;
+    function  ReadParamAtHomeSlot(ParamIndex: Integer; const Param: TMethodParam; out Value: TLocalValue): Boolean;
     function  EvaluateName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean;
@@ -376,6 +377,11 @@ function  TFakeMemTarget.GetLocalValues: TArray<TLocalValue>; begin Result := ni
 procedure TFakeMemTarget.SetActiveFrame(FrameRBP, FuncEntryVA: UInt64; const FuncName: string; FramePC: UInt64 = 0); begin end;
 procedure TFakeMemTarget.ClearActiveFrame; begin end;
 function  TFakeMemTarget.CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64; begin Result := 0; end;
+function  TFakeMemTarget.ReadParamAtHomeSlot(ParamIndex: Integer; const Param: TMethodParam; out Value: TLocalValue): Boolean;
+begin
+  Value  := Default(TLocalValue);
+  Result := False;
+end;
 function  TFakeMemTarget.EvaluateName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;
 function  TFakeMemTarget.EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;
 function  TFakeMemTarget.EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;

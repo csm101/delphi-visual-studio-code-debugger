@@ -1021,6 +1021,14 @@ type
     function  ReadParentFramePointer(ChildRBP: UInt64;
                 ChildFrameSize, ChildExtraPushBytes: UInt32): UInt64; virtual;
     function  FindParentFrameOnStack(ParentEntryVA, ChildRBP: UInt64): UInt64;
+    // V was read as a slot that holds a pointer: make it the value the pointer
+    // leads to, or unavailable with the reason.
+    procedure FollowToTheValue(var V: TLocalValue; SlotAddress: UInt64);
+    // The frame locals are read from: the selected one, else the stopped one.
+    function  LocalsFrame(out FrameRBP, FuncEntryVA, PC: UInt64): Boolean;
+    // The routine stores the register parameter ParamIndex into its home slot,
+    // and has done so by PC.
+    function  StoresParamAtHome(FrameRBP, FuncEntryVA, PC, HomeAddr: UInt64; ParamIndex: Integer): Boolean;
     function  CollectLocalsForFrame(FrameRBP: UInt64; FuncEntryVA: UInt64;
                 const FuncName, NamePrefix: string;
                 FramePcRva: UInt64): TArray<TLocalValue>;
@@ -1505,6 +1513,7 @@ type
     // Self is provably not at EBP+8. The x86 implementation must answer from
     // debug-info symbol offsets or refuse, never from a positional formula.
     function  CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64; virtual;
+    function  ReadParamAtHomeSlot(ParamIndex: Integer; const Param: TMethodParam; out Value: TLocalValue): Boolean;
     function  GetRegisters: TRegisterSnapshot;
     // Look up a symbol name (local or global) and return a TLocalValue for it.
     // Returns False if no such symbol is in scope.
@@ -14751,6 +14760,16 @@ end;
 // A free function so the rule can be tested on its own, without a live process.
 function DropAddressCollisions(const Values: TArray<TLocalValue>;
   out Dropped: Integer): TArray<TLocalValue>;
+
+  // Where the symbol itself is. Two const parameters may well be passed the same
+  // record, and then share the address of their value.
+  function SlotOf(const Value: TLocalValue): UInt64;
+  begin
+    if Value.SlotAddress <> 0 then
+      Exit(Value.SlotAddress);
+    Result := Value.Address;
+  end;
+
 begin
   Result  := nil;
   Dropped := 0;
@@ -14761,7 +14780,7 @@ begin
     if (Values[I].RegId = 0) and (Values[I].Address <> 0) then
       for var J := 0 to High(Values) do
         if (J <> I) and (Values[J].RegId = 0) and
-           (Values[J].Address = Values[I].Address) then begin
+           (SlotOf(Values[J]) = SlotOf(Values[I])) then begin
           Collides := True;
           Break;
         end;
@@ -14899,6 +14918,43 @@ begin
   end;
 end;
 
+procedure MarkUnavailable(var V: TLocalValue; const Reason: string);
+begin
+  V.Unavailable := Reason;
+  V.SlotAddress := 0;
+  V.Address     := 0;
+  V.RawValue    := 0;
+  V.ValueValid  := False;
+end;
+
+procedure TWinDebugger.FollowToTheValue(var V: TLocalValue; SlotAddress: UInt64);
+// docs/DAP_DEBUGGER_ARCHITECTURE.md, "Parameters passed by reference": every
+// consumer -- display, expansion, expressions, assignment -- then finds the
+// record where it is, and none has to know how it was passed.
+begin
+  V.Kind       := lkLocal;
+  V.DerefValue := 0;
+  V.DerefValid := False;
+  if V.Unavailable <> '' then
+    Exit;
+  if not V.ValueValid then begin
+    MarkUnavailable(V, 'passed by reference: its slot cannot be read');
+    Exit;
+  end;
+  var Target := V.RawValue;
+  V.SlotAddress := SlotAddress;
+  V.Address     := Target;
+  V.RawValue    := 0;
+  V.ValueValid  := (Target <> 0) and ReadValueSlotRaw(
+    function(A: UInt64; Dest: Pointer; Size: Integer): Boolean
+    begin
+      Result := ReadProcessMemoryAt(A, Dest, Size);
+    end,
+    Target, V.TypeHint, TargetLayout.PointerSize, V.RawValue);
+  if not V.ValueValid then
+    MarkUnavailable(V, Format('passed by reference: nothing can be read at $%x', [Target]));
+end;
+
 function TWinDebugger.CollectLocalsForFrame(FrameRBP: UInt64;
   FuncEntryVA: UInt64; const FuncName, NamePrefix: string;
   FramePcRva: UInt64): TArray<TLocalValue>;
@@ -14937,12 +14993,23 @@ var
       V.DerefValid := True;
   end;
 
-  procedure MarkUnavailable(var V: TLocalValue; const Reason: string);
+  function IsVariantType(const TypeName: string): Boolean;
   begin
-    V.Unavailable := Reason;
-    V.Address     := 0;
-    V.RawValue    := 0;
-    V.ValueValid  := False;
+    Result := SameText(TypeName, 'Variant') or SameText(TypeName, 'OleVariant') or SameText(TypeName, 'TVarData');
+  end;
+
+  // A var parameter whose type is not one a pointer-sized read can hold: the
+  // name of that type, without the `^` the debug record gives it.
+  function IsReferenceToAStructuredValue(const V: TLocalValue; out TypeName: string): Boolean;
+  begin
+    TypeName := V.TypeHint;
+    if TypeName.StartsWith('^') then
+      TypeName := TypeName.Substring(1);
+    if (V.Kind <> lkVarParam) or (TypeName = '') or IsVariantType(TypeName) then
+      Exit(False);
+    if TypeName.StartsWith('array[', True) then
+      Exit(True);
+    Result := FDebugInfo.LookupTypeKind(TypeName) in [Ord(tkRecord), Ord(tkMRecord), Ord(tkSet)];
   end;
 
   function FindLeafStore(Slot: Integer; out Store: TLeafHomeStore): Boolean;
@@ -15081,6 +15148,12 @@ begin
   var ParamsBase := ParamsOffsetBase(SubRspN, ExtraPushBytes);
   // A leaf has no frame: its parameters are where SettledByLeafRule says.
   var IsLeaf := RoutineIsLeaf(FuncEntryVA);
+  // Without a frame pointer FrameRBP is the stack pointer minus the eight bytes
+  // of the `push rbp` the PARAMETERS are recorded with
+  // (AdjustFrameBasesForLocals). What lies below the frame counts from the stack
+  // pointer itself.
+  if TargetLayout.Is64Bit and not IsLeaf and RoutineHasNoFramePointer(FuncEntryVA) then
+    Inc(LocalsBase, 8);
   LeafStores := nil;
   FramePC    := 0;
   if IsLeaf then begin
@@ -15102,6 +15175,7 @@ begin
       Continue;
     var V: TLocalValue;
     V.Unavailable := '';
+    V.SlotAddress := 0;
     V.Name       := NamePrefix + Sym.Name;
     V.TypeHint    := Sym.TypeHint;
     V.TypeKind    := Sym.TypeKind;
@@ -15113,17 +15187,15 @@ begin
     V.DerefValue := 0;
     V.DerefValid := False;
     V.RegId      := Sym.RegId;
-    // Win64 ABI: every Variant parameter is passed by reference (24-byte
-    // TVarData doesn't fit a register). RSM / TD32 still tag the symbol
-    // as lkLocal -- promote it here so the rest of the adapter treats
-    // the slot as a pointer-to-value (DerefValue path) and the Variant
-    // formatter reads TVarData through the pointer. Applies only to
-    // parameters (positive Sym.RbpOffset); in-body Variant locals
-    // remain inline lkLocal.
-    if (Sym.Kind = lkLocal) and (Sym.RbpOffset >= 0) and
-       (SameText(Sym.TypeHint, 'Variant') or
-        SameText(Sym.TypeHint, 'OleVariant') or
-        SameText(Sym.TypeHint, 'TVarData')) then
+    // A Variant passed by reference is still tagged lkLocal by RSM / TD32 --
+    // promote it here so the rest of the adapter treats the slot as a
+    // pointer-to-value (DerefValue path) and the Variant formatter reads
+    // TVarData through the pointer. TD32 states what the slot holds. Without
+    // it the Win64 ABI decides: every Variant parameter (positive offset) is
+    // passed by reference, a 24-byte TVarData not fitting a register, and
+    // in-body Variant locals are inline.
+    if (Sym.Kind = lkLocal) and IsVariantType(Sym.TypeHint) and
+       ((Sym.SlotContent = spPointer) or ((Sym.SlotContent = spUnstated) and (Sym.RbpOffset >= 0))) then
       V.Kind := lkVarParam;
     // TD32 emits `out`/`var` parameters as `^Primitive` (pointer to the
     // caller's slot). Treat them as lkVarParam so the value is read
@@ -15227,16 +15299,39 @@ begin
     // upper bytes of V.RawValue at zero so the formatter doesn't fold
     // stack garbage into Int64-cast displays of declared 4-byte values.
     V.RawValue := 0;
-    var Settled := IsLeaf and SettledByLeafRule(V);
+    // A slot that holds a pointer is read as one, at the width of one.
+    var SlotAddress := V.Address;
+    var Follow      := (Sym.SlotContent = spPointer) and (V.Kind = lkLocal);
+    var SlotType    := Sym.TypeHint;
+    var Referenced: string;
+    if IsReferenceToAStructuredValue(V, Referenced) then begin
+      Follow     := True;
+      V.TypeHint := Referenced;
+      V.TypeKind := FDebugInfo.LookupTypeKind(Referenced);
+      SlotType   := 'Pointer';
+    end;
+    if Sym.SlotContent = spPointer then begin
+      SlotType := 'Pointer';
+      V.Kind   := lkVarParam;
+    end;
+    var Settled := True;
+    if Sym.SlotContent = spUndecided then
+      MarkUnavailable(V, 'the debug information does not say whether it was passed by value or by reference')
+    else if (Sym.SlotStoredRva <> 0) and (FramePcRva <> 0) and (FramePcRva < Sym.SlotStoredRva) then
+      MarkUnavailable(V, 'in a register: not stored yet')
+    else
+      Settled := IsLeaf and SettledByLeafRule(V);
     if (not Settled) and ReadValueSlotRaw(
          function(A: UInt64; Dest: Pointer; Size: Integer): Boolean
          begin
            Result := ReadProcessMemoryAt(A, Dest, Size);
          end,
-         V.Address, Sym.TypeHint, TargetLayout.PointerSize, V.RawValue) then begin
+         V.Address, SlotType, TargetLayout.PointerSize, V.RawValue) then begin
       V.ValueValid := True;
       ReadPointee(V);
     end;
+    if Follow then
+      FollowToTheValue(V, SlotAddress);
     // Innermost-wins dedup: with nested blocks both containing the PC, a
     // same-named inner declaration shadows the outer one. Keep the narrower
     // scope. (Sibling blocks are already disjoint, so only one survives the
@@ -15666,6 +15761,30 @@ begin
   FActiveFramePC      := 0;
 end;
 
+function TWinDebugger.LocalsFrame(out FrameRBP, FuncEntryVA, PC: UInt64): Boolean;
+begin
+  FrameRBP    := FActiveFrameRBP;
+  FuncEntryVA := FActiveFrameEntryVA;
+  PC          := FActiveFramePC;
+  // An explicitly-selected (non-top) frame wins, matching GetLocalValues.
+  if (FrameRBP <> 0) and (FuncEntryVA <> 0) then
+    Exit(True);
+  Result := False;
+  var TH := ThreadHandle(FStoppedTid);
+  if TH = 0 then
+    Exit;
+  var Ctx := Default(TContext);
+  Ctx.ContextFlags := CONTEXT_FULL;
+  if not GetThreadContext(TH, Ctx) then
+    Exit;
+  var FuncRva: UInt64 := 0;
+  FDebugInfo.RvaToFunctionStart(VAToRva(Ctx.Rip), FuncRva);
+  FrameRBP    := TopFrameLocalsBase(Ctx);
+  FuncEntryVA := RvaToVA(FuncRva);
+  PC          := Ctx.Rip;
+  Result      := True;
+end;
+
 function TWinDebugger.CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64;
 
   // Home-slot address of ABI param ParamIndex for a frame with the given RBP +
@@ -15686,22 +15805,67 @@ function TWinDebugger.CurrentFrameParamHomeAddr(ParamIndex: Integer): UInt64;
               UInt64(ParamIndex) * 8;
   end;
 
-var
-  Ctx: TContext;
-  TH:  THandle;
 begin
-  // An explicitly-selected (non-top) frame wins, matching GetLocalValues.
-  if (FActiveFrameRBP <> 0) and (FActiveFrameEntryVA <> 0) then
-    Exit(ParamAddr(FActiveFrameRBP, FActiveFrameEntryVA));
   Result := 0;
-  TH := ThreadHandle(FStoppedTid);
-  if TH = 0 then Exit;
-  Ctx := Default(TContext);
-  Ctx.ContextFlags := CONTEXT_FULL;
-  if not GetThreadContext(TH, Ctx) then Exit;
-  var FuncRva: UInt64 := 0;
-  FDebugInfo.RvaToFunctionStart(VAToRva(Ctx.Rip), FuncRva);
-  Result := ParamAddr(TopFrameLocalsBase(Ctx), RvaToVA(FuncRva));
+  var FrameRBP, FuncEntryVA, PC: UInt64;
+  if LocalsFrame(FrameRBP, FuncEntryVA, PC) then
+    Result := ParamAddr(FrameRBP, FuncEntryVA);
+end;
+
+function TWinDebugger.StoresParamAtHome(FrameRBP, FuncEntryVA, PC, HomeAddr: UInt64; ParamIndex: Integer): Boolean;
+// `mov [rbp+disp], reg` with exactly this parameter's register and slot, ahead of
+// everything the routine does (docs/TD32_FORMAT_NOTES.md): six or seven known
+// bytes, so finding them settles it.
+const
+  PREAMBLE_BYTES = 128;
+  REX_W: array[0..3] of Byte = ($48, $48, $4C, $4C);       // rcx, rdx, r8, r9
+  REG:   array[0..3] of Byte = (1, 2, 0, 1);
+  MOV_STORE = $89;
+begin
+  Result := False;
+  if (ParamIndex > High(REG)) or (HomeAddr <= FrameRBP) then
+    Exit;
+  var Code: TBytes;
+  SetLength(Code, PREAMBLE_BYTES);
+  SetLength(Code, Integer(ReadCodeMemoryAt(FuncEntryVA, @Code[0], Length(Code))));
+  var Displacement := Integer(HomeAddr - FrameRBP);
+  var Store: TBytes := [REX_W[ParamIndex], MOV_STORE];
+  if Displacement <= High(ShortInt) then
+    Store := Store + [$45 or (REG[ParamIndex] shl 3), Byte(Displacement)]
+  else
+    Store := Store + [$85 or (REG[ParamIndex] shl 3), Byte(Displacement), Byte(Displacement shr 8),
+      Byte(Displacement shr 16), Byte(Displacement shr 24)];
+  for var At := 0 to Length(Code) - Length(Store) do
+    if CompareMem(@Code[At], @Store[0], Length(Store)) then
+      Exit((PC = 0) or (PC >= FuncEntryVA + UInt64(At + Length(Store))));
+end;
+
+function TWinDebugger.ReadParamAtHomeSlot(ParamIndex: Integer; const Param: TMethodParam;
+  out Value: TLocalValue): Boolean;
+begin
+  Value := Default(TLocalValue);
+  Value.TypeHint    := Param.TypeName;
+  Value.Kind        := lkLocal;
+  Value.ParamStatus := spsParameter;
+  Value.Address     := CurrentFrameParamHomeAddr(ParamIndex);
+  Result := Value.Address <> 0;
+  if not Result then
+    Exit;
+  var ReadSize := LocalReadSize(Value.TypeHint, TargetLayout.PointerSize);
+  if Param.SlotContent in [spPointer, spUndecided] then
+    ReadSize := TargetLayout.PointerSize;
+  Value.ValueValid := ReadProcessMemoryAt(Value.Address, @Value.RawValue, ReadSize);
+  if not (Param.SlotContent in [spPointer, spUndecided]) then
+    Exit;
+  // By const the routine stores the pointer it was passed. By value it copies
+  // the record into a local of its own, uses that, and stores no pointer: what
+  // the slot then holds is nobody's.
+  var FrameRBP, FuncEntryVA, PC: UInt64;
+  if (Param.SlotContent = spPointer) and LocalsFrame(FrameRBP, FuncEntryVA, PC) and
+     StoresParamAtHome(FrameRBP, FuncEntryVA, PC, Value.Address, ParamIndex) then
+    FollowToTheValue(Value, Value.Address)
+  else
+    MarkUnavailable(Value, 'the routine keeps it where no debug record says');
 end;
 
 end.

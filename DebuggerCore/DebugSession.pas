@@ -340,7 +340,7 @@ type
     procedure AppendFrameArguments(var Frames: TArray<TSessionFrame>);
     function  DeclaredSignatureOf(const F: TSessionFrame): string;
     function  ParametersWithoutARecord(const F: TSessionFrame;
-                const Recorded: TArray<TLocalValue>): TArray<string>;
+                const Recorded, Others: TArray<TLocalValue>): TArray<string>;
     procedure RestoreFrameSelection;
     procedure AppendBareHandlerException(var Vars: TArray<TSessionVariable>);
     // Surface the anon method's own declared parameters (arg1..argN) from the
@@ -348,6 +348,9 @@ type
     procedure AppendAnonMethodParams(var Locals: TArray<TSessionVariable>;
                 const FnName, CloClass: string);
     function  FormatExprValue(const E: TExprValue): string;
+    // A record is shown by its address and type, not by its first bytes.
+    function  IsRecordInMemory(const LV: TLocalValue): Boolean;
+    function  RecordText(const LV: TLocalValue): string;
     // setVariable shared encode+write: dispatch ValueStr to the byte encoders
     // (enum-by-name / enum-ordinal / primitive, each at the type's TRUE width)
     // or the string-allocation path, then write into the debuggee at TargetAddr.
@@ -3700,6 +3703,8 @@ const
 
   function Rendered(const LV: TLocalValue): string;
   begin
+    if IsRecordInMemory(LV) then
+      Exit(LV.Name + ': ' + RecordText(LV));
     Result := WithoutHexEcho(Readers.FormatLocalValue(LV));
     // One line, whatever the value was: a multi-line rendering would break the
     // frame label it is going into.
@@ -3723,10 +3728,13 @@ begin
         Frames[I].FunctionName, Frames[I].IP);
       var Parts: TArray<string> := [];
       var Recorded: TArray<TLocalValue> := [];
+      var Others: TArray<TLocalValue> := [];
       var Cut := False;
       for var LV in FDebugger.GetLocalValues do begin
-        if LV.ParamStatus <> spsParameter then
+        if LV.ParamStatus <> spsParameter then begin
+          Others := Others + [LV];
           Continue;
+        end;
         Recorded := Recorded + [LV];
         Parts := Parts + [Rendered(LV)];
         if Length(Parts) >= MAX_ARGUMENTS_PER_FRAME then begin
@@ -3746,8 +3754,8 @@ begin
       // one the routine never reads) is named by its declared type, not left
       // out: a frame must not read as if it took fewer arguments than it does.
       if not Cut then
-        for var Missing in ParametersWithoutARecord(Frames[I], Recorded) do
-          Parts := Parts + ['<' + Missing + ': no debug record>'];
+        for var Missing in ParametersWithoutARecord(Frames[I], Recorded, Others) do
+          Parts := Parts + ['<' + Missing + '>'];
       Frames[I].Arguments := string.Join(', ', Parts);
     end;
   finally
@@ -3787,11 +3795,12 @@ begin
 end;
 
 function TDebugSession.ParametersWithoutARecord(const F: TSessionFrame;
-  const Recorded: TArray<TLocalValue>): TArray<string>;
+  const Recorded, Others: TArray<TLocalValue>): TArray<string>;
 // The declared types of the parameters no symbol record stands for, in
 // declaration order. The declared list (types only, no Self) is matched
 // against the recorded parameters by type, in order; when that does not line
-// up, only how many are missing is known.
+// up, only how many are missing is known. Others are the frame's symbols that
+// are not known to be parameters.
 
   function SameParameterType(const Hint, Declared: string): Boolean;
   begin
@@ -3800,6 +3809,18 @@ function TDebugSession.ParametersWithoutARecord(const F: TSessionFrame;
     // A var or const parameter passed by reference is recorded as a pointer
     // to its type on one side or the other.
     Result := SameText(Hint.TrimLeft(['^']), Declared.TrimLeft(['^']));
+  end;
+
+  // A record or an array passed by value is copied below the frame, where one
+  // that no parameter follows looks like a body local of the same type.
+  function MayBeAmongTheLocals(const Param: TMethodParam): Boolean;
+  begin
+    if Param.SlotContent <> spPointer then
+      Exit(False);
+    for var LV in Others do
+      if SameParameterType(LV.TypeHint, Param.TypeName) then
+        Exit(True);
+    Result := False;
   end;
 
 begin
@@ -3825,11 +3846,14 @@ begin
     var TypeName := P.TypeName;
     if TypeName = '' then
       TypeName := '?';
-    Result := Result + [TypeName];
+    if MayBeAmongTheLocals(P) then
+      Result := Result + [TypeName + ': not told apart from the locals']
+    else
+      Result := Result + [TypeName + ': no debug record'];
   end;
   if Next = Length(Explicit) then
     Exit;
-  Result := [Format('%d parameter(s)', [Length(Params) - Length(Explicit)])];
+  Result := [Format('%d parameter(s): no debug record', [Length(Params) - Length(Explicit)])];
 end;
 
 procedure TDebugSession.RestoreFrameSelection;
@@ -4469,17 +4493,28 @@ begin
   Result.ValueSize := ValueByteSize(LV.TypeKind, LV.TypeHint, Result.Address,
                         Result.DataAddress, Result.Handle);
 
-  // A RECORD has no scalar value, so the generic formatter rendered its first
-  // bytes as a number: a `packed record A: Byte; B: Integer; C: Word` holding
-  // 1/2/3 was listed as 513 -- which is $0201, the first two fields read as an
-  // integer -- and a TPoint2D as 0. The watch path already presents a record as
-  // `$addr (TypeName)` and expands its fields; the locals list did not, so the
-  // same variable read differently depending on where you looked at it.
-  // Records only: a set renders as [Red, Blue], a dynamic array as [10, 20, 30]
-  // and a string as its text, all of which are already right.
-  if (LV.Address <> 0) and (LV.TypeHint <> '') and (FDebugInfo <> nil) and
-     (FDebugInfo.LookupTypeKind(LV.TypeHint) in [TK_RECORD, TK_MRECORD]) then
-    Result.Value := Format('$%x (%s)', [LV.Address, LV.TypeHint]);
+  if IsRecordInMemory(LV) then
+    Result.Value := RecordText(LV);
+end;
+
+function TDebugSession.IsRecordInMemory(const LV: TLocalValue): Boolean;
+// A RECORD has no scalar value, so the generic formatter rendered its first
+// bytes as a number: a `packed record A: Byte; B: Integer; C: Word` holding
+// 1/2/3 was listed as 513 -- which is $0201, the first two fields read as an
+// integer -- and a TPoint2D as 0. The watch path already presents a record as
+// `$addr (TypeName)` and expands its fields; the locals list and the arguments
+// of a frame did not, so the same variable read differently depending on where
+// you looked at it.
+// Records only: a set renders as [Red, Blue], a dynamic array as [10, 20, 30]
+// and a string as its text, all of which are already right.
+begin
+  Result := (LV.Address <> 0) and (LV.TypeHint <> '') and (FDebugInfo <> nil) and
+    (FDebugInfo.LookupTypeKind(LV.TypeHint) in [TK_RECORD, TK_MRECORD]);
+end;
+
+function TDebugSession.RecordText(const LV: TLocalValue): string;
+begin
+  Result := Format('$%x (%s)', [LV.Address, LV.TypeHint]);
 end;
 
 function TDebugSession.GetChildren(Handle: TVarHandle): TArray<TSessionVariable>;
@@ -4758,16 +4793,10 @@ begin
   for var I := 0 to High(Params) do begin
     var AbiIndex := I;
     if HasSelf then Inc(AbiIndex);   // Self occupies ABI slot 0
-    var Addr := FDebugger.CurrentFrameParamHomeAddr(AbiIndex);
-    if Addr = 0 then Continue;
-    var LV := Default(TLocalValue);
-    LV.Name       := Format('arg%d', [I + 1]);
-    LV.Address    := Addr;
-    LV.TypeHint   := Params[I].TypeName;
-    LV.Kind       := lkLocal;
-    // Same rule as the captured fields above: the parameter's own width, not 8.
-    LV.ValueValid := FDebugger.ReadProcessMemoryAt(Addr, @LV.RawValue,
-      LocalReadSize(LV.TypeHint, FDebugger.TargetLayout.PointerSize));
+    var LV: TLocalValue;
+    if not FDebugger.ReadParamAtHomeSlot(AbiIndex, Params[I], LV) then
+      Continue;
+    LV.Name := Format('arg%d', [I + 1]);
     // A single param that fails to read / format must not lose the other locals.
     try
       Locals := Locals + [LocalToSession(LV)];

@@ -2654,11 +2654,10 @@ begin
       Here('Self.FCount', '43')]),
     Stop('BS_LEAF_WITH_LOCAL', ['Self: $', 'A: 19', 'B: 29'], [Here('A', '19'), Here('B', '29'),
       Here('Self.FCount', '89')]),
-    // Pair and Big are passed by reference, on both bitnesses: the slot holds a
-    // pointer that the debug record types as the record itself, a reading
-    // that is not the leaf's (docs/KNOWN_UNKNOWNS.md, "A const record
-    // parameter passed by reference"). The caller's copies are checked.
-    Stop('BS_LEAF_PARAMS',     ['Text: ', 'Extra: 31'], [Here('Text', '''abc'''), Here('Total', '7'),
+    // Pair and Big are passed by reference, on both bitnesses, under a debug
+    // record that types the slot as the record itself.
+    Stop('BS_LEAF_PARAMS',     ['Text: ', 'Pair: $', ' (TLeafPair)', ' (TLeafBig)', 'Extra: 31'],
+      [Here('Text', '''abc'''), Here('Total', '7'), Here('Pair.X', '11'), Here('Pair.Y', '13'), Here('Big.C', '17'),
       Here('Extra', '31'), InCaller('Total', '7'), InCaller('Pair.Y', '13'), InCaller('Big.C', '17')]),
     // x64: the four register parameters have no record, the fifth is read
     // through rsp. x86: a frame, and no record says which are parameters,

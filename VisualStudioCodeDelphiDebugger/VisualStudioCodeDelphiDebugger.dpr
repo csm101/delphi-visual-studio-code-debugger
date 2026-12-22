@@ -11,6 +11,7 @@ uses
   DebugInfoSet in '..\DebuggerCore\DebugInfoSet.pas',
   MapFileReader in '..\DebuggerCore\MapFileReader.pas',
   TD32FileReader in '..\DebuggerCore\TD32FileReader.pas',
+  ParameterPassing in '..\DebuggerCore\ParameterPassing.pas',
   DebugSourceIndex in '..\DebuggerCore\DebugSourceIndex.pas',
   RsmFileReader in '..\DebuggerCore\RsmFileReader.pas',
   WinDebuggerBase in '..\DebuggerCore\WinDebuggerBase.pas',

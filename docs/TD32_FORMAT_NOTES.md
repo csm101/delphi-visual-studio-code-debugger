@@ -225,8 +225,86 @@ Measured 2026-12-02 with `DevTools\Disasm`, `DevTools\LocalsLookupProbe` and
   bitnesses (x64: `mov [rsp+10h], rdx` then `mov rax, [rsp+10h]; add ecx,
   [rax+4]` for an 8-byte record; x86 the same through `[ebp-8]`), while its
   record is typed as the record itself. A value record of 8 bytes or more is
-  copied by the callee and its record names the copy. Not read correctly yet:
-  `KNOWN_UNKNOWNS.md`, "A const record parameter passed by reference".
+  copied by the callee and its record names the copy. The full rule is the next
+  section.
+
+### Parameters passed by reference under the type of the value — measured
+
+Measured 2026-12-22 with `DevTools\ParamPassingProbe` and `DevTools\Disasm` on
+records of 1 to 40 bytes, static arrays, sets, `ShortString`, `Variant`,
+`Extended` and method pointers, `const` and by value, in every calling
+convention, `-$O-` and `-$O+` (fixture: `ParameterSample`). When the compiler
+passes a pointer, the BPREL32 record of the slot is still typed as the VALUE.
+Only `var`, `out` and `[ref] const` parameters are typed `^T`. Nothing in the
+record says which of the two a slot holds.
+
+**The calling convention** is the byte at +4 of `LF_PROCEDURE` and +12 of
+`LF_MFUNCTION`, the same values on both bitnesses: register `$0C`, pascal `$02`,
+cdecl `$00`, stdcall and safecall `$07`.
+
+"Managed operators" below is a record with `class operator Initialize`,
+`Finalize` or `Assign`, or an array or record holding one. Its field list names
+them `&op_Initialize`, `&op_Finalize`, `&op_Assign`. A record with a string field
+alone is not one.
+
+**dcc64.** Above the frame (offset > 0) is a home or stack slot; below it, the
+callee's copy or a body local.
+
+| type of the parameter | `const` | by value |
+|---|---|---|
+| record or static array of 1, 2, 4 bytes | the value, above | the value, above |
+| 3 bytes, or 5 and more; `ShortString`, `TGUID`, `Variant`, method pointer | POINTER, above | a copy, below |
+| exactly 8 bytes, record or static array, cdecl / stdcall / safecall | the value, above | the value, above |
+| managed operators, any size: register, pascal | POINTER, above | a copy, below |
+| managed operators, any size: cdecl, stdcall, safecall | POINTER, above | POINTER, above (the caller's temporary) |
+| `Extended`, `Double`, `Int64` | the value | the value |
+
+- So "above the frame and larger than 4 bytes is a pointer" is false: the third
+  row. The convention byte settles it.
+- A record is present only for a parameter the routine reads.
+- `-$O+` keeps the pointer in a register and writes no record, or spills it
+  BELOW the frame under register pressure or in a protected block: `mov
+  [rsp+28h], rcx` or `mov [rbp+28h], rcx` in the preamble, with a record that looks
+  exactly like the copy of a value (240 routines of a large application).
+- **The offset of a slot below the frame counts from `N - N mod 16`** above the
+  stack pointer, N being the allocation, with or without a frame pointer.
+  Measured over 0 to 7 saved registers and 0 to 2 locals. The parameters above
+  the frame of a routine without `rbp` count from 8 bytes lower.
+- A record function result of 16 bytes is a `Result` typed `^T`; one of 8 bytes
+  is a plain local. Both read right.
+- The body of an anonymous method has no BPREL32 record. A pointer is stored to
+  its home slot; a by-value parameter goes to a local no record names, and its
+  home slot is never written.
+
+**dcc32.**
+
+| type of the parameter | `const` | by value |
+|---|---|---|
+| up to 4 bytes, 3 included | the value | the value |
+| 5 bytes and more: register, pascal | POINTER | a copy, below `ebp` |
+| 5 bytes and more: cdecl, stdcall, safecall, record or `Variant` | POINTER, above | the value itself on the stack, above |
+| the same, array, set, `ShortString` | POINTER, above | by reference, then copied below |
+| managed operators, any size: register, pascal | POINTER | a copy, below |
+| managed operators, any size: cdecl, stdcall, safecall | POINTER, above | POINTER, above |
+| `Extended`, method pointer | the value | the value |
+
+- **Below `ebp`** a spilled pointer (4 bytes) and a copy (the size of the value)
+  carry the same record. The code tells them apart: `mov [ebp-n], eax/edx/ecx`
+  stores a pointer, `lea edi, [ebp-n]` before a string move addresses a copy.
+  A copy with managed operators receives the pointer in its first bytes first
+  and has its address taken afterwards.
+- **Above `ebp`** the stack the parameter occupies tells them apart: the offset
+  of the next declared parameter, or, for the last one, what `ret n` removes.
+  Where neither is there, the mangled name: `$qqr` register, `$qqs` stdcall and
+  safecall, `$q` cdecl, `$Q` pascal, then one entry per parameter, `rx` for a
+  `const` by reference, no prefix for a value, `tN` for a repetition. A method
+  that implements an interface has no parameter list in its name. The dcc64 name
+  is of no use: it does not carry the reference.
+- An optimized routine addressed through `esp` records no local.
+
+On a large application (files only): x86 17,524 pointers, 42,981 values, 12 not
+settled; x64 19,195 pointers, 44,737 values, none unsettled. The 12 are optimized
+stdcall methods that implement an interface, such as `QueryInterface(IID: TGUID)`.
 
 ### How the line tables are stored — and what they used to cost
 

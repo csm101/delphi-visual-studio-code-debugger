@@ -81,6 +81,14 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug CallResultSample.dpr 
 set CALLRES64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug CallResultSample.dpr 2>&1
 set CALLRES32_ERR=%errorlevel%
+rem Parameter-passing fixture: records of many sizes, arrays, sets, short
+rem strings, Variants by const and by value under every convention, to prove a
+rem parameter passed by reference is read through its pointer. Separate target,
+rem same reason.
+dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug ParameterSample.dpr 2>&1
+set PARAM64_ERR=%errorlevel%
+dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug ParameterSample.dpr 2>&1
+set PARAM32_ERR=%errorlevel%
 rem Routine-analysis fixture: the shapes a control-flow decode has to get right
 rem (both dcc32 `case` table forms, try..finally, try..except with and without
 rem `on`, nested routines, an anonymous method, a routine that ends in a call, a
@@ -292,6 +300,8 @@ if not "%LONGSTR64_ERR%"=="0" exit /b %LONGSTR64_ERR%
 if not "%LONGSTR32_ERR%"=="0" exit /b %LONGSTR32_ERR%
 if not "%CALLRES64_ERR%"=="0" exit /b %CALLRES64_ERR%
 if not "%CALLRES32_ERR%"=="0" exit /b %CALLRES32_ERR%
+if not "%PARAM64_ERR%"=="0" exit /b %PARAM64_ERR%
+if not "%PARAM32_ERR%"=="0" exit /b %PARAM32_ERR%
 if not "%ANALYSIS64_ERR%"=="0" exit /b %ANALYSIS64_ERR%
 if not "%ANALYSIS32_ERR%"=="0" exit /b %ANALYSIS32_ERR%
 if not "%BPSAMPLE64_ERR%"=="0" exit /b %BPSAMPLE64_ERR%

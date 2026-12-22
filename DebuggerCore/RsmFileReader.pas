@@ -2415,7 +2415,7 @@ begin
       var VarName: string;
       SetString(VarName, PAnsiChar(FData + Off + 2), VarNameLen);
 
-      var Local: TLocalSymbol;
+      var Local := Default(TLocalSymbol);
       Local.Name            := VarName;
       Local.RbpOffset       := OffByte;
       Local.TypeId          := TypeId;
