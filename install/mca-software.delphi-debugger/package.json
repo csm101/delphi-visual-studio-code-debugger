@@ -1,7 +1,7 @@
 {
   "name": "delphi-debugger",
   "displayName": "Delphi Debugger",
-  "description": "Debug Delphi Win32/Win64 applications in VS Code, outside the RAD Studio IDE; also an MCP server for AI agents",
+  "description": "Debug Delphi Win32/Win64 applications in VS Code, outside the RAD Studio IDE; also an MCP server that lets AI agents debug them and measure code coverage and performance",
   "version": "0.10.0",
   "publisher": "mca-software",
   "license": "MIT",

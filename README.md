@@ -6,9 +6,10 @@ real debugger built on the Windows Debug API, written in Delphi.
 **Two front ends, one engine.** A **Debug Adapter Protocol** server makes it a
 first-class debugger inside VS Code. An **MCP server** hands the same engine to
 an **AI agent**: 77 tools to set breakpoints, step, read locals, evaluate
-expressions and measure which lines ran, so an agent can run your program and
-read what it actually does instead of inferring it from the source. Neither is an afterthought of the
-other; they are two clients of the same `DebuggerCore`.
+expressions, measure **code coverage** and **profile performance** (sampling, and
+timing per routine or per line), so an agent can run your program and read what
+it actually does instead of inferring it from the source. Neither is an
+afterthought of the other; they are two clients of the same `DebuggerCore`.
 
 ### 📖 [Documentation, tutorial and feature tour → mcasoftware.dev](https://mcasoftware.dev/products/delphi-debugger/index.html)
 

@@ -2176,8 +2176,9 @@ settles it. The numbers of each finished increment are in the plan under
   for an epilogue was measured on ONE build, an Insider one (26300), with
   mandatory ASLR off. The design's rule 6, its install points and its fault
   redirect rest on them. `DevTools\LoaderTimingProbe` and
-  `DevTools\PatchFeasibilityProbe` rerun in about a minute; they have to be run
-  on a released Windows 11 before the first release that patches code.
+  `DevTools\PatchFeasibilityProbe` rerun in about a minute. Not run on a
+  released Windows 11: the owner decided (2026-12-22) that it does not hold up
+  0.10.0, whose release notes say so.
   Windows 10 is not excluded by design and nothing is built against it; it is
   just not tested, and finding a machine to test it on is not a release
   requirement (owner, 2026-11-29).

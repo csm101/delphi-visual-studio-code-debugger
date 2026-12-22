@@ -1,7 +1,9 @@
 # Delphi Debugger (Win32 and Win64)
 
 Debug **Delphi 32-bit and 64-bit** applications directly in VS Code — no
-Embarcadero IDE required.
+Embarcadero IDE required. The bundled MCP server gives an AI agent the same
+debugger, plus **code coverage** and **performance profiling** (sampling, and
+timing per routine or per line); these two are not in the VS Code interface yet.
 
 ### 📖 [Documentation, tutorial and feature tour → mcasoftware.dev](https://mcasoftware.dev/products/delphi-debugger/index.html)
 
