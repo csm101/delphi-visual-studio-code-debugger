@@ -868,7 +868,12 @@ it found are fixed: `detach_debugger` now really detaches a launched program
 a call's result, x64 parameters without a debug record and locals shown as
 arguments, demangled export names (and no wrong routine name presented as
 certain), sampling counts labelled, no "No debug info" noise. Suite on the
-branch: 1839 found / 1835 pass / 0 fail / 4 ignored.
+branch then: 1839 found / 1835 pass / 0 fail / 4 ignored. Two more wrong-value
+defects found on the way are fixed too: `Self` and the parameters of an x64
+leaf routine, and parameters passed by reference but recorded as values
+(`const` records above all, `ParameterPassing.pas`). Suite: 1851 found / 1847
+pass / 0 fail / 4 ignored (2026-12-22). Version 0.10.0 is prepared on the
+branch.
 Next: the 0.10.0 release once the owner has used the branch; then the
 roadmap's command-line tools, VS Code views and Claude Code plugin. The release with coverage and the debugger fixes (0.10.0) waits
 until the owner has used the branch on real projects; there is no deadline

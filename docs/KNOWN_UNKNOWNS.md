@@ -2164,9 +2164,8 @@ stop (`DAP_DEBUGGER_ARCHITECTURE.md`, "Symbol prefetcher").
 
 ## Profiler and code coverage — what the plan still assumes
 
-`PROFILER_COVERAGE_PLAN.md` is built up to its increment 8, plus increment 12:
-coverage stage 1 over MCP with its whole lifecycle, and the sampling walkers.
-No sampler, no counting probes and no timing runtime exist yet. Its
+`PROFILER_COVERAGE_PLAN.md` is built to its last increment (15), on both
+bitnesses, except for the time of x86 anonymous-method bodies. Its
 table "Assumptions to measure" is the full list, each with the increment that
 settles it. The numbers of each finished increment are in the plan under
 "Verified in increment N", and the format facts in `TD32_FORMAT_NOTES.md` and
