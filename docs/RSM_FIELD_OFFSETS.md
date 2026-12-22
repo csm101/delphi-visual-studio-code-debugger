@@ -136,7 +136,7 @@ caller's storage rather than the value.
 | 2+LEN+1     | u1    | Reserved     | `0x00`                                 |
 | 2+LEN+2     | u1    | FormatFlag   | `0x01` (parser filters out `0x00`)     |
 | 2+LEN+3     | u1    | ?            | Unknown                                |
-| 2+LEN+4     | u1/u2 | TypeId       | VLE: bit 0 clear = 1 byte, set = 2 bytes (LE) |
+| 2+LEN+4     | VLE   | TypeId       | position in the program unit's `$66` import list, from 1 |
 | 2+LEN+5/6   | i1    | RbpOffset    | follows the TypeId, so the record is 6 or 7 bytes past the name |
 
 Total: `2 + LEN + 6` for the narrow form, `2 + LEN + 7` for the wide one.
@@ -156,21 +156,12 @@ The variable width was measured directly (hexdump of `TestTarget.rsm` at
 The `RbpOffset` bytes (`E0 F0 D8 D0`, i.e. -32/-16/-40/-48) land correctly in
 both forms, which independently confirms the widening.
 
-**Narrow TypeId resolves; wide TypeId does not.** `Res`/`X` carry `$0006`,
-which is `Idx = TypeId div 2 - 1` = 2 = `Integer` in the user-type table, and
-that is right. `TheWidget: TWidget` carries `$0401` = 1025, but that table
-holds 246 entries (highest valid TypeId `$01EC`): `shr 1` gives index 255
-(past the end) and `shr 2` gives index 127, which is `PVariant`. `TWidget` is
-absent from the table entirely — its module type id is `$62C9` — and it is
-also absent from the unit's `$66` import list. Win32 shows the same shape with
-different values (`$03ED`/`$03F1`), so it is not a 64-bit quirk.
-
-Whatever space the wide ids address has not been identified. Until it is,
-`CollectMainBlockLocals` deliberately leaves `TypeHint` empty for the wide
-form: resolving it against the user-type table yielded a confidently wrong
-name (`EPrivilege` on Win32, `RunClosureParamSampler$2$Intf` on Win64). The
-value still renders from the runtime VMT, so class-typed main-block locals
-display as `$28CB370 (TWidget)` rather than carrying a false declared type.
+**The TypeId is a position in the program unit's `$66` import list**, 1-based, in
+the ordinary VLE (as many further bytes as the first byte has trailing 1 bits, the
+value in the bits above them): `06` = 3 = `Integer`, `01 04` = 256 = `TWidget`,
+`05 04` = 257 = `TStuff`. Resolved 2026-12-22. It had looked unresolvable because the
+walk of that list ended early, at a name that is no identifier (`@InitExe`), so
+the list seemed to have no such entry.
 
 ## Named constant (tag 0x25)
 
@@ -239,21 +230,20 @@ Total: variable. Full sub-structure not decoded.
 
 Total: variable. One module record per compilation unit near the end of the RSM.
 
-## Global variable, standard payload (`63 20` + `66`)
+## Global variable, standard payload (`20` or `27`, + `66` or `E6`)
+
+Often preceded by the category tag `0x63`.
 
 | Offset      | Size  | Field        | Notes                                  |
 |-------------|-------|--------------|----------------------------------------|
-| 0           | u1    | CategoryTag  | `0x63`                                 |
-| 1           | u1    | SubTag       | `0x20`                                 |
-| 2           | u1    | NameLen      | `LEN`                                  |
-| 3           | LEN   | Name         | ANSI(LEN)                              |
-| 3+LEN       | u1    | TypeTag      | `0x66`                                 |
-| 3+LEN+1     | u1    | Reserved     | `0x00`                                 |
-| 3+LEN+2     | u1    | Reserved     | `0x00`                                 |
-| 3+LEN+3     | u1    | TypeId       |                                        |
-| 3+LEN+4     | 3     | Payload      | Opaque RVA encoding; not parsed (RVA from `.map`) |
-
-Total: `3 + LEN + 7` bytes.
+| 0           | u1    | Tag          | `0x20`; `0x27` with an initial value   |
+| 1           | u1    | NameLen      | `LEN`                                  |
+| 2           | LEN   | Name         | ANSI(LEN)                              |
+| 2+LEN       | u1    | Flags        | `0x66`, or `0xE6` when a hash follows  |
+| 2+LEN+1     | 2     | Reserved     | `00 00`                                |
+| 2+LEN+3     | 0/4   | Hash         | only with bit `0x80` of Flags          |
+| +0          | VLE   | TypeId       | of the declaring unit                  |
+| +T          | VLE   | Address      | dcc64: RVA; dcc32: RVA + image base    |
 
 ## Global variable, runtime variant (`63 20` + `0xC6`)
 
@@ -279,6 +269,7 @@ heuristic for what follows. Effectively the rest of the record is lost.
 | 2            | LEN   | Name         | ANSI(LEN); may carry `{Unit}` prefix        |
 | 2+LEN        | u1    | Flags        | `$20` simple, `$40` generic, `$60` meta, ...|
 | 2+LEN+1      | u2    | Reserved     | `00 00` (or `00 08` for some generics)      |
+| 2+LEN+3      | 0/4   | Hash         | only with bit `0x80` of Flags; what follows moves by 4 |
 | 2+LEN+3      | u2    | TypeId       | Canonical 16-bit type identifier, LE        |
 | 2+LEN+5      | ...   | Trailer      | Variant; see below                          |
 
@@ -331,17 +322,16 @@ walk backward from the terminating `$FF` to the first `$08` to find it.
 | 2+LEN      | u1   | Flags         | `$00` typical                               |
 | 2+LEN+1    | u1   | Visibility    | Same encoding as fields                     |
 | 2+LEN+2    | u1   | Reserved      | `$00` typical (`$22` observed for some sigs)|
-| 2+LEN+3    | u1   | Marker        | `$E2`                                       |
-| 2+LEN+4    | u2   | BodyHash16    | 16-bit hash (LE); property getter binding   |
-| 2+LEN+6    | u1   | `$01`         |                                             |
-| 2+LEN+7    | u1   | `$8C` / `$9C` | Does **not** encode return-class            |
-| 2+LEN+8    | 2    | `9C 01`       | Sequence marker                             |
-| 2+LEN+10   | u2   | PerRecHash16  | Per-record sequence index (LE)              |
+| 2+LEN+3    | VLE  | VMT slot      | 2 x slot of a virtual method; `$E2` (dcc64) or `$E8` (dcc32) = not virtual |
+| +0         | VLE  | BodyHash      | property getter binding                     |
+| +0         | u1   | `$01`         |                                             |
+| +1         | VLE  | Method flags  | bit 3 = no parameters, bit 1 = function     |
+| +0         | 2    | `9C 01`       | Sequence marker                             |
+| +2         | u2   | PerRecHash16  | Per-record sequence index (LE)              |
 | ...        | ...  | Opaque tail   | `08 <classHash> FF`                         |
 
-The method's return type is **not** decoded from these bytes; the
-heuristic in `ExprEval.ApplyMethodCall` falls back on guessing.
-`KNOWN_UNKNOWNS.md` tracks this gap.
+The return type is not in the record: it is the type of the `Result` local of the
+method's own procedure record.
 
 ## Class constructor record (tag 0x2F)
 

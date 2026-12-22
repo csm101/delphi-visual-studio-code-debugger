@@ -163,6 +163,7 @@ type
     RsmFile:     string;
     SourceRoot:  string;
     Args:        string;
+    Cwd:         string;
     Extra:       TArray<string>;
     ProcessId:   Cardinal;
     ProcessName: string;
@@ -269,6 +270,7 @@ begin
     F.Prog       := ResolveVars(Cfg.GetValue<string>('program', ''), WS);
     F.MapFile    := ResolveVars(Cfg.GetValue<string>('mapFile', ''), WS);
     F.RsmFile    := ResolveVars(Cfg.GetValue<string>('rsmFile', ''), WS);
+    F.Cwd        := ResolveVars(Cfg.GetValue<string>('cwd', ''), WS);
     F.SourceRoot := ResolveVars(Cfg.GetValue<string>('sourceRoot', ''), WS);
 
     var ArgsV := Cfg.GetValue('args');
@@ -308,6 +310,7 @@ begin
     Exit;
   Opts.ExePath          := F.Prog;
   Opts.Args             := F.Args;
+  Opts.WorkingDir       := F.Cwd;
   Opts.MapPath          := F.MapFile;
   Opts.RsmPath          := F.RsmFile;
   Opts.SourceRoot       := F.SourceRoot;

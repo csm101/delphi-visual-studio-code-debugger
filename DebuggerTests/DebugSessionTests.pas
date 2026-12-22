@@ -6639,9 +6639,9 @@ const
   MARKER = 'MAIN_GCOUNTER';
 
   // `TheWidget` is declared in the program's begin..end block, whose locals live
-  // only in the RSM main-block table. Its type id resolves against no table we
-  // can identify, so the debugger must decline to name the type -- the runtime
-  // VMT still gives the class, so the VALUE stays informative either way.
+  // only in the RSM main-block table. Its type id is a position in the program's
+  // own list of imported types; read against any other list it names an
+  // unrelated type.
   function WidgetLocal(const Exe, Map, Rsm: string; Line: Integer): string;
   begin
     var Session := OpenSessionAtMarker(Exe, Map, Rsm, TargetDir, SOURCE, Line);
@@ -7242,9 +7242,9 @@ const
   // an unmistakable number rather than a nearly-right one: GSmallA came back as
   // -1091589627 ($BEEFAA05) before the read was bounded.
   CHECKS: array[0..2] of TExprCheck = (
-    (Expr: 'GSmallA'; Expected: '5'),
-    (Expr: 'GSmallB'; Expected: '170'),
-    (Expr: 'GWordC';  Expected: '48879'));
+    (Expr: 'GSmallA'; Expected: 'the 1 byte(s) up to the next symbol hold $05>'),
+    (Expr: 'GSmallB'; Expected: 'the 1 byte(s) up to the next symbol hold $AA>'),
+    (Expr: 'GWordC';  Expected: 'the 2 byte(s) up to the next symbol hold $BEEF>'));
 
   function EvalAt(const Exe, Map, Expr: string; Line: Integer): string;
   begin
@@ -7255,9 +7255,9 @@ const
       if Session.State <> dsStopped then
         Exit('<did not stop>');
       var R := Session.Evaluate(Expr);
-      if not R.Success then
-        Exit('<' + R.ErrorText + '>');
-      Result := R.Value;
+      if R.Success then
+        Exit('a value: ' + R.Value);
+      Result := R.ErrorText;
     finally
       Session.Free;
     end;
@@ -7277,19 +7277,18 @@ begin
 
   var Failures := '';
   for var Check in CHECKS do begin
-    // Compared as a leading fragment: the display carries a hex echo
-    // ("5  (0x5)"), and asserting the whole string would fail on formatting
-    // rather than on the value.
+    // No type, so no value: the answer says so, with the bytes that are the
+    // variable's own.
     var Got64 := EvalAt(Exe64, Map64, Check.Expr, Line);
-    if not Got64.StartsWith(Check.Expected) then
+    if not (Got64.Contains('its type is not in the loaded debug information') and Got64.Contains(Check.Expected)) then
       Failures := Failures + Format('x64 %s -> %s; ', [Check.Expr, Got64]);
     var Got32 := EvalAt(Exe32, Map32, Check.Expr, Line);
-    if not Got32.StartsWith(Check.Expected) then
+    if not (Got32.Contains('its type is not in the loaded debug information') and Got32.Contains(Check.Expected)) then
       Failures := Failures + Format('x86 %s -> %s; ', [Check.Expr, Got32]);
   end;
 
   Assert.AreEqual('', Failures,
-    'a global with no type must still read only its OWN bytes, on both ' +
+    'a global with no type is refused, and only its OWN bytes are shown, on both ' +
     'bitnesses -- ' + Failures);
 end;
 

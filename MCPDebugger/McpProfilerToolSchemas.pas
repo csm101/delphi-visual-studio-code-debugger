@@ -83,6 +83,7 @@ begin
      Prop('configFile', 'string', 'A VS Code launch.json / .code-workspace instead of program; configName ' +
        'picks the entry.'),
      Prop('args', 'string', 'Command line arguments.'),
+     Prop('cwd', 'string', 'Working directory of the program, as in launch_debuggee.'),
      Prop('sourceRoot', 'string', 'The project''s source folder: the default scope.'),
      ArrayProp('include', AS_IN_START, ItemsOfType('string')),
      ArrayProp('exclude', AS_IN_START, ItemsOfType('string')),

@@ -4737,9 +4737,22 @@ Three modes plus a none state:
   **"No line" is not taken for an answer while the line may be on its way**: see
   "A step into a module whose symbols are on their way" below.
 
-  **An interface call is stepped over.** It goes through an adjustor stub that
-  has no line of its own, which pivots like any sourceless code
-  (`KNOWN_UNKNOWNS.md`, "A step into an interface call steps over it").
+  **An interface call is stepped through its adjustor stub.** An interface
+  method table points at stubs that correct `Self` from the interface to the
+  object and go on to the method. They have no line, so the step used to pivot
+  and step over the method. `GoesThroughInterfaceStub` keeps single-stepping in
+  one until it is left; what comes next is judged like any landing, so a method
+  without source still ends on the next line. Recognition is in two parts:
+  - *The code* (`InterfaceStubs.pas`, `DecodeInterfaceStub`): every shape dcc64
+    and dcc32 emit, and nothing else. `Self` is in `rcx`, in `eax` (register
+    convention) or at `[esp+4]` (the others); the offset is one byte or four; the
+    method is reached by a direct jump, through the VMT (virtual) or through the
+    RTL's lookup (dynamic), whose own code is passed over as part of the stub.
+  - *The caller's intention* (`MethodTableHolds`): the reference in that
+    register or slot must point at a method table that holds the address the call
+    went to. Code that merely starts like a stub fails this.
+
+  Tests: `InterfaceStepTests.pas`.
 
   **Entry-preamble skip.** A callee's ENTRY address already maps to a source
   line, so the "new source line" test is satisfied by the callee's very first
@@ -7367,13 +7380,14 @@ branch is only reached once the resolver has established the symbol is a
 function entry and that no data candidate exists. Asserted by
 `ProcedureName_ReportsItsAddressNotItsCodeOnBothBitnesses`.
 
-#### A typeless global reads only its own bytes
+#### A typeless global: refused, with only its own bytes
 
 Step 5 can also resolve an address with no TYPE, which is what a release build
-gives — a detailed MAP and no embedded debug info. With no type there is no
-width, and the fallback read a full pointer's worth, folding the following
-globals into the value: on the `MapOnlyGlobals` fixture a `Byte` holding 5 read
-back as -1091589627 on both bitnesses.
+gives: a detailed MAP and no embedded debug info. Such a global is refused ("No
+type, no value" below), and the message gives the bytes at the address. With no
+type there is no width, and the first version read a full pointer's worth,
+folding the following globals into it: on the `MapOnlyGlobals` fixture a `Byte`
+holding 5 read back as -1091589627 on both bitnesses.
 
 The read is bounded by the distance to the next symbol (`ISymbolExtentProvider`,
 answered by the MAP). That is a fact rather than an estimate — two symbols
@@ -7463,6 +7477,66 @@ and a newly-loadable symbol is retried. Net: repeated unresolved watches
 drop from ~6.2 s to ~0.03 s; per-step wall on the SampleApp repro from ~13 s
 to ~0.7 s (the residual is the genuine work of the *resolving* watch plus
 the locals readout, not lookup).
+
+### Names qualified with a unit (`TExprEvaluator.TryUnitQualified`)
+
+`logon.VersieSamengesteld`, `Vcl.Forms.Application`. The longest dotted prefix
+that names a unit is the unit, whatever follows the variable is left to the
+suffixes. The scoping is Delphi's: a local, or a member of `Self`, with the name
+of the unit hides it.
+
+TD32 lists unit variables without their unit, so the attribution comes from
+(`IUnitGlobalProvider`, `TUnitGlobal`): the MAP publics, which carry the full
+unit name, dots included; and the TD32 link names, for a package without a MAP
+(`_ZN3Vcl5Forms11ApplicationE`, `@Vcl@Forms@Application`). Two units that
+declare the same name are therefore told apart. A unit that is known and has no
+such variable is refused (`... has no variable X of unit Y`), never answered with
+another unit's.
+
+### Members are looked up by class level (`InstanceMembers.pas`)
+
+`TInstanceMembers` holds the declared members of an object level by level, from
+its run-time class to `TObject`. A lookup starts at the class the expression is
+in (the declared type, or the class of the method the code is stopped in) and
+goes to the ancestors, so the most derived declaration visible from there wins:
+in `TFrmBase = class(TForm)` with its own `FTag`, `FTag` is that one, and
+`TComponent(Self).FTag`, or `FTag` in a method of `TComponent`, is the
+ancestor's. Methods and properties follow the same order; a virtual method is
+then dispatched on the object. Expansion lists every declaration, each with its
+own value, and an assignment writes the field the lookup found.
+
+The levels are filled from TD32, the `.rsm`, and RTTI, which also corrects the
+first two: the `.rsm` ties a member to its class with a 16-bit hash, which
+collides, and a field whose offset RTTI gives to another name is dropped.
+
+**The default property and the index.** `X[I]` on an object reads the default
+array property of the nearest class that has one. `Obj.P[I]` is an indexed
+property's argument when `P` is one, and otherwise an index on the VALUE of
+`P`. The members of a generic instantiation are found by the addresses of its
+methods in the VMT (`IGenericClassProvider`), since RTTI, TD32 and the MAP each
+spell its name differently.
+
+**An x86 getter's result is 32 bits.** `edx` is part of it only for a 64-bit
+type; read as `EDX:EAX`, an object reference carried garbage in its upper half.
+
+### No type, no value
+
+A value whose type cannot be established is refused, in watches, locals, frame
+arguments and expansion alike: `its type is not in the loaded debug information`,
+or `its type is not known yet, the symbols are still loading` while a reader is
+still at work (`TDebugInfoSet.WhyTypeIsUnknown`). It used to be read as an
+object pointer, and the class found at that address was named. Only a variable
+declared as a class or as an untyped pointer is looked at that way now. A cast
+(`TFoo(X)`) and `@X` still work on such a name, since they supply what is missing.
+
+A class symbol is not a routine. The MAP names the VMT and the start of the class
+data, both in the code section, so `TFoo(X)` with a class the debug information
+does not describe used to CALL those bytes. A cast to the object's own class or an
+ancestor is now decided by RTTI, any other use is refused
+(`<X is a class, not a procedure>`).
+
+`TDebugInfoSet.TypesWithheldForTests` makes type resolution fail on purpose, for
+the tests.
 
 ## setVariable
 

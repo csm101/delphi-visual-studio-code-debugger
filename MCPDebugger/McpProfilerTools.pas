@@ -164,7 +164,7 @@ const
   DEFAULT_EDGE_ROWS    = 30;
   DEFAULT_TIMING_ROWS  = 30;
   // What profile_run takes beside the fields of the collection.
-  RUN_ARGUMENTS: array[0..19] of string = ('program', 'args', 'mapFile', 'rsmFile', 'sourceRoot',
+  RUN_ARGUMENTS: array[0..20] of string = ('program', 'args', 'cwd', 'mapFile', 'rsmFile', 'sourceRoot',
     'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
     'delphiExceptionClasses', 'exceptionRules', 'exceptionRulesFile', 'stepIsolation', 'stepIsolationReleaseMs',
     'holdThreadsAtBreakpoints', 'waitSeconds', 'durationSeconds');

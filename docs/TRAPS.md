@@ -267,6 +267,12 @@ absurdly.
   resets before it cares about the outcome. Production code must never call
   `ZydisResetForTests`.
 
+- **A change to what the `.rsm` parser finds needs a new sidecar magic**
+  (`RsmFileReader.pas`, `'RSIx'`). The `.rsm.idx` beside a program is otherwise read as
+  it was: a corrected parser gives the old answer on every program that has been
+  opened before, and the right one on a fresh build, which looks like a defect of
+  the program.
+
 ## Proving a fix
 
 - **Run negative controls, do not assume them.** Revert the fix and confirm the new
@@ -280,6 +286,11 @@ absurdly.
   command gets drained by the very next load event anyway. Disable every
   call site that could plausibly contribute before trusting a "still green"
   result as proof the mechanism is unnecessary.
+- **Run the program of the report again before calling a defect fixed.** The form
+  whose `FTag` hides `TComponent`'s still read the ancestor's after the fix passed
+  on a class of the fixture: a form has published fields, the fixture's class had
+  none, and the RTTI reader misread exactly those tables. Then give the fixture
+  what it lacked.
 - **Check every defect on BOTH bitnesses.** That is what separates "Win32
   regression" from "always been wrong".
 - **A test that a computed range is EXACT must not ask the code under test
@@ -1552,9 +1563,6 @@ absurdly.
   used for mutation and `.Delete(idx)`, and every per-step one-shot delete shifts
   indices. Any O(1) lookup must key on identity, not position — not worth the risk
   below ~100 breakpoints.
-- **Three decodings of the wide main-block TypeId have been tried and refuted.** Do
-  not guess a fourth; the two undumped candidate tables are logged in
-  `KNOWN_UNKNOWNS.md`.
 - The prefetcher 30 s-timeout investigation ruled out: the dispatch thread waiting
   for the worker, per-module repost churn, locals re-parse storms, and publishing
   while the debuggee runs. Nothing was ever OBSERVED; the undone step is

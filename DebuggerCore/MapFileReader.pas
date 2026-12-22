@@ -51,7 +51,8 @@ type
   TMapFile = class(TInterfacedObject,
     ISourceLineProvider, IFunctionNameProvider, IBackgroundIndexProvider,
     IThreadLocalNameProvider, ISymbolExtentProvider, ISourceFileListProvider,
-    ILineRecordProvider, IRoutineRangeProvider, IBackgroundIndexFailureProvider)
+    ILineRecordProvider, IRoutineRangeProvider, IBackgroundIndexFailureProvider,
+    IUnitGlobalProvider)
   private
     // Memory-mapped file
     FFileHandle:     THandle;
@@ -116,6 +117,13 @@ type
     // (`Vcl.Forms.Application` data vs `...TppFilePathVariables.Application`
     // code). Without this the value comes back as raw code bytes shown as int.
     FPubDataTailLowerToRva: TDictionary<string, UInt64>;
+    // Every unit's variable of a name (lower case), under its full name: the
+    // names of FRvaToPubName have lost their first component. Written by the
+    // index thread, read once FPubsReady.
+    FDataPublicsByTail: TDictionary<string, TArray<TUnitGlobal>>;
+    // The units of those variables, lower case: one that only declares
+    // variables may have no code.
+    FUnitsWithData:     TDictionary<string, Boolean>;
     // Publics indexed by their last TWO dotted segments (`Class.Method`). The
     // MAP qualifies methods with the unit but WITHOUT the dotted namespace
     // (`Forms.TApplication.GetMainFormHandle`, not `Vcl.Forms.TApplication...`),
@@ -174,6 +182,7 @@ type
     procedure ReadUnitCodeRanges;
     function  TryParseCodeRangeRow(const Row: string; out Range: TUnitCodeRange): Boolean;
     function  NearestRecordIsInSameUnit(RecordRva, Rva: UInt64): Boolean;
+    procedure   NoteDataPublic(const FullName: string; Rva: UInt64);
     procedure ParsePublicsAt(DataOffset: Int64);
     procedure EnsureUnitByKey(const UnitKey: string);
     procedure EnsureUnitForRva(Rva: UInt64);
@@ -218,6 +227,8 @@ type
     function    RvaToFunctionName(Rva: UInt64; out Name: string): Boolean;
     function    RvaToFunctionStart(Rva: UInt64; out FuncRva: UInt64): Boolean;
     function    NameToRva(const Name: string; out Rva: UInt64): Boolean;
+    function    GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+    function    HasUnit(const UnitName: string): Boolean;
     // IThreadLocalNameProvider
     function    NameIsThreadLocal(const Name: string): Boolean;
     // ISymbolExtentProvider
@@ -484,6 +495,8 @@ begin
   FPubNameLowerToRva := TDictionary<string, UInt64>.Create;
   FPubTailLowerToRva := TDictionary<string, UInt64>.Create;
   FPubDataTailLowerToRva := TDictionary<string, UInt64>.Create;
+  FDataPublicsByTail := TDictionary<string, TArray<TUnitGlobal>>.Create;
+  FUnitsWithData     := TDictionary<string, Boolean>.Create;
   FPubClassMethodLowerToRva := TDictionary<string, UInt64>.Create;
   FDataSegments      := TDictionary<Integer, Boolean>.Create;
   FTlsSegments       := TDictionary<Integer, Boolean>.Create;
@@ -511,6 +524,8 @@ begin
   FPubNameLowerToRva.Free;
   FPubTailLowerToRva.Free;
   FPubDataTailLowerToRva.Free;
+  FDataPublicsByTail.Free;
+  FUnitsWithData.Free;
   FPubClassMethodLowerToRva.Free;
   FDataSegments.Free;
   FTlsSegments.Free;
@@ -1351,6 +1366,27 @@ end;
 {  Publics section                                                             }
 { --------------------------------------------------------------------------- }
 
+procedure TMapFile.NoteDataPublic(const FullName: string; Rva: UInt64);
+begin
+  var NameAt := FullName.LastIndexOf('.');
+  if NameAt <= 0 then
+    Exit;
+  var Global := Default(TUnitGlobal);
+  Global.UnitName := FullName.Substring(0, NameAt);
+  Global.Name     := FullName.Substring(NameAt + 1);
+  Global.RVA      := Rva;
+  FUnitsWithData.AddOrSetValue(Global.UnitName.ToLower, True);
+  var Key := Global.Name.ToLower;
+  var Known: TArray<TUnitGlobal>;
+  if not FDataPublicsByTail.TryGetValue(Key, Known) then
+    Known := nil;
+  // The MAP lists every public twice, by name and by value.
+  for var Other in Known do
+    if Other.RVA = Rva then
+      Exit;
+  FDataPublicsByTail.AddOrSetValue(Key, Known + [Global]);
+end;
+
 procedure TMapFile.ParsePublicsAt(DataOffset: Int64);
 type
   TPubRecord = record
@@ -1456,6 +1492,8 @@ begin
           FRvaToPubName.Add(Rec.Rva, Rec.Stripped);
         if Rec.IsData and not FDataRvas.ContainsKey(Rec.Rva) then
           FDataRvas.Add(Rec.Rva, True);
+        if Rec.IsData then
+          NoteDataPublic(Rec.Full, Rec.Rva);
         var Parent: string;
         if UnitInnerToParent.TryGetValue(LowerCase(Rec.Full), Parent) and
            not FRvaToParent.ContainsKey(Rec.Rva) then begin
@@ -2250,10 +2288,32 @@ end;
 // pair. `Forms.TApplication.GetMainFormHandle` -> `tapplication.getmainformhandle`.
 // A name with fewer than two dots returns its whole (lowercased) self.
 function MapLastTwoSegments(const S: string): string;
+
+  // The last dot before Limit that separates two names. Those inside a type
+  // argument (`TList<Unit1.TItem>`) or a unit in braces do not: split there, the
+  // GetItem of a TList and of a TObjectList of the same item had one key.
+  function SeparatorBefore(Limit: Integer): Integer;
+  begin
+    var Depth := 0;
+    for var I := Limit - 1 downto 0 do
+      case S.Chars[I] of
+        '>', '}': Inc(Depth);
+        '<', '{': Dec(Depth);
+        '.':
+          if Depth = 0 then
+            Exit(I);
+      end;
+    Result := -1;
+  end;
+
 begin
-  var P1 := S.LastIndexOf('.');
-  if P1 < 0 then Exit(S.ToLower);
-  var P2 := S.LastIndexOf('.', P1 - 1);
+  var P1 := SeparatorBefore(S.Length);
+  if P1 < 0 then
+    Exit(S.ToLower);
+  var P2 := SeparatorBefore(P1);
+  var UnitEnd := S.IndexOf('}', P2 + 1);
+  if (UnitEnd >= 0) and (UnitEnd < P1) then
+    P2 := UnitEnd;
   Result := S.Substring(P2 + 1).ToLower; // P2 = -1 -> Substring(0) = whole
 end;
 
@@ -2406,6 +2466,32 @@ begin
     FLock.Release;
   end;
   Result := False;
+end;
+
+function TMapFile.GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+begin
+  Result := nil;
+  WaitForPubs;
+  FLock.Acquire;
+  try
+    if FPubsReady and FDataPublicsByTail.TryGetValue(Name.ToLower, Result) then
+      Exit;
+    Result := nil;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TMapFile.HasUnit(const UnitName: string): Boolean;
+begin
+  FLock.Acquire;
+  try
+    var UnitIndex: Integer;
+    Result := TArray.BinarySearch<string>(FUnitsWithCode, UpperCase(UnitName), UnitIndex) or
+      (FPubsReady and FUnitsWithData.ContainsKey(UnitName.ToLower));
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TMapFile.FirstUserRva: UInt64;

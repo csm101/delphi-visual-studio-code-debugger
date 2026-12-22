@@ -17,7 +17,7 @@ uses
   System.SysUtils, System.Classes, System.Generics.Collections, System.Variants,
   System.Math, Winapi.Windows,
   DebugSessionTypes, DebugTarget, DebugInfoTypes, DebugInfoSet,
-  TD32FileReader, DelphiRtti, DelphiValueReaders, ExprEval, SafeCallPolicy;
+  TD32FileReader, DelphiRtti, DelphiValueReaders, ExprEval, SafeCallPolicy, InstanceMembers;
 
 const
   // How long ONE property group may spend, in total, on getters the safelist
@@ -114,6 +114,11 @@ type
     // `[4, 5, 6]` and EVALUATING it showed a bare address. One conversion, so
     // they cannot disagree again.
     function  FormatExprValue(const E: TExprValue): string;
+    /// <summary>Renders an evaluated value.</summary>
+    /// <param name="E">The value.</param>
+    /// <param name="Text">Its text, or the reason there is none.</param>
+    /// <returns>False when no debug information says what its type is.</returns>
+    function  TryFormatExprValue(const E: TExprValue; out Text: string): Boolean;
   private
     // Element type for any spelling of a dynamic array (`^E`, `TArray<E>`,
     // `array of E`), so all of them reach the array expansion.
@@ -122,9 +127,9 @@ type
     function  TryClassifyChild(const TypeName, EvalName: string;
                 FieldAddr, PtrVal: UInt64; out Exp: TSessionExpansion): Boolean;
     function  FormatMemberValue(const TypeName: string; TypeKind: Byte;
-                FieldAddr: UInt64): string;
+                FieldAddr: UInt64; TypeInfoAddr: UInt64 = 0): string;
     function  MemberFieldToSession(const Exp: TSessionExpansion;
-                const M: TClassMember;
+                const Members: TArray<TClassMember>; Index: Integer;
                 const ParentRttiFields: TArray<TRttiFieldInfo>): TSessionVariable;
     // Build an expansion for an RTTI field (class/record/dyn-array) from its own
     // TypeInfo. Mirrors the DAP FieldDrillDownRef same-offset rescue: used to
@@ -133,6 +138,15 @@ type
                 out Exp: TSessionExpansion): Boolean;
     // Expand an exRecordRtti / exDynArrayRtti node purely through runtime RTTI.
     function  ExpandRttiTyped(const Exp: TSessionExpansion): TArray<TSessionVariable>;
+    // The members an expansion lists: for a live object those of each of its
+    // classes, kept on the class that declares them.
+    function  GetNodeMembers(const Exp: TSessionExpansion; out Members: TArray<TClassMember>): Boolean;
+    // `Obj.Name`, or `TBase(Obj).Name` where the bare form could denote another
+    // member of the object. '' when no expression names it.
+    function  MemberExpression(const Exp: TSessionExpansion; const Name, DeclClass: string;
+                HasNamesake: Boolean): string;
+    // `Name`, or `TBase.Name` for a field that a more derived one hides.
+    function  FieldRowName(const Members: TArray<TClassMember>; Index: Integer): string;
     function  BuildGroupNodes(const Exp: TSessionExpansion;
                 const Members: TArray<TClassMember>): TArray<TSessionVariable>;
     function  IsEventHandlerProp(const P: TClassMember): Boolean;
@@ -289,6 +303,63 @@ begin
     Exit(True);
 end;
 
+function TVariableExpander.GetNodeMembers(const Exp: TSessionExpansion; out Members: TArray<TClassMember>): Boolean;
+begin
+  if Exp.IsRecord or (Rtti = nil) or (Debugger = nil) or not Rtti.IsClassInstance(Exp.BaseAddr) then
+    Exit(GetDisplayMembers(Exp.TypeName, Members));
+  var ByClass := TInstanceMembers.Create(Rtti, DebugInfo,
+    function(const ClassName: string; out Found: TArray<TClassMember>; InstanceSize: Integer): Boolean
+    begin
+      Result := GetDisplayMembers(ClassName, Found, InstanceSize);
+    end,
+    Exp.BaseAddr, Debugger.ImageBase);
+  try
+    Members := ByClass.AllDeclared;
+  finally
+    ByClass.Free;
+  end;
+  Result := Members <> nil;
+end;
+
+// A redeclaration that only changes a property's visibility: it names neither an
+// accessor nor a type, and is the same property as the one it repeats.
+function IsBareProperty(const M: TClassMember): Boolean;
+begin
+  Result := (M.Kind = cmkProperty) and (M.TypeName = '') and (M.GetterName = '') and
+            (M.GetterHash = 0) and (M.FieldOffset = 0);
+end;
+
+function HasNamesake(const Members: TArray<TClassMember>; Index: Integer): Boolean;
+begin
+  for var I := 0 to High(Members) do
+    if (I <> Index) and SameText(Members[I].Name, Members[Index].Name) and not IsBareProperty(Members[I]) then
+      Exit(True);
+  Result := False;
+end;
+
+function TVariableExpander.FieldRowName(const Members: TArray<TClassMember>; Index: Integer): string;
+begin
+  Result := Members[Index].Name;
+  if Members[Index].DeclClass = '' then
+    Exit;
+  // The list goes from the root class down.
+  for var I := Index + 1 to High(Members) do
+    if (Members[I].Kind = cmkField) and SameText(Members[I].Name, Members[Index].Name) then
+      Exit(Members[Index].DeclClass + '.' + Members[Index].Name);
+end;
+
+function TVariableExpander.MemberExpression(const Exp: TSessionExpansion; const Name, DeclClass: string;
+  HasNamesake: Boolean): string;
+begin
+  if Exp.EvaluateName = '' then
+    Exit('');
+  if Exp.IsRecord or not HasNamesake then
+    Exit(Exp.EvaluateName + '.' + Name);
+  if not IsValidIdent(DeclClass) then
+    Exit('');   // `TList<Unit1.TItem>` has no spelling a cast accepts
+  Result := Format('%s(%s).%s', [DeclClass, Exp.EvaluateName, Name]);
+end;
+
 function TVariableExpander.HasMembers(const TypeName: string): Boolean;
 var
   Members: TArray<TClassMember>;
@@ -375,6 +446,11 @@ begin
 end;
 
 function TVariableExpander.FormatExprValue(const E: TExprValue): string;
+begin
+  TryFormatExprValue(E, Result);
+end;
+
+function TVariableExpander.TryFormatExprValue(const E: TExprValue; out Text: string): Boolean;
 var
   LV: TLocalValue;
 begin
@@ -391,11 +467,15 @@ begin
   // correct number in pointer style -- `0x5E` instead of `94`.
   if E.ValueKind = TK_DYNARRAY then
     LV.TypeKind := TK_DYNARRAY;
+  // The `^` of a var parameter's type is the reference already followed.
+  if E.DerefPtr and E.TypeHint.StartsWith('^') then
+    LV.TypeHint := E.TypeHint.Substring(1);
   LV.Address    := E.Address;
   LV.RawValue   := E.RawValue;
   LV.ValueValid := E.IsValid;
   LV.Kind       := lkLocal;
-  Result := Readers.FormatLocalValue(LV);
+  LV.TypeInfoAddr := E.TypeInfoAddr;
+  Result := Readers.TryFormatLocalValue(LV, Text);
 end;
 
 // Decides whether a member/field (declared TypeName, memory at FieldAddr, and the
@@ -454,9 +534,9 @@ begin
   if DebugInfo <> nil then
     K := DebugInfo.LookupTypeKind(TypeName);
 
-  var LooksLikeObject := (PtrVal >= 65536) and (Rtti <> nil) and Rtti.IsClassInstance(PtrVal);
-  if (K = TK_CLASS) or (K = TK_INTERFACE) or LooksLikeObject then begin
-    if not LooksLikeObject then
+  var IsObject := Readers.IsDeclaredObject(TypeName, K, PtrVal);
+  if (K = TK_CLASS) or (K = TK_INTERFACE) or IsObject then begin
+    if not IsObject then
       Exit;   // nil / unresolvable class reference -> leaf
     var ClsName := Rtti.GetInstanceClassName(PtrVal);
     if ClsName = '' then
@@ -494,7 +574,10 @@ begin
     EffVal := LV.DerefValue;
 
   // Class instance: mint an expansion on the object pointer.
-  if (Rtti <> nil) and LV.ValueValid and (EffVal >= 65536) and Rtti.IsClassInstance(EffVal) then begin
+  var DeclaredKind := LV.TypeKind;
+  if (DebugInfo <> nil) and (LV.TypeHint <> '') and (DebugInfo.LookupTypeKind(LV.TypeHint) <> 0) then
+    DeclaredKind := DebugInfo.LookupTypeKind(LV.TypeHint);
+  if LV.ValueValid and Readers.IsDeclaredObject(LV.TypeHint, DeclaredKind, EffVal) then begin
     var ClsName := Rtti.GetInstanceClassName(EffVal);
     if ClsName = '' then
       ClsName := LV.TypeHint;
@@ -573,7 +656,7 @@ end;
 // class -> 'nil' | '{Type @ 0xADDR}', record -> '{Type}', dyn-array ->
 // '(empty)' | 'Type[len]', everything else -> the scalar formatter.
 function TVariableExpander.FormatMemberValue(const TypeName: string; TypeKind: Byte;
-  FieldAddr: UInt64): string;
+  FieldAddr, TypeInfoAddr: UInt64): string;
 begin
   case TypeKind of
     TK_CLASS: begin
@@ -607,14 +690,19 @@ begin
         end;
       end;
     end;
-  else
-    Result := Readers.FormatLocalValue(SyntheticLocal('', TypeName, FieldAddr));
+  else begin
+    var Field := SyntheticLocal('', TypeName, FieldAddr);
+    Field.TypeInfoAddr := TypeInfoAddr;
+    Result := Readers.FormatLocalValue(Field);
+  end;
   end;
 end;
 
 function TVariableExpander.MemberFieldToSession(const Exp: TSessionExpansion;
-  const M: TClassMember; const ParentRttiFields: TArray<TRttiFieldInfo>): TSessionVariable;
+  const Members: TArray<TClassMember>; Index: Integer;
+  const ParentRttiFields: TArray<TRttiFieldInfo>): TSessionVariable;
 begin
+  var M := Members[Index];
   var FieldAddr := Exp.BaseAddr + UInt64(M.FieldOffset);
   // The member's OWN resolved kind wins over a lookup by type NAME. The name is
   // the ambiguous thing: TD32 flattens a dynamic-array member to `^T`, spelled
@@ -627,16 +715,15 @@ begin
     TypeKind := DebugInfo.LookupTypeKind(M.TypeName);
 
   Result := Default(TSessionVariable);
-  Result.Name     := M.Name;
-  Result.Value    := FormatMemberValue(M.TypeName, TypeKind, FieldAddr);
+  Result.Name     := FieldRowName(Members, Index);
+  Result.Value    := FormatMemberValue(M.TypeName, TypeKind, FieldAddr, M.TypeInfoAddr);
   Result.TypeName := M.TypeName;
   Result.Kind     := vkScalar;
   // A field lives at a real, directly-read address in the debuggee -- always
   // addressable, unlike a getter-backed property (ExpandPropertyGetter),
   // which never sets this.
   Result.Address  := FieldAddr;
-  if Exp.EvaluateName <> '' then
-    Result.EvaluateName := Exp.EvaluateName + '.' + M.Name;
+  Result.EvaluateName := MemberExpression(Exp, M.Name, M.DeclClass, HasNamesake(Members, Index));
 
   var PtrVal: UInt64 := 0;
   Debugger.ReadProcessMemoryAt(FieldAddr, @PtrVal, Debugger.TargetLayout.PointerSize);
@@ -752,7 +839,18 @@ begin
   for var F in Fields do begin
     var Child := Default(TSessionVariable);
     Child.Name     := F.Name;
-    Child.Value    := FormatMemberValue(F.TypeName, F.TypeKind, F.FieldAddr);
+    // Ancestors come first, so a namesake further on hides this one.
+    var IsHidden := False;
+    var IsRepeated := False;
+    if F.DeclClass <> '' then
+      for var I := 0 to High(Fields) do
+        if (I <> N) and SameText(Fields[I].Name, F.Name) then begin
+          IsRepeated := True;
+          IsHidden   := IsHidden or (I > N);
+        end;
+    if IsHidden then
+      Child.Name := F.DeclClass + '.' + F.Name;
+    Child.Value    := FormatMemberValue(F.TypeName, F.TypeKind, F.FieldAddr, F.TypeInfoAddr);
     Child.TypeName := F.TypeName;
     Child.Kind     := vkScalar;
     Child.Address  := F.FieldAddr;   // real field address, same as MemberFieldToSession
@@ -760,7 +858,7 @@ begin
       if F.Name.StartsWith('[') then
         Child.EvaluateName := Exp.EvaluateName + F.Name          // array element
       else
-        Child.EvaluateName := Exp.EvaluateName + '.' + F.Name;   // named field
+        Child.EvaluateName := MemberExpression(Exp, F.Name, F.DeclClass, IsRepeated);   // named field
     end;
     // Recurse via the field's OWN runtime TypeInfo (not TD32/RSM). This is the
     // only reliable source for generic instantiations (TList<T>.FItems,
@@ -827,12 +925,7 @@ var
   List: TList<TSessionVariable>;
 begin
   Result := nil;
-  // The object's real VMT size disambiguates a bare class name shared across
-  // units, so the right class's members are listed.
-  var PreferSize := 0;
-  if (Rtti <> nil) and (Exp.BaseAddr <> 0) and Rtti.IsClassInstance(Exp.BaseAddr) then
-    PreferSize := Rtti.GetInstanceSize(Exp.BaseAddr);
-  if not GetDisplayMembers(Exp.TypeName, Members, PreferSize) then
+  if not GetNodeMembers(Exp, Members) then
     Exit;
   // Top of a property-bearing type: split into properties / events / fields.
   if (not Exp.NoGroup) and ClassHasProperties(Members) then
@@ -845,11 +938,9 @@ begin
   // Flat field list (a plain record/class, or the 'fields' group node).
   List := TList<TSessionVariable>.Create;
   try
-    for var M in Members do begin
-      if M.Kind <> cmkField then
-        Continue;
-      List.Add(MemberFieldToSession(Exp, M, ParentRttiFields));
-    end;
+    for var I := 0 to High(Members) do
+      if Members[I].Kind = cmkField then
+        List.Add(MemberFieldToSession(Exp, Members, I, ParentRttiFields));
     Result := List.ToArray;
   finally
     List.Free;
@@ -889,26 +980,51 @@ end;
 function TVariableExpander.PropertyBackingFieldOffset(
   const Members: TArray<TClassMember>; const Prop: TClassMember;
   out Offset: Integer): Boolean;
+
+  // The property's own class first: an ancestor's private field may have the same
+  // name, and hashes are only unique within a class. Then the nearest ancestor's.
+  function TryFindField(const Accepts: TFunc<TClassMember, Boolean>; out FieldOffset: Integer): Boolean;
+  begin
+    Result := False;
+    for var I := High(Members) downto 0 do begin
+      if (Members[I].Kind <> cmkField) or not Accepts(Members[I]) then
+        Continue;
+      var IsOwn := SameText(Members[I].DeclClass, Prop.DeclClass);
+      if Result and not IsOwn then
+        Continue;
+      FieldOffset := Members[I].FieldOffset;
+      Result      := True;
+      if IsOwn then
+        Exit;
+    end;
+  end;
+
 begin
   Offset := 0;
-  if Prop.GetterName <> '' then Exit(False);
-  for var M in Members do
-    if (M.Kind = cmkField) and (Prop.GetterHash <> 0) and
-       (M.Hash = Prop.GetterHash) then begin
-      Offset := M.FieldOffset;
-      Exit(True);
-    end;
+  if Prop.GetterName <> '' then
+    Exit(False);
+  var GetterHash := Prop.GetterHash;
+  if (GetterHash <> 0) and TryFindField(
+    function(Field: TClassMember): Boolean
+    begin
+      Result := Field.Hash = GetterHash;
+    end, Offset) then
+    Exit(True);
   if Prop.FieldOffset > 0 then begin
     Offset := Prop.FieldOffset;
     Exit(True);
   end;
-  for var M in Members do
-    if (M.Kind = cmkField) and (M.FieldOffset > 0) and
-       SameText(M.Name, 'F' + Prop.Name) then begin
-      Offset := M.FieldOffset;
-      Exit(True);
-    end;
-  Result := False;
+  // Bound to something that is not a field: a getter method.
+  if GetterHash <> 0 then
+    for var M in Members do
+      if (M.Kind = cmkMethod) and (M.Hash = GetterHash) then
+        Exit(False);
+  var FieldName := 'F' + Prop.Name;
+  Result := TryFindField(
+    function(Field: TClassMember): Boolean
+    begin
+      Result := (Field.FieldOffset > 0) and SameText(Field.Name, FieldName);
+    end, Offset);
 end;
 
 // Enumerates the properties (exPropGroup) or event handlers (exEventGroup) of a
@@ -917,15 +1033,29 @@ function TVariableExpander.ExpandProperties(
   const Exp: TSessionExpansion): TArray<TSessionVariable>;
 var
   Members: TArray<TClassMember>;
+
+  function MostDerivedProperty(const Name: string): Integer;
+  begin
+    Result := -1;
+    for var I := High(Members) downto 0 do begin
+      if (Members[I].Kind <> cmkProperty) or not SameText(Members[I].Name, Name) then
+        Continue;
+      if not IsBareProperty(Members[I]) then
+        Exit(I);
+      if Result < 0 then
+        Result := I;
+    end;
+  end;
+
 begin
   Result := nil;
-  if not GetDisplayMembers(Exp.TypeName, Members) then
+  if not GetNodeMembers(Exp, Members) then
     Exit;
   var WantEvents := Exp.Kind = exEventGroup;
   var List := TList<TSessionVariable>.Create;
-  // Members span the whole ancestor chain, so a property re-published at several
-  // levels (Caption, AutoScroll, ...) appears more than once. Keep the first (most
-  // specific) and drop later duplicates so the group is not noisy (F7).
+  // Members span the whole ancestor chain, root class first, so a property
+  // declared again further down (Caption, AutoScroll, ...) appears more than once.
+  // One row each, for the most derived declaration that says how it is read (F7).
   var Seen := TDictionary<string, Boolean>.Create;
   // Every getter the safelist authorises below runs inside ONE window, because
   // what the user waits for is this group of rows, not any single getter in it.
@@ -936,15 +1066,16 @@ begin
   if HasAutoCalls then
     Debugger.BeginAutoCallWindow(AUTO_CALL_WINDOW_MS);
   try
-    for var P in Members do begin
-      if P.Kind <> cmkProperty then Continue;
-      if IsEventHandlerProp(P) <> WantEvents then Continue;
-      if Seen.ContainsKey(LowerCase(P.Name)) then Continue;
-      Seen.Add(LowerCase(P.Name), True);
+    for var First in Members do begin
+      if (First.Kind <> cmkProperty) or Seen.ContainsKey(LowerCase(First.Name)) then
+        Continue;
+      Seen.Add(LowerCase(First.Name), True);
+      var Index := MostDerivedProperty(First.Name);
+      var P := Members[Index];
+      if IsEventHandlerProp(P) <> WantEvents then
+        Continue;
 
-      var PropExpr := '';
-      if Exp.EvaluateName <> '' then
-        PropExpr := Exp.EvaluateName + '.' + P.Name;
+      var PropExpr := MemberExpression(Exp, P.Name, P.DeclClass, HasNamesake(Members, Index));
 
       var Child := Default(TSessionVariable);
       Child.Name         := P.Name;
@@ -1523,14 +1654,14 @@ begin
   FieldType := '';
   if not FByHandle.TryGetValue(Handle, Exp) then
     Exit;
-  if Exp.Kind <> exRsmMembers then
+  if not (Exp.Kind in [exRsmMembers, exClassRtti]) then
     Exit;   // only member expansions expose writable backing fields
-  if not GetDisplayMembers(Exp.TypeName, Members) then
+  if not GetNodeMembers(Exp, Members) then
     Exit;
-  for var M in Members do
-    if (M.Kind = cmkField) and SameText(M.Name, FieldName) then begin
-      FieldAddr := Exp.BaseAddr + UInt64(M.FieldOffset);
-      FieldType := M.TypeName;
+  for var I := 0 to High(Members) do
+    if (Members[I].Kind = cmkField) and SameText(FieldRowName(Members, I), FieldName) then begin
+      FieldAddr := Exp.BaseAddr + UInt64(Members[I].FieldOffset);
+      FieldType := Members[I].TypeName;
       Exit(True);
     end;
 end;

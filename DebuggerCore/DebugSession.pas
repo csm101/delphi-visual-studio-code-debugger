@@ -1276,6 +1276,12 @@ begin
     raise Exception.Create('A debug session is already active');
   if not FileExists(Opts.ExePath) then
     raise Exception.CreateFmt('Program not found: %s', [Opts.ExePath]);
+  var WorkingDir := '';
+  if Opts.WorkingDir <> '' then begin
+    WorkingDir := NativeFullPath(Opts.WorkingDir);
+    if not DirectoryExists(WorkingDir) then
+      raise Exception.CreateFmt('Working directory (cwd) not found: %s', [WorkingDir]);
+  end;
   // A collection that cannot be collected refuses the launch before anything
   // exists: a process started without the measurement it was started for
   // would have to be thrown away.
@@ -1323,7 +1329,7 @@ begin
     not Opts.StopAtEntry;
   var CaptureStdio := ReadPESubsystem(FExePath) = IMAGE_SUBSYSTEM_WINDOWS_CUI;
   try
-    FDebugger.Launch(CmdLine, Opts.StopAtEntry or FContinueAfterEntry, CaptureStdio);
+    FDebugger.Launch(CmdLine, WorkingDir, Opts.StopAtEntry or FContinueAfterEntry, CaptureStdio);
   except
     on E: Exception do begin
       FProfiler.LaunchFailed(E.Message);
@@ -4966,9 +4972,12 @@ begin
           Result := FSafePolicy.Resolve([MethodKey]) = svDeny;
         end;
     try
-      if Eval.Evaluate(Expr, Val) then
-        Display := FormatExprValue(Val)
-      else
+      if Eval.Evaluate(Expr, Val) then begin
+        if not FExpander.TryFormatExprValue(Val, Display) then begin
+          Val.IsValid  := False;
+          Val.TypeHint := Display;
+        end;
+      end else
         Display := Val.TypeHint;  // error message like '<X: not found>'
     finally
       Eval.Free;
@@ -5001,47 +5010,11 @@ begin
         end;
     end;
 
-    // Nil-class fallback for globals: a bare known global whose value is nil with
-    // no resolved TypeHint renders as `nil` rather than `0  (0x0)`.
-    if Val.IsValid and (Val.TypeHint = '') and (Val.RawValue = 0) and (FDebugInfo <> nil) then begin
-      var GSym: TGlobalSymbol;
-      if FDebugInfo.FindGlobal(Expr, GSym) then
-        Display := 'nil';
-    end;
-
-    // Runtime-VMT class-name derivation when the static TypeHint is empty (or an
-    // RTL alias for a slot that actually holds a class instance). Tries the direct
-    // pointer and one extra dereference (Win64 spills some on-clause `E: Exception`
-    // locals as pointer-to-pointer).
-    if Val.IsValid and (Val.RawValue >= 65536) and (FRtti <> nil) then begin
-      var Probe: UInt64 := Val.RawValue;
-      var IsInst := FRtti.IsClassInstance(Probe);
-      // The extra dereference reads a POINTER, so read one pointer. At eight
-      // bytes the high half is the neighbouring word on a 32-bit target, which
-      // makes the probe fail there every time -- so this recovery has simply
-      // never worked on x86.
-      Probe := 0;
-      if (not IsInst) and FDebugger.ReadProcessMemoryAt(Val.RawValue, @Probe,
-             FDebugger.TargetLayout.PointerSize) and
-         (Probe >= 65536) and FRtti.IsClassInstance(Probe) then begin
-        Val.RawValue := Probe;
-        IsInst := True;
-      end;
-      if IsInst then begin
-        var Resolved := FRtti.GetInstanceClassName(Val.RawValue);
-        if Resolved <> '' then begin
-          var ShouldOverride := (Val.TypeHint = '');
-          if (not ShouldOverride) and (FDebugInfo <> nil) then begin
-            var TH_Kind := FDebugInfo.LookupTypeKind(Val.TypeHint);
-            ShouldOverride := (TH_Kind <> 0) and
-                              (TH_Kind <> TK_CLASS) and
-                              (TH_Kind <> TK_INTERFACE);
-          end;
-          if ShouldOverride then
-            Val.TypeHint := Resolved;
-        end;
-      end;
-    end;
+    // An untyped `Pointer` that holds an object is shown as that object. For any
+    // other declared type the bits prove nothing: a set, an integer or an array
+    // whose value happens to be the address of an object is not one.
+    if Val.IsValid and SameText(Val.TypeHint, 'Pointer') and FExpander.Readers.IsDeclaredObject(Val.TypeHint, 0, Val.RawValue) then
+      Val.TypeHint := FRtti.GetInstanceClassName(Val.RawValue);
 
     // Class / record decoration: show `$addr (TFoo)` (or `nil (TFoo)`), and mint a
     // member/RTTI expansion so the frontend can offer an expand chevron.
@@ -5049,6 +5022,16 @@ begin
     var Kind: Byte := 0;
     if (Val.TypeHint <> '') and (FDebugInfo <> nil) then
       Kind := FDebugInfo.LookupTypeKind(Val.TypeHint);
+    // Win64 spills the `E` of an `on E: Exception do` clause as a pointer to the
+    // reference. The declared type says a class, so a slot that holds no object
+    // while what it points at is one is that second pointer.
+    if Val.IsValid and (Kind = TK_CLASS) and (Val.RawValue >= 65536) and (FRtti <> nil) and
+       not FRtti.IsClassInstance(Val.RawValue) then begin
+      var Reference: UInt64 := 0;
+      if FDebugger.ReadProcessMemoryAt(Val.RawValue, @Reference, FDebugger.TargetLayout.PointerSize) and
+         FExpander.Readers.IsDeclaredObject(Val.TypeHint, Kind, Reference) then
+        Val.RawValue := Reference;
+    end;
     // A Variant is a LEAF: FormatLocalValue has already decoded the TVarData
     // into `varInteger: 142`, and overwriting that with the address form throws
     // the value away. It gets here because the underlying TVarData IS a struct,
@@ -5066,8 +5049,7 @@ begin
       var Members: TArray<TClassMember>;
       var HasMembers := FExpander.GetDisplayMembers(Val.TypeHint, Members) and
                         (Length(Members) > 0);
-      var IsClassInst := (FRtti <> nil) and (Val.RawValue >= 65536) and
-                         FRtti.IsClassInstance(Val.RawValue);
+      var IsClassInst := FExpander.Readers.IsDeclaredObject(Val.TypeHint, Kind, Val.RawValue);
       if IsExpandableTKind(Kind) or HasMembers or IsClassInst then begin
         var DisplayAddr: UInt64;
         if IsClassInst then

@@ -546,6 +546,7 @@ PATH or named by the `DDK_EXE` environment variable.
 |---|---|---|
 | `ddkProject` | *(empty)* | DDK project reference (id, name or project-file path); the rest of the configuration is filled from DDK's debug target |
 | `program` | *(required unless `ddkProject` or `delphiProjectFile` names the project)* | Path to the `.exe` to debug |
+| `cwd` | the debug adapter's own | Working directory of the program. A directory that does not exist is an error |
 | `mapFile` | same path as `program` with `.map` extension | Delphi MAP file |
 | `sourceRoot` | *(empty)* | Root directory for source file lookup |
 | `stopAtEntry` | `false` | Break at the process entry point before any user code runs |

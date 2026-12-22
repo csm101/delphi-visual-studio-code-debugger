@@ -76,6 +76,12 @@ procedure DoubleToReal48Bytes(Value: Double; out Bytes: array of Byte);
 // structured-value formatting path (class / record / interface).
 function IsExpandableTKind(K: Byte): Boolean;
 
+/// <summary>What can still be said of a variable whose type is unknown: its bytes, when the
+/// symbol table bounds them.</summary>
+/// <param name="V">The variable.</param>
+/// <returns>A clause to append to the reason, or an empty string.</returns>
+function UntypedBytesNote(const V: TLocalValue): string;
+
 // Delphi VType constants (subset). See System.Variants.pas. Public so the
 // VarArray element formatter in DapServer can share them.
 const
@@ -144,6 +150,7 @@ function WholeUtf16Prefix(const Bytes: TBytes; Len: Integer): Integer;
 type
   TDelphiValueReader = class
   private
+    FMetUndescribedType: Boolean;   // set by FormatLocalValue, see TryFormatLocalValue
     function StringLimit: Integer;
     function NeedsLengthVerification(ClaimedLength: Integer): Boolean;
     function WhyStrRecLengthIsNotTrusted(Ptr: UInt64; ElemSize: Word;
@@ -168,6 +175,20 @@ type
 
     // Top-level local value / type formatting (variables view + watch).
     function FormatLocalValue(const V: TLocalValue): string;
+    /// <summary>Renders a value, and says whether it could be.</summary>
+    /// <param name="V">The value.</param>
+    /// <param name="Text">Its text, or the reason there is none.</param>
+    /// <returns>False when no debug information says what the type of the value is.</returns>
+    function TryFormatLocalValue(const V: TLocalValue; out Text: string): Boolean;
+    /// <summary>Whether a value of this declared type may be presented as the object it points
+    /// at: the type is a class, an interface or an untyped pointer, or one the type tables do not
+    /// describe but the object's own ancestry names. That the bits happen to be the address of an
+    /// object proves nothing about a value of any other type.</summary>
+    /// <param name="TypeName">The declared type.</param>
+    /// <param name="Kind">Its kind, 0 when unknown.</param>
+    /// <param name="Value">The value.</param>
+    /// <returns>True when the value is a reference to a live object.</returns>
+    function IsDeclaredObject(const TypeName: string; Kind: Byte; Value: UInt64): Boolean;
     function FormatLocalType(const V: TLocalValue): string;
 
     // Delphi long-string readers given a pointer to the character buffer.
@@ -1289,7 +1310,71 @@ begin
     Result := KindStr + Format('@[rbp%s%d]', [Sign, Abs(V.RbpOffset)]);
 end;
 
+function UntypedBytesNote(const V: TLocalValue): string;
+begin
+  if not V.ValueValid or not (V.ExtentBytes in [1..8]) then
+    Exit('');
+  Result := Format('; the %d byte(s) up to the next symbol hold $%.*x', [V.ExtentBytes, 2 * V.ExtentBytes, V.RawValue]);
+end;
+
+// How the readers spell an unnamed static array.
+function IsStaticArrayName(const TypeName: string): Boolean;
+begin
+  Result := TypeName.StartsWith('array[', True) and TypeName.Contains('] of ');
+end;
+
+function TDelphiValueReader.IsDeclaredObject(const TypeName: string; Kind: Byte; Value: UInt64): Boolean;
+begin
+  if (TypeName = '') or (Value < 65536) or (Rtti = nil) or not Rtti.IsClassInstance(Value) then
+    Exit(False);
+  if (Kind = TK_CLASS) or (Kind = TK_INTERFACE) or SameText(TypeName, 'Pointer') then
+    Exit(True);
+  if Kind <> 0 then
+    Exit(False);
+  var Key := ClassNameKey(TypeName);
+  for var Level in Rtti.GetClassLevels(Value) do
+    if ClassNameKey(Level.Name) = Key then
+      Exit(True);
+  Result := False;
+end;
+
+function TDelphiValueReader.TryFormatLocalValue(const V: TLocalValue; out Text: string): Boolean;
+begin
+  FMetUndescribedType := False;
+  Text   := FormatLocalValue(V);
+  Result := not FMetUndescribedType;
+end;
+
 function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
+
+  // The value is there and what it means is not known: said, since its bytes
+  // read as a number or as an object would be an answer like any other.
+  function UndescribedType(const TypeName: string): string;
+  begin
+    FMetUndescribedType := True;
+    var Reason := 'its type is not in the loaded debug information';
+    if DebugInfo <> nil then
+      Reason := DebugInfo.WhyTypeIsUnknown;
+    if TypeName = '' then
+      Exit(Format('<%s%s>', [Reason, UntypedBytesNote(V)]));
+    Result := Format('<%s: %s>', [TypeName, Reason]);
+  end;
+
+  // A type no table describes, but whose RTTI came with the value.
+  function TryFormatByRtti(Raw: UInt64; out Text: string): Boolean;
+  begin
+    var Size: Integer;
+    var IsSigned: Boolean;
+    if (V.TypeInfoAddr = 0) or (Rtti = nil) or not Rtti.TryOrdinalStorage(V.TypeInfoAddr, Size, IsSigned) then
+      Exit(False);
+    var UnusedBits := 64 - 8 * Size;
+    var Stored := (Raw shl UnusedBits) shr UnusedBits;
+    var Value := Int64(Stored);
+    if IsSigned and (Stored shr (8 * Size - 1) <> 0) then
+      Value := Int64(Stored) - (Int64(1) shl (8 * Size));
+    Text   := Format('%d  (0x%x)', [Value, Stored]);
+    Result := True;
+  end;
 
   function FormatCharRepr(CodePoint: UInt32): string;
   begin
@@ -1363,9 +1448,8 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
       end;
     end;
 
-    // Class instance label (gated on runtime VMT + expandable TKind).
-    if (Raw >= 65536) and (Rtti <> nil) and Rtti.IsClassInstance(Raw) and
-       ((Kind = 0) or IsExpandableTKind(Kind)) then begin
+    // Class instance label.
+    if (Kind <> TK_POINTER) and IsDeclaredObject(TypeName, Kind, Raw) then begin
       var DisplayName := TypeName;
       var Runtime := Rtti.GetInstanceClassName(Raw);
       DapLog(Format('FormatTyped class Raw=$%x DeclaredType="%s" RuntimeVmtClass="%s"',
@@ -1503,17 +1587,26 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
        (TypeName = 'THandle') or (TypeName = 'HWND') or (TypeName = 'HDC') then
       Exit(Format('0x%x', [Raw]));
 
+    // A typed pointer: an address, whatever it points at.
+    if TypeName.StartsWith('^') then
+      Exit(Format('0x%x', [Raw]));
+
     // Unknown-Kind ordinal alias / subrange (e.g. TBorderWidth = 0..MaxInt).
     // The 8 bytes read into Raw for a member field include the NEXT field's low
     // bytes when this field is smaller. Mask to the type's real storage width so
     // the value is not corrupted (F4: TBorderWidth showed 0x3DAADA6000000000,
-    // the high dword being the adjacent FPadding pointer). Every genuine 8-byte
-    // type is matched by name above, so an unresolved type reaching here is a
-    // sub-8-byte ordinal -> default to a 4-byte signed read when the size is
-    // unknown.
+    // the high dword being the adjacent FPadding pointer). With no size either,
+    // nothing says what the bytes are.
     var Sz: Integer;
-    if not ((DebugInfo <> nil) and DebugInfo.GetTypeSize(TypeName, Sz)) then
-      Sz := 4;   // size unknown -> assume a 4-byte ordinal (not the raw 8 bytes)
+    if TryFormatByRtti(Raw, Result) then
+      Exit;
+    if not ((DebugInfo <> nil) and DebugInfo.GetTypeSize(TypeName, Sz)) then begin
+      // A record or a class whose members are known: described, only not a number.
+      var Members: TArray<TClassMember>;
+      if (DebugInfo <> nil) and DebugInfo.GetClassMembers(TypeName, Members) then
+        Exit(Format('(%s)', [TypeName]));
+      Exit(UndescribedType(TypeName));
+    end;
     case Sz of
       1: Result := Format('%d  (0x%x)', [Int8(Raw and $FF), Raw and $FF]);
       2: Result := Format('%d  (0x%x)', [Int16(Raw and $FFFF), Raw and $FFFF]);
@@ -1654,14 +1747,55 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
     end;
   end;
 
+  function FormatElements(DataPtr: UInt64; const ElemType: string; ElemSize: Integer; Count: Int64): string;
+  const
+    MAX_PREVIEW = 50;
+  begin
+    var Parts: TArray<string>;
+    SetLength(Parts, Min(Count, MAX_PREVIEW));
+    for var I := 0 to High(Parts) do begin
+      var Elem := Default(TLocalValue);
+      Elem.TypeHint := ElemType;
+      Elem.Kind     := lkLocal;
+      Elem.Address  := DataPtr + UInt64(I) * UInt64(ElemSize);
+      Elem.ValueValid := Debugger.ReadProcessMemoryAt(Elem.Address, @Elem.RawValue, Min(ElemSize, 8));
+      var Text := FormatLocalValue(Elem);
+      // Drop the `  (0xNN)` hex annotation so the preview stays compact.
+      var Cut := Pos('  (', Text);
+      if Cut > 0 then
+        Text := Copy(Text, 1, Cut - 1);
+      Parts[I] := Text;
+    end;
+    Result := '[' + string.Join(', ', Parts);
+    if Count > Length(Parts) then
+      Result := Result + Format(', ' + TRUNCATION_MARK + '(%d total)', [Count]);
+    Result := Result + ']';
+  end;
+
+  // `array[0..4] of Integer`, in place at the value's own address: its elements,
+  // or its bare declaration when they are not simple values of a known size.
+  function FormatStaticArray(const TypeName: string): string;
+  begin
+    Result := '(' + TypeName + ')';
+    var BoundsEnd := TypeName.IndexOf(']');
+    var Bounds := TypeName.Substring(6, BoundsEnd - 6).Split(['..']);
+    var Low, High, ElemSize: Integer;
+    if (V.Address = 0) or (DebugInfo = nil) or (Length(Bounds) <> 2) or
+       not TryStrToInt(Bounds[0], Low) or not TryStrToInt(Bounds[1], High) or (High < Low) then
+      Exit;
+    var ElemType := TypeName.Substring(BoundsEnd + Length('] of '));
+    if IsStaticArrayName(ElemType) or not DebugInfo.GetTypeSize(ElemType, ElemSize) or (ElemSize <= 0) or
+       (DebugInfo.LookupTypeKind(ElemType) in [TK_RECORD, TK_MRECORD]) then
+      Exit;
+    Result := FormatElements(V.Address, ElemType, ElemSize, Int64(High) - Low + 1);
+  end;
+
   // Renders a dynamic-array LOCAL value in Pascal `[...]` notation. Returns
   // '[]' for nil/empty, a bounded element preview for a live array, or '' when
   // the slot does not carry a valid dyn-array header (a genuine pointer the
   // caller should format the normal way). DataPtr is the slot value (the array
   // data pointer); the length lives at DataPtr-8, the refcount at DataPtr-12.
   function FormatDynArrayLocal(DataPtr: UInt64; const ElemType: string): string;
-  const
-    MAX_PREVIEW = 50;
   begin
     Result := '';
     if Debugger = nil then Exit;
@@ -1682,28 +1816,7 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
     var ElemSize: Integer;
     if not DebugInfo.GetTypeSize(ElemType, ElemSize) or (ElemSize <= 0) then
       Exit(Format('%s[%d]', [ElemType, Len]));   // unknown stride: shape only
-    var Shown := Len;
-    if Shown > MAX_PREVIEW then Shown := MAX_PREVIEW;
-    var Parts: TArray<string>;
-    SetLength(Parts, Shown);
-    for var I := 0 to Shown - 1 do begin
-      var Elem := Default(TLocalValue);
-      Elem.TypeHint := ElemType;
-      Elem.Kind     := lkLocal;
-      Elem.Address  := DataPtr + UInt64(I) * UInt64(ElemSize);
-      Elem.RawValue := 0;
-      Elem.ValueValid := Debugger.ReadProcessMemoryAt(Elem.Address,
-        @Elem.RawValue, Min(ElemSize, 8));
-      var ES := FormatLocalValue(Elem);
-      // Drop the `  (0xNN)` hex annotation so the preview stays compact.
-      var Cut := Pos('  (', ES);
-      if Cut > 0 then ES := Copy(ES, 1, Cut - 1);
-      Parts[I] := ES;
-    end;
-    Result := '[' + string.Join(', ', Parts);
-    if Len > Shown then
-      Result := Result + Format(', ' + TRUNCATION_MARK + '(%d total)', [Len]);
-    Result := Result + ']';
+    Result := FormatElements(DataPtr, ElemType, ElemSize, Len);
   end;
 
 begin
@@ -1725,6 +1838,8 @@ begin
   end;
   if not V.ValueValid then
     Exit('<read failed>');
+  if (V.TypeHint = '') and (V.TypeKind = 0) then
+    Exit(UndescribedType(''));
 
   // Variant is a 24-byte TVarData record. On Win64 the ABI passes
   // every variant parameter by reference (the slot holds a pointer to
@@ -1878,6 +1993,9 @@ begin
       // normal pointer formatting (genuine typed pointer).
     end;
   end;
+
+  if (V.Kind = lkLocal) and IsStaticArrayName(V.TypeHint) then
+    Exit(FormatStaticArray(V.TypeHint));
 
   // Enum / set display via RSM TypeInfo metadata.
   if (V.TypeHint <> '') and (Debugger <> nil) then begin

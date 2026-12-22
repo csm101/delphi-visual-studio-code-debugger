@@ -436,6 +436,10 @@
                 },
                 "description": "Command-line arguments passed to the debuggee."
               },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory of the debuggee, for example ${workspaceFolder}. A directory that does not exist is an error. Default: the working directory of the debug adapter."
+              },
               "modules": {
                 "type": "array",
                 "items": {
@@ -832,6 +836,10 @@
                   "type": "string"
                 },
                 "description": "Command-line arguments passed to the debuggee."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory of the debuggee, for example ${workspaceFolder}. A directory that does not exist is an error. Default: the working directory of the debug adapter."
               },
               "modules": {
                 "type": "array",

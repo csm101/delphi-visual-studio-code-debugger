@@ -99,6 +99,22 @@ type
     FieldAddr:    UInt64;   // base address + FieldOffset
     TypeInfoAddr: UInt64;   // PTypeInfo in debuggee (0 if unavailable)
     IsExpandable: Boolean;
+    DeclClass:    string;   // class that declares the field ('' for a record or an array element)
+  end;
+
+  /// <summary>One class of an object's ancestry, as its own VMT and RTTI describe it.</summary>
+  TRttiClassLevel = record
+    /// <summary>The class name, as RTTI spells it (a generic instantiation carries its
+    /// arguments: `TList<Unit1.TItem>`).</summary>
+    Name:         string;
+    /// <summary>The unit the class's RTTI names; empty when it could not be read.</summary>
+    UnitName:     string;
+    /// <summary>The class's own VMT.</summary>
+    VmtAddr:      UInt64;
+    /// <summary>The class's TTypeInfo; 0 when the class has none.</summary>
+    TypeInfoAddr: UInt64;
+    /// <summary>The class's own vmtInstanceSize; 0 when unreadable.</summary>
+    InstanceSize: Integer;
   end;
 
   // Encoding of a property's GetProc / SetProc accessor pointer (Delphi Win64):
@@ -117,6 +133,7 @@ type
     GetKind:          TPropAccessorKind;
     GetValue:         UInt64;  // field offset / vmt offset / static VA
     HasGetter:        Boolean; // False when GetProc was nil
+    DeclClass:        string;  // class whose RTTI lists the property
   end;
 
   /// <summary>Reads CODE of the target with the program's own bytes where the
@@ -177,7 +194,19 @@ type
 
     // Append to Fields the enhanced-RTTI fields declared at one VMT level.
     procedure AppendClassLevelFields(VmtAddr: UInt64; ObjBase: UInt64;
-      var Fields: TArray<TRttiFieldInfo>);
+      const DeclClass: string; var Fields: TArray<TRttiFieldInfo>);
+    // Append to Props the published properties one class's own TTypeData lists.
+    procedure AppendClassLevelProperties(TypeInfoAddr: UInt64;
+      var Props: TArray<TRttiPropInfo>);
+    // vmtInstanceSize of one VMT, 0 when unreadable.
+    function InstanceSizeOfVmt(VmtAddr: UInt64): Integer;
+    // Index of the VMT slot holding CodeVA, or -1. Bounded by the end of the
+    // class's virtual methods: the first slot that is not a code pointer.
+    function FindVmtSlotOf(VmtAddr, CodeVA: UInt64): Integer;
+    // The dynamic-method index CodeVA has in the class's own dynamic table.
+    function TryFindDynamicIndex(VmtAddr, CodeVA: UInt64; out Index: Word): Boolean;
+    // The routine the class's own dynamic table binds to Index, 0 when none.
+    function DynamicMethodAt(VmtAddr: UInt64; Index: Word): UInt64;
 
   public
     // ALayout defaults to the 64-bit shape so existing call sites keep their
@@ -198,6 +227,11 @@ type
     // True if the value ObjAddr (stored in a class variable) points to what
     // looks like a valid Delphi object (VMT self-pointer check).
     function IsClassInstance(ObjAddr: UInt64): Boolean;
+    /// <summary>Whether a symbol is a class rather than a routine: the linker names both the
+    /// VMT and the start of the class data in front of it, which lie in the code section.</summary>
+    /// <param name="Addr">The symbol's address.</param>
+    /// <returns>True when calling it would run class data as code.</returns>
+    function IsClassSymbol(Addr: UInt64): Boolean;
     // True when this object's class, or an ancestor, declares an implemented
     // interface whose hidden field sits exactly Offset bytes in. The exact test
     // for whether an interface reference at Obj+Offset belongs to Obj.
@@ -238,6 +272,37 @@ type
     // finds nothing. Empty when ObjAddr is not a class instance.
     function GetClassChainNames(ObjAddr: UInt64): TArray<string>;
 
+    /// <summary>The object's class and its ancestors, most derived first. The names are
+    /// the same GetClassChainNames gives; this one adds what tells two classes of
+    /// the same name apart.</summary>
+    /// <param name="ObjAddr">The object.</param>
+    /// <returns>The ancestry; empty when ObjAddr is not a class instance.</returns>
+    function GetClassLevels(ObjAddr: UInt64): TArray<TRttiClassLevel>;
+    /// <summary>The published properties ONE class declares or republishes, without
+    /// its ancestors'.</summary>
+    /// <param name="Level">A level of GetClassLevels.</param>
+    /// <returns>The properties.</returns>
+    function GetLevelProperties(const Level: TRttiClassLevel): TArray<TRttiPropInfo>;
+    /// <summary>The fields ONE class declares, without its ancestors'.</summary>
+    /// <param name="Level">A level of GetClassLevels.</param>
+    /// <param name="ObjAddr">The object the field addresses are computed for.</param>
+    /// <returns>The fields.</returns>
+    function GetLevelFields(const Level: TRttiClassLevel; ObjAddr: UInt64): TArray<TRttiFieldInfo>;
+    /// <summary>What the class's VMT holds from the destructor on: the methods it
+    /// declares, overrides and inherits.</summary>
+    /// <param name="Level">A level of GetClassLevels.</param>
+    /// <param name="MaxCount">How many slots to read at most.</param>
+    /// <returns>The addresses, up to the first slot that holds none.</returns>
+    function GetVmtMethods(const Level: TRttiClassLevel; MaxCount: Integer): TArray<UInt64>;
+    /// <summary>The routine a call to a method really reaches on this object: the
+    /// override when the method is virtual or dynamic, the method itself when it
+    /// is neither. Decided by the declaring class's own VMT and dynamic table.</summary>
+    /// <param name="ObjAddr">The object the method is called on.</param>
+    /// <param name="DeclClass">The class CodeVA was resolved for.</param>
+    /// <param name="CodeVA">The method of that class.</param>
+    /// <returns>The address to call.</returns>
+    function ResolveOverride(ObjAddr: UInt64; const DeclClass: string; CodeVA: UInt64): UInt64;
+
     // Enumerates the published properties of the class at ObjAddr and all
     // ancestor classes. Properties declared at public/private/protected
     // levels are NOT included unless the class is `{$M+}` or descends from
@@ -250,6 +315,12 @@ type
 
     // Enumerate fields of a record at RecAddr.  TypeInfoAddr must be known
     // (obtained from a parent field's TypeRef or passed in by the caller).
+    /// <summary>How a variable of an ordinal type is stored, from the type's RTTI.</summary>
+    /// <param name="TypeInfoAddr">The type's RTTI.</param>
+    /// <param name="Size">1, 2 or 4 bytes.</param>
+    /// <param name="IsSigned">Whether the value has a sign.</param>
+    /// <returns>False for a type that is not an ordinal of at most four bytes.</returns>
+    function TryOrdinalStorage(TypeInfoAddr: UInt64; out Size: Integer; out IsSigned: Boolean): Boolean;
     function ExpandRecord(RecAddr: UInt64; TypeInfoAddr: UInt64): TArray<TRttiFieldInfo>;
 
     // Enumerate elements of a Delphi dynamic array.
@@ -271,6 +342,8 @@ implementation
 const
   MAX_ANCESTOR_DEPTH = 64;
   MAX_DYNARRAY_ELEMS = 512;
+  // Above this an instance size is a misread, not a class.
+  MAX_INSTANCE_SIZE  = 1 shl 28;
 
 { -- }
 
@@ -485,7 +558,7 @@ begin
 end;
 
 procedure TDelphiRtti.AppendClassLevelFields(VmtAddr: UInt64; ObjBase: UInt64;
-  var Fields: TArray<TRttiFieldInfo>);
+  const DeclClass: string; var Fields: TArray<TRttiFieldInfo>);
 var
   FieldTablePtr, Pos: UInt64;
   ClassicCount, ExCount: Word;
@@ -512,11 +585,13 @@ begin
   Pos := FieldTablePtr + 2 + PtrSize;
 
   // Skip ClassicCount TVmtFieldEntry records.
-  // Each (packed): FieldOffset(4) + TypeIndex(2) + Name(ShortString) + AttrData.
+  // Each (packed): FieldOffset(4) + TypeIndex(2) + Name(ShortString). No
+  // AttrData, although System.TypInfo declares one: skipping it lost the rest of
+  // the table of every class with a published field, which is every form. The
+  // extended entries list the published fields again, with their types.
   for var I := 0 to Integer(ClassicCount) - 1 do begin
     Pos := Pos + 6;
     if not SkipShortStr(Pos) then Exit;
-    if not SkipAttrData(Pos) then Exit;
   end;
 
   if not ReadU16(Pos, ExCount) then Exit;
@@ -553,6 +628,7 @@ begin
       ReadTypeInfoKindName(TypeInfoAddr, FieldKind, FieldTypeName, TypeDataAddr);
 
     var FI: TRttiFieldInfo;
+    FI.DeclClass    := DeclClass;
     FI.Name         := FieldName;
     FI.TypeKind     := FieldKind;
     FI.TypeName     := FieldTypeName;
@@ -784,6 +860,12 @@ begin
     Result := Obj;
 end;
 
+function TDelphiRtti.IsClassSymbol(Addr: UInt64): Boolean;
+begin
+  // The class data begins with vmtSelfPtr, so its start reads like an object.
+  Result := IsValidVmt(Addr) or IsClassInstance(Addr);
+end;
+
 function TDelphiRtti.IsClassInstance(ObjAddr: UInt64): Boolean;
 var
   VmtAddr: UInt64;
@@ -794,9 +876,8 @@ begin
   Result := IsValidVmt(VmtAddr);
 end;
 
-function TDelphiRtti.GetClassProperties(ObjAddr: UInt64): TArray<TRttiPropInfo>;
-const
-  MAX_PARENT_DEPTH = 32;
+procedure TDelphiRtti.AppendClassLevelProperties(TypeInfoAddr: UInt64;
+  var Props: TArray<TRttiPropInfo>);
 
   function ReadRaw(Addr: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
   var
@@ -805,135 +886,274 @@ const
     Result := ReadProcessMemory(FProcess, Pointer(Addr), Buf, Size, Bytes) and (Bytes = Size);
   end;
 
-  procedure ReadOneClass(TypeInfoAddr: UInt64);
-  var
-    Kind:         Byte;
-    TypeName:     string;
-    TypeDataAddr: UInt64;
-    Cursor:       UInt64;
-    ClassType:    UInt64;
-    ParentInfo:   UInt64;
-    PropCount:    Word;
-    Bytes:        Integer;
-    PropTIPP:     UInt64;
-    PropTI:       UInt64;
-    GetProc:      UInt64;
-    SetProc:      UInt64;
-    StoredProc:   UInt64;
-    IndexVal:     Cardinal;
-    DefaultVal:   Cardinal;
-    NameIdx:      Word;
-    PropName:     string;
-  begin
-    if TypeInfoAddr = 0 then Exit;
-    if not ReadTypeInfoKindName(TypeInfoAddr, Kind, TypeName, TypeDataAddr) then Exit;
-    if Kind <> TK_CLASS then Exit;
+var
+  Kind:         Byte;
+  TypeName:     string;
+  TypeDataAddr: UInt64;
+  Cursor:       UInt64;
+  ClassType:    UInt64;
+  ParentInfo:   UInt64;
+  PropCount:    Word;
+  Bytes:        Integer;
+  PropTIPP:     UInt64;
+  PropTI:       UInt64;
+  GetProc:      UInt64;
+  SetProc:      UInt64;
+  StoredProc:   UInt64;
+  IndexVal:     Cardinal;
+  DefaultVal:   Cardinal;
+  NameIdx:      Word;
+  PropName:     string;
+begin
+  if TypeInfoAddr = 0 then Exit;
+  if not ReadTypeInfoKindName(TypeInfoAddr, Kind, TypeName, TypeDataAddr) then Exit;
+  if Kind <> TK_CLASS then Exit;
 
-    // EVERY pointer in these RTTI records is a TARGET pointer, so all the
-    // offsets below are expressed in PtrSize rather than a literal 8. The
-    // 64-bit-only version of this walk desynchronised on the very first record
-    // of a 32-bit target -- 18 bytes consumed where the record is 10 -- so no
-    // property ever matched by name and the whole live-RTTI property surface
-    // silently degraded to the debug-info fallback.
-    var PtrSize := UInt64(FLayout.PointerSize);
+  // EVERY pointer in these RTTI records is a TARGET pointer, so all the
+  // offsets below are expressed in PtrSize rather than a literal 8. The
+  // 64-bit-only version of this walk desynchronised on the very first record
+  // of a 32-bit target -- 18 bytes consumed where the record is 10 -- so no
+  // property ever matched by name and the whole live-RTTI property surface
+  // silently degraded to the debug-info fallback.
+  var PtrSize := UInt64(FLayout.PointerSize);
 
-    // TTypeData.tkClass layout: ClassType(ptr) ParentInfo(ptr) PropCount(2)
-    //                           UnitName(ShortString) TPropData
-    Cursor := TypeDataAddr;
-    if not ReadTargetPointer(Cursor, ClassType)  then Exit;
-    Inc(Cursor, PtrSize);
-    if not ReadTargetPointer(Cursor, ParentInfo) then Exit;
-    Inc(Cursor, PtrSize);
-    // Skip the SmallInt PropCount field on TTypeData (we'll use TPropData.PropCount).
-    Inc(Cursor, 2);
-    if not SkipShortStr(Cursor) then Exit;  // UnitName
-    // TPropData: Word PropCount, then PropList.
-    if not ReadRaw(Cursor, @PropCount, 2) then Exit;
-    Inc(Cursor, 2);
-    for var I := 0 to Integer(PropCount) - 1 do begin
-      // TPropInfo (packed):
-      //   PropType:   PPTypeInfo   (ptr)  pointer-to-pointer-to-TypeInfo
-      //   GetProc:    Pointer      (ptr)
-      //   SetProc:    Pointer      (ptr)
-      //   StoredProc: Pointer      (ptr)
-      //   Index:      Integer      (4)
-      //   Default:    Integer      (4)
-      //   NameIndex:  Word         (2)
-      //   Name:       ShortString  (1 + len)
-      var FixedEnd := Cursor + 4 * PtrSize;
-      if not ReadTargetPointer(Cursor,               PropTIPP)   then Exit;
-      if not ReadTargetPointer(Cursor + PtrSize,     GetProc)    then Exit;
-      if not ReadTargetPointer(Cursor + 2 * PtrSize, SetProc)    then Exit;
-      if not ReadTargetPointer(Cursor + 3 * PtrSize, StoredProc) then Exit;
-      if not ReadU32(FixedEnd,     IndexVal)   then Exit;
-      if not ReadU32(FixedEnd + 4, DefaultVal) then Exit;
-      if not ReadRaw(FixedEnd + 8, @NameIdx, 2) then Exit;
-      var NameAddr := FixedEnd + 10;
-      if not ReadShortStr(NameAddr, PropName, Bytes) then Exit;
-      var AfterName: UInt64 := NameAddr + UInt64(Bytes);
-      // No AttrData in the basic TPropInfo published layout -- the record
-      // ends right after the Name ShortString. System.TypInfo walks the
-      // list by adding 1 + Length(Name) to the Name address.
-      var Info: TRttiPropInfo;
-      Info := Default(TRttiPropInfo);
-      Info.Name := PropName;
-      PropTI := 0;
-      if PropTIPP <> 0 then
-        ReadTargetPointer(PropTIPP, PropTI);
-      Info.PropTypeInfoAddr := PropTI;
-      if PropTI <> 0 then begin
-        var TDAignored: UInt64;
-        ReadTypeInfoKindName(PropTI, Info.PropTypeKind, Info.PropTypeName, TDAignored);
-      end;
-      Info.HasGetter := GetProc <> 0;
-      if Info.HasGetter then begin
-        // The accessor kind is encoded in the TOP BYTE of the pointer, so the
-        // shift follows the target's pointer width: System.TypInfo's
-        // PROPSLOT_MASK is $FF000000 at 32-bit and $FF00000000000000 at 64-bit.
-        var TagShift  := 8 * PtrSize - 8;
-        var AddrMask  := (UInt64(1) shl TagShift) - 1;
-        case (GetProc shr TagShift) and $FF of
-          $FF: begin Info.GetKind := akField;   Info.GetValue := GetProc and AddrMask; end;
-          $FE: begin Info.GetKind := akVirtual; Info.GetValue := GetProc and AddrMask; end;
-        else
-          Info.GetKind  := akStatic;
-          Info.GetValue := GetProc;
-        end;
-      end;
-      Result := Result + [Info];
-      Cursor := AfterName;
+  // TTypeData.tkClass layout: ClassType(ptr) ParentInfo(ptr) PropCount(2)
+  //                           UnitName(ShortString) TPropData
+  Cursor := TypeDataAddr;
+  if not ReadTargetPointer(Cursor, ClassType)  then Exit;
+  Inc(Cursor, PtrSize);
+  if not ReadTargetPointer(Cursor, ParentInfo) then Exit;
+  Inc(Cursor, PtrSize);
+  // Skip the SmallInt PropCount field on TTypeData (we'll use TPropData.PropCount).
+  Inc(Cursor, 2);
+  if not SkipShortStr(Cursor) then Exit;  // UnitName
+  // TPropData: Word PropCount, then PropList.
+  if not ReadRaw(Cursor, @PropCount, 2) then Exit;
+  Inc(Cursor, 2);
+  for var I := 0 to Integer(PropCount) - 1 do begin
+    // TPropInfo (packed):
+    //   PropType:   PPTypeInfo   (ptr)  pointer-to-pointer-to-TypeInfo
+    //   GetProc:    Pointer      (ptr)
+    //   SetProc:    Pointer      (ptr)
+    //   StoredProc: Pointer      (ptr)
+    //   Index:      Integer      (4)
+    //   Default:    Integer      (4)
+    //   NameIndex:  Word         (2)
+    //   Name:       ShortString  (1 + len)
+    var FixedEnd := Cursor + 4 * PtrSize;
+    if not ReadTargetPointer(Cursor,               PropTIPP)   then Exit;
+    if not ReadTargetPointer(Cursor + PtrSize,     GetProc)    then Exit;
+    if not ReadTargetPointer(Cursor + 2 * PtrSize, SetProc)    then Exit;
+    if not ReadTargetPointer(Cursor + 3 * PtrSize, StoredProc) then Exit;
+    if not ReadU32(FixedEnd,     IndexVal)   then Exit;
+    if not ReadU32(FixedEnd + 4, DefaultVal) then Exit;
+    if not ReadRaw(FixedEnd + 8, @NameIdx, 2) then Exit;
+    var NameAddr := FixedEnd + 10;
+    if not ReadShortStr(NameAddr, PropName, Bytes) then Exit;
+    var AfterName: UInt64 := NameAddr + UInt64(Bytes);
+    // No AttrData in the basic TPropInfo published layout -- the record
+    // ends right after the Name ShortString. System.TypInfo walks the
+    // list by adding 1 + Length(Name) to the Name address.
+    var Info: TRttiPropInfo;
+    Info := Default(TRttiPropInfo);
+    Info.Name := PropName;
+    Info.DeclClass := TypeName;
+    PropTI := 0;
+    if PropTIPP <> 0 then
+      ReadTargetPointer(PropTIPP, PropTI);
+    Info.PropTypeInfoAddr := PropTI;
+    if PropTI <> 0 then begin
+      var TDAignored: UInt64;
+      ReadTypeInfoKindName(PropTI, Info.PropTypeKind, Info.PropTypeName, TDAignored);
     end;
+    Info.HasGetter := GetProc <> 0;
+    if Info.HasGetter then begin
+      // The accessor kind is encoded in the TOP BYTE of the pointer, so the
+      // shift follows the target's pointer width: System.TypInfo's
+      // PROPSLOT_MASK is $FF000000 at 32-bit and $FF00000000000000 at 64-bit.
+      var TagShift  := 8 * PtrSize - 8;
+      var AddrMask  := (UInt64(1) shl TagShift) - 1;
+      case (GetProc shr TagShift) and $FF of
+        $FF: begin Info.GetKind := akField;   Info.GetValue := GetProc and AddrMask; end;
+        $FE: begin Info.GetKind := akVirtual; Info.GetValue := GetProc and AddrMask; end;
+      else
+        Info.GetKind  := akStatic;
+        Info.GetValue := GetProc;
+      end;
+    end;
+    Props := Props + [Info];
+    Cursor := AfterName;
+  end;
+end;
 
+function TDelphiRtti.GetClassProperties(ObjAddr: UInt64): TArray<TRttiPropInfo>;
+begin
+  Result := nil;
+  for var Level in GetClassLevels(ObjAddr) do
+    AppendClassLevelProperties(Level.TypeInfoAddr, Result);
+end;
+
+function TDelphiRtti.GetLevelProperties(const Level: TRttiClassLevel): TArray<TRttiPropInfo>;
+begin
+  Result := nil;
+  AppendClassLevelProperties(Level.TypeInfoAddr, Result);
+end;
+
+function TDelphiRtti.GetLevelFields(const Level: TRttiClassLevel;
+  ObjAddr: UInt64): TArray<TRttiFieldInfo>;
+begin
+  Result := nil;
+  AppendClassLevelFields(Level.VmtAddr, ObjAddr, Level.Name, Result);
+end;
+
+function TDelphiRtti.InstanceSizeOfVmt(VmtAddr: UInt64): Integer;
+begin
+  Result := 0;
+  var Size: Cardinal;
+  if ReadU32(OffsetTargetAddress(VmtAddr, FLayout.VmtTypeInfo + FLayout.VmtInstanceSizeFromTypeInfo), Size) and
+     (Size < MAX_INSTANCE_SIZE) then
+    Result := Integer(Size);
+end;
+
+function TDelphiRtti.GetClassLevels(ObjAddr: UInt64): TArray<TRttiClassLevel>;
+begin
+  Result := nil;
+  var VmtAddr: UInt64;
+  if not IsClassInstance(ObjAddr) or not ReadVmtSlot(ObjAddr, 0, VmtAddr) then
+    Exit;
+  var TypeInfoAddr: UInt64;
+  if not ReadVmtSlot(VmtAddr, FLayout.VmtTypeInfo, TypeInfoAddr) then
+    TypeInfoAddr := 0;
+  if TypeInfoAddr = 0 then begin
+    // No RTTI at all: the class's own field table is the only level there is.
+    var Only := Default(TRttiClassLevel);
+    Only.Name         := GetInstanceClassName(ObjAddr);
+    Only.VmtAddr      := VmtAddr;
+    Only.InstanceSize := InstanceSizeOfVmt(VmtAddr);
+    Result := [Only];
+    Exit;
+  end;
+  while (TypeInfoAddr <> 0) and (Length(Result) < MAX_ANCESTOR_DEPTH) do begin
+    var Kind: Byte;
+    var TypeDataAddr: UInt64;
+    var Level := Default(TRttiClassLevel);
+    if not ReadTypeInfoKindName(TypeInfoAddr, Kind, Level.Name, TypeDataAddr) or (Kind <> TK_CLASS) then
+      Exit;
+    // TTypeData.tkClass: ClassType(ptr) ParentInfo(ptr) PropCount(2) UnitName.
+    if not ReadTargetPointer(TypeDataAddr, Level.VmtAddr) then
+      Exit;
+    Level.TypeInfoAddr := TypeInfoAddr;
+    Level.InstanceSize := InstanceSizeOfVmt(Level.VmtAddr);
+    var Consumed: Integer;
+    ReadShortStr(TypeDataAddr + 2 * UInt64(FLayout.PointerSize) + 2, Level.UnitName, Consumed);
+    Result := Result + [Level];
+    if not TryReadParentTypeInfo(TypeDataAddr, TypeInfoAddr) then
+      Exit;
+  end;
+end;
+
+function TDelphiRtti.GetVmtMethods(const Level: TRttiClassLevel; MaxCount: Integer): TArray<UInt64>;
+const
+  FIRST_SLOT = -4;
+begin
+  Result := nil;
+  // vmtDestroy is the last slot below the VMT address on Win32 and the fourth
+  // from the end on Win64, where the C++ ABI slots follow it; the declared
+  // virtual methods start at the address itself.
+  for var Slot := FIRST_SLOT to MaxCount + FIRST_SLOT - 1 do begin
+    var Target: UInt64;
+    if ReadVmtSlot(Level.VmtAddr, Slot * FLayout.PointerSize, Target) and (Target >= 65536) then
+      Result := Result + [Target]
+    else if Slot >= 0 then
+      Exit;
+  end;
+end;
+
+function TDelphiRtti.FindVmtSlotOf(VmtAddr, CodeVA: UInt64): Integer;
+const
+  MAX_VIRTUAL_METHODS = 2048;
+begin
+  // The virtual methods start AT the VMT address and what follows them is the
+  // class's other tables. A slot that does not point into a mapped image cannot
+  // be a method, so it is the end.
+  for var Slot := 0 to MAX_VIRTUAL_METHODS - 1 do begin
+    var Target: UInt64;
+    if not ReadVmtSlot(VmtAddr, Slot * FLayout.PointerSize, Target) or (Target < 65536) then
+      Exit(-1);
+    if Target = CodeVA then
+      Exit(Slot);
+  end;
+  Result := -1;
+end;
+
+function TDelphiRtti.TryFindDynamicIndex(VmtAddr, CodeVA: UInt64; out Index: Word): Boolean;
+begin
+  Result := False;
+  Index  := 0;
+  // TDynaMethodTable: Count(Word), Count indices (SmallInt), Count routines (pointer).
+  var Table: UInt64;
+  var Count: Word;
+  if not ReadVmtSlot(VmtAddr, FLayout.VmtFieldTable + 2 * FLayout.PointerSize, Table) or (Table < 65536) or
+     not ReadU16(Table, Count) then
+    Exit;
+  for var I := 0 to Integer(Count) - 1 do begin
+    var Target: UInt64;
+    if not ReadTargetPointer(Table + 2 + 2 * UInt64(Count) + UInt64(I) * FLayout.PointerSize, Target) then
+      Exit;
+    if Target = CodeVA then
+      Exit(ReadU16(Table + 2 + 2 * UInt64(I), Index));
+  end;
+end;
+
+function TDelphiRtti.DynamicMethodAt(VmtAddr: UInt64; Index: Word): UInt64;
+begin
+  Result := 0;
+  var Table: UInt64;
+  var Count: Word;
+  if not ReadVmtSlot(VmtAddr, FLayout.VmtFieldTable + 2 * FLayout.PointerSize, Table) or (Table < 65536) or
+     not ReadU16(Table, Count) then
+    Exit;
+  for var I := 0 to Integer(Count) - 1 do begin
+    var Candidate: Word;
+    if not ReadU16(Table + 2 + 2 * UInt64(I), Candidate) then
+      Exit;
+    if Candidate <> Index then
+      Continue;
+    if not ReadTargetPointer(Table + 2 + 2 * UInt64(Count) + UInt64(I) * FLayout.PointerSize, Result) then
+      Result := 0;
+    Exit;
+  end;
+end;
+
+function TDelphiRtti.ResolveOverride(ObjAddr: UInt64; const DeclClass: string;
+  CodeVA: UInt64): UInt64;
+begin
+  Result := CodeVA;
+  var Levels := GetClassLevels(ObjAddr);
+  var Decl := -1;
+  for var I := 0 to High(Levels) do
+    if SameText(Levels[I].Name, DeclClass) then begin
+      Decl := I;
+      Break;
+    end;
+  if Decl <= 0 then
+    Exit;   // the object's own class, or a class it does not descend from
+
+  var Slot := FindVmtSlotOf(Levels[Decl].VmtAddr, CodeVA);
+  if Slot >= 0 then begin
+    var Target: UInt64;
+    if ReadVmtSlot(Levels[0].VmtAddr, Slot * FLayout.PointerSize, Target) and (Target >= 65536) then
+      Result := Target;
+    Exit;
   end;
 
-var
-  VmtAddr, TypeInfoAddr: UInt64;
-begin
-  SetLength(Result, 0);
-  if not IsClassInstance(ObjAddr) then Exit;
-  if not ReadVmtSlot(ObjAddr, 0, VmtAddr) then Exit;
-  if not ReadVmtSlot(VmtAddr, FLayout.VmtTypeInfo, TypeInfoAddr) then Exit;
-
-  // Walk: this class' TypeInfo, then ParentInfo, etc.
-  var CurTI := TypeInfoAddr;
-  for var Depth := 0 to MAX_PARENT_DEPTH - 1 do begin
-    if CurTI = 0 then Break;
-    ReadOneClass(CurTI);
-
-    // Advance to parent: TTypeData.ParentInfo is a PPTypeInfo sitting one
-    // TARGET pointer past ClassType, so both the offset and the read width
-    // follow the target's bitness.
-    var Kind: Byte;
-    var TN: string;
-    var TDA: UInt64;
-    if not ReadTypeInfoKindName(CurTI, Kind, TN, TDA) then Break;
-    if Kind <> TK_CLASS then Break;
-    var ParentPP: UInt64;
-    if not ReadTargetPointer(TDA + FLayout.PointerSize, ParentPP) then Break;
-    if ParentPP = 0 then Break;
-    var ParentTI: UInt64;
-    if not ReadTargetPointer(ParentPP, ParentTI) then Break;
-    CurTI := ParentTI;
+  var Index: Word;
+  if not TryFindDynamicIndex(Levels[Decl].VmtAddr, CodeVA, Index) then
+    Exit;
+  for var I := 0 to Decl - 1 do begin
+    var Target := DynamicMethodAt(Levels[I].VmtAddr, Index);
+    if Target <> 0 then
+      Exit(Target);
   end;
 end;
 
@@ -1018,52 +1238,30 @@ begin
 end;
 
 function TDelphiRtti.ExpandClass(ObjAddr: UInt64): TArray<TRttiFieldInfo>;
-var
-  VmtAddr, TypeInfoAddr: UInt64;
 begin
-  SetLength(Result, 0);
-  if ObjAddr = 0 then Exit;
-  if not ReadVmtSlot(ObjAddr, 0, VmtAddr) then Exit;
-  if not IsValidVmt(VmtAddr) then Exit;
+  Result := nil;
+  // Base class first, so the fields appear in declaration order.
+  var Levels := GetClassLevels(ObjAddr);
+  for var I := High(Levels) downto 0 do
+    AppendClassLevelFields(Levels[I].VmtAddr, ObjAddr, Levels[I].Name, Result);
+end;
 
-  // Read TypeInfo from VMT slot VMT64_TYPEINFO.  If absent, show only current-class fields.
-  if not ReadVmtSlot(VmtAddr, FLayout.VmtTypeInfo, TypeInfoAddr) then begin
-    AppendClassLevelFields(VmtAddr, ObjAddr, Result);
-    Exit;
-  end;
-  if TypeInfoAddr = 0 then begin
-    AppendClassLevelFields(VmtAddr, ObjAddr, Result);
-    Exit;
-  end;
-
-  // Walk the TypeInfo parent chain to collect ancestor VMTs.
-  // TTypeData.tkClass layout (packed), in TARGET pointers:
-  //   +0:   ClassType (TClass = VMT address)
-  //   +ptr: ParentInfo (PPTypeInfo) -- dereference to get parent PTypeInfo
-  var AncestorVMTs: TArray<UInt64>;
-  var CurTypeInfo := TypeInfoAddr;
-  var Depth := 0;
-  while (CurTypeInfo <> 0) and (Depth < MAX_ANCESTOR_DEPTH) do begin
-    Inc(Depth);
-    var Kind:        Byte;
-    var TypeName:    string;
-    var TypeDataAddr: UInt64;
-    if not ReadTypeInfoKindName(CurTypeInfo, Kind, TypeName, TypeDataAddr) then Break;
-    if Kind <> TK_CLASS then Break;
-
-    var AncVmt: UInt64;
-    if not ReadTargetPointer(TypeDataAddr, AncVmt) then Break;
-    SetLength(AncestorVMTs, Length(AncestorVMTs) + 1);
-    AncestorVMTs[High(AncestorVMTs)] := AncVmt;
-
-    var PParent: UInt64;
-    if not TryReadParentTypeInfo(TypeDataAddr, PParent) then Break;
-    CurTypeInfo := PParent;
-  end;
-
-  // Walk from base class downward so fields appear in declaration order.
-  for var I := High(AncestorVMTs) downto 0 do
-    AppendClassLevelFields(AncestorVMTs[I], ObjAddr, Result);
+function TDelphiRtti.TryOrdinalStorage(TypeInfoAddr: UInt64; out Size: Integer; out IsSigned: Boolean): Boolean;
+begin
+  Size     := 0;
+  IsSigned := False;
+  var Kind: Byte;
+  var TypeName: string;
+  var TypeDataAddr: UInt64;
+  var OrdType: Byte;
+  if not ReadTypeInfoKindName(TypeInfoAddr, Kind, TypeName, TypeDataAddr) or
+     not (Kind in [TK_INTEGER, TK_CHAR, TK_ENUM, TK_WCHAR]) or not ReadU8(TypeDataAddr, OrdType) or
+     (OrdType > Byte(otULong)) then
+    Exit(False);
+  // otSByte, otUByte, otSWord, otUWord, otSLong, otULong.
+  Size     := 1 shl (OrdType div 2);
+  IsSigned := not Odd(OrdType);
+  Result   := True;
 end;
 
 function TDelphiRtti.ExpandRecord(RecAddr: UInt64; TypeInfoAddr: UInt64): TArray<TRttiFieldInfo>;
@@ -1138,6 +1336,7 @@ begin
       ReadTypeInfoKindName(FieldTypeInfoAddr, FieldKind, FieldTypeName, Dummy);
 
     var FI: TRttiFieldInfo;
+    FI.DeclClass    := '';
     FI.Name         := FieldName;
     FI.TypeKind     := FieldKind;
     FI.TypeName     := FieldTypeName;

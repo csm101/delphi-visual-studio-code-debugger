@@ -33,6 +33,15 @@ function ClassMember_ReadTypeIdVLE(Data: PByte; DataSize, At: Int64;
 function ClassMember_ReadOffsetVLE(Data: PByte; DataSize, At: Int64;
   out Offset, BytesUsed: Integer): Boolean;
 
+/// <summary>Reads one variable-length number: the count of low 1 bits of the first
+/// byte is the count of bytes that follow it, and the bits above them are the value.</summary>
+/// <param name="Data">The file.</param>
+/// <param name="DataSize">Its size.</param>
+/// <param name="At">Where the number starts; moved past it.</param>
+/// <param name="Value">The number.</param>
+/// <returns>False when it is longer than five bytes or runs past the end.</returns>
+function Rsm_ReadVle(Data: PByte; DataSize: Int64; var At: Int64; out Value: UInt64): Boolean;
+
 // Decode one $2C/$2E/$31 record at Off. Returns False on shape mismatch.
 function ClassMember_TryDecode(Data: PByte; DataSize, Off: Int64;
   out M: TClassMember): Boolean;
@@ -74,6 +83,25 @@ function  SidecarReadStrArr(F: TStream): TArray<string>;
 procedure SidecarGuardCount(F: TStream; N: UInt64; MinBytesPerElem: UInt64 = 1);
 
 implementation
+
+function Rsm_ReadVle(Data: PByte; DataSize: Int64; var At: Int64; out Value: UInt64): Boolean;
+const
+  MAX_VLE_BYTES = 5;
+begin
+  Value := 0;
+  if (At < 0) or (At >= DataSize) then
+    Exit(False);
+  var Count := 1;
+  while (Count <= MAX_VLE_BYTES) and ((Data[At] and (1 shl (Count - 1))) <> 0) do
+    Inc(Count);
+  if (Count > MAX_VLE_BYTES) or (At + Count > DataSize) then
+    Exit(False);
+  for var I := Count - 1 downto 0 do
+    Value := (Value shl 8) or Data[At + I];
+  Value := Value shr Count;
+  Inc(At, Count);
+  Result := True;
+end;
 
 function ClassMember_IsMemberTag(B: Byte): Boolean;
 begin
@@ -149,6 +177,8 @@ end;
 
 function ClassMember_TryDecode(Data: PByte; DataSize, Off: Int64;
   out M: TClassMember): Boolean;
+const
+  METHOD_HAS_NO_PARAMETERS = $08;
 begin
   Result := False;
   M := Default(TClassMember);
@@ -191,11 +221,20 @@ begin
     $2E: begin
       M.Kind := cmkMethod;
       if After + 6 > Off + RecLen then Exit;
-      for var I := After + 3 to Off + RecLen - 3 do
-        if Data[I] = $E2 then begin
-          M.Hash := Data[I + 1] or (Data[I + 2] shl 8);
-          Exit(True);
-        end;
+      // [VMT slot] [body hash] 01 [flags]. The slot is $E2 (x64) or $E8 (x86)
+      // for a method that is not virtual, which is why it once passed for a
+      // marker: looked for as such, every virtual getter and every x86 one was
+      // missed.
+      var At := After + 3;
+      var Slot, BodyHash, Flags: UInt64;
+      if not Rsm_ReadVle(Data, DataSize, At, Slot) or (At + 2 >= Off + RecLen) then
+        Exit;
+      M.Hash := Data[At] or (Data[At + 1] shl 8);
+      Result := True;
+      if Rsm_ReadVle(Data, DataSize, At, BodyHash) and (At + 1 < DataSize) and (Data[At] = $01) then begin
+        Inc(At);
+        M.TakesArguments := Rsm_ReadVle(Data, DataSize, At, Flags) and ((Flags and METHOD_HAS_NO_PARAMETERS) = 0);
+      end;
     end;
     $31: begin
       M.Kind := cmkProperty;

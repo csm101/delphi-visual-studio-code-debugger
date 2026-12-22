@@ -269,6 +269,10 @@ type
                              // x64 leaf that has not stored the parameter yet,
                              // or never does): Address is 0, ValueValid False,
                              // and the value renders as `<Type: reason>`.
+    ExtentBytes: Integer;    // For a variable with no known type: how many bytes
+                             // it has at most, from the address of the next
+                             // symbol. 0 = not bounded, or the type is known.
+    TypeInfoAddr: UInt64;    // The type's RTTI in the debuggee, 0 = none known.
     SlotAddress: UInt64;     // 0 = the value is in its own slot, at Address.
                              // Otherwise the parameter was passed by reference
                              // under the type of the value (a const record, for
@@ -817,6 +821,16 @@ type
     // local -> Self.<name> -> global resolution priority.
     function  EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean;
+    /// <summary>The variable `UnitName.Name`.</summary>
+    /// <param name="UnitName">The unit; its last components are enough when only one unit ends
+    /// that way, as `Forms` for `Vcl.Forms`.</param>
+    /// <param name="Name">The variable.</param>
+    /// <param name="MayAbbreviate">Whether the last components are accepted at all.</param>
+    /// <param name="Value">The variable's value.</param>
+    /// <param name="Refusal">Why there is an answer but not one value: several variables match.</param>
+    /// <returns>True when exactly one variable matches.</returns>
+    function  EvaluateUnitGlobal(const UnitName, Name: string; MayAbbreviate: Boolean; out Value: TLocalValue;
+                out Refusal: string): Boolean;
 
     // --- Hardware watchpoints (debug registers) ------------------------------
     // The raw per-thread primitive and what the event pump saw. Increment 2 of
@@ -1023,7 +1037,7 @@ type
     // the NUL device, stdout and stderr go into a pipe forwarded through OnOutput
     // -- instead of the ones a console child receives from this process, which
     // are the DAP / MCP protocol channel.
-    procedure Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
+    procedure Launch(const CommandLine, WorkingDir: string; StopAtEntry, CaptureStdio: Boolean);
     // Attach to an already-running process. After return, debug events
     // flow as if we had launched it; the kernel injects an initial
     // breakpoint to mark "attach completed". Detach behaviour on

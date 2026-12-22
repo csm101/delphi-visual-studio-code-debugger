@@ -398,22 +398,10 @@ identifiers. Not blocking any current test.
   layout / member metadata to expand in the Variables tree. The current
   user type table only exposes a name string per type. Where do the
   fields live?
-- **Wide TypeId space in main-block locals (tag `0x20` / marker `0x46`)** —
-  the record's TypeId is VLE-encoded, and the *narrow* form resolves against
-  the user-type table by the usual `Idx = TypeId div 2 - 1` rule (`Res: Integer`
-  carries `$0006` → idx 2 → `Integer`, verified). The *wide* form does not
-  resolve against any table found so far: `TheWidget: TWidget` carries `$0401`
-  = 1025 while the table holds 246 entries, and neither `shr 1` (idx 255, out
-  of range) nor `shr 2` (idx 127 = `PVariant`) lands on `TWidget`. `TWidget` is
-  in neither the user-type table nor the unit's `$66` import list; its module
-  type id is `$62C9`. Same shape on Win32 with different values (`$03ED`), so
-  not a bitness artifact. Byte-level evidence is in `RSM_FIELD_OFFSETS.md`.
-  Candidates not yet dumped: the EXE-wide `$65`-anchored import table, and
-  whether the wide id is an offset rather than an index. Until this is
-  answered the parser leaves the hint empty rather than emitting a wrong name.
 - **`0xC6` global variant payload** — used for Delphi runtime globals
   (`ModuleIsLib`, …). Length and meaning of the payload after the tag
-  are unknown; the parser captures the name and abandons the rest.
+  are unknown; the parser captures the name and abandons the rest. The type of
+  such a variable is therefore reported as not known when TD32 is absent.
 - **Parameter-kind tags** — `0x20` (local), `0x22` (var/ref parameter),
   and `0x23` (out parameter, used for the hidden `Result` slot of
   var-out functions) are confirmed. `0x21` is suspected to be `const`
@@ -636,7 +624,9 @@ type is not. Its globals are packed at +0/+1/+2/+4, and a `Byte` holding 5 read
 back as `-1091589627` ($BEEFAA05) on BOTH bitnesses — the three following
 variables folded into the value, with nothing marking it unreliable.
 
-The read is now bounded by the distance to the next symbol
+(Since 0.10.1 such a global is refused, with its bytes in the message: without a
+type even the right bytes are not a value.) The read is now bounded by the
+distance to the next symbol
 (`ISymbolExtentProvider`, answered by the MAP, which is the only reader that
 enumerates publics by address). That is a fact, not an estimate: two symbols
 cannot overlap, so whatever lives at an address ends before the next one starts.
@@ -2139,25 +2129,32 @@ the type of the value"). None of these shows a wrong value for a record.
   larger than 4 bytes and which end without a readable `ret n` (12 in a large
   application). Shown as unavailable.
 - **Without TD32 the parameter is a raw slot.** With a `.rsm` alone the slot has
-  no type and shows its own number; `Pair.X` reports that it was not found.
-- **Rendering, not reading.** A static array shows its first element or a number
-  as its own text (its elements read right); `string[N]` with N < 255 and method
-  pointers show as numbers; a `Variant` local expands to fields that mean
-  nothing.
+  no type: its value is refused, and so is `Pair.X`.
+- **Rendering, not reading.** `string[N]` with N < 255 and method pointers show
+  as numbers; a `Variant` local expands to fields that mean nothing.
 
-## A step into an interface call steps over it — OPEN
+## Found while fixing names, types and indexed properties — OPEN
 
-Seen 2026-12-22 while testing steps into modules whose symbols are still being
-read (`StepInto_ThroughAnInterface_LandsAsWithTheSymbolsRead`), and independent
-of that: with everything read, on both bitnesses, a step into
-`Worker.AddThroughInterface(2)` lands on the next line. The call goes through
-the adjustor stub of the interface method table (it corrects `Self` and jumps to
-the method). The stub has no line, so `JudgeSingleStepLanding` takes it for
-sourceless code and runs to the return address. An import thunk
-(`jmp [memory]`) is stepped through; a stub of this kind would have to be
-recognised the same way, on x64 (an adjustment of `rcx` and a `jmp rel32`) and
-for each x86 calling convention (`Self` in `eax` or on the stack).
-`TDelphiRtti.ObjectFromInterfaceThunk` decodes them already for another purpose.
+Found 2026-12-22. The first two concern programs without TD32.
+
+- **Classes the `.rsm` does not describe.** Which ones varies with the bitness
+  (`TPersistent`, `TStream`, `TThread` are missing on Win64, `TRegGroups` on
+  Win32). RTTI still answers for published members, for fields with extended RTTI
+  and for casts. What only a class description has is refused.
+- **An `.rsm`-only field with attributes has a longer trailer** and is not
+  listed by the `.rsm` reader. RTTI supplies it when it has the field.
+- **The result type of an explicit call is assumed when it is not recorded.**
+  `Generic.GetPList()` is shown as an `Integer`; read through its property
+  (`Generic.PList`) the same getter has its type. The answer should be a refusal.
+- **Arithmetic on a string is pointer arithmetic**: `SomeString + 1` answers a
+  number instead of refusing.
+- **The address of a `var` parameter looks wrong in two places.** Read in the
+  code, not reproduced: `TDebugSession.GetDataBreakpointInfo` takes
+  `TLocalValue.DerefValue` for the address of the caller's variable, and
+  `EvaluateForFrame` takes `TExprValue.RawValue` when `DerefPtr` is set. Both are
+  the variable's VALUE; the address is `RawValue` of the first and `Address` of the
+  second. A watchpoint, and a memory view opened from a watch, would be on the
+  wrong bytes.
 
 ## Profiler and code coverage — what the plan still assumes
 

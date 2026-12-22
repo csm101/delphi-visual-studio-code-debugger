@@ -9,7 +9,7 @@ interface
 
 uses
   System.SysUtils, System.Math,
-  DebugInfoTypes, DebugInfoSet, DebugTarget, DelphiRtti, DapProtocol;
+  DebugInfoTypes, DebugInfoSet, DebugTarget, DelphiRtti, InstanceMembers, DapProtocol;
 
 const
   // Parser nesting a single expression may reach. Far past anything a person
@@ -58,6 +58,9 @@ type
     IsTypeRef:    Boolean;  // True when this is a bare TYPE reference (a class /
                             // type name used as a value), not an instance. Drives
                             // class-reference member access: `TFoo.ClassMethod`.
+    UntypedBytes: string;   // For a value with no known type, a note on its bytes.
+    Origin:       string;   // The symbol or member the value was read from, for
+                            // saying which one has no known type.
     IsIntLiteral: Boolean;  // True for an integer literal written in the
                             // expression. Such a literal is typed Int64 for
                             // storage, but that says nothing about the parameter
@@ -99,6 +102,11 @@ type
     // else in this codebase is bounded; these are now too.
     FDepth:     Integer;
     FCallCount: Integer;
+    FMembers:     TInstanceMembers;
+    FMembersAddr: UInt64;   // the object FMembers describes
+    // The last ApplyDot found the member it was asked for, even if its value
+    // could not be had: the name is taken, and nothing else may answer for it.
+    FMemberMatched: Boolean;
 
     // Tokenizer
     procedure SkipWS;
@@ -134,6 +142,9 @@ type
     // The body of ParseUnary. Split out only so ParseUnary itself can be the
     // depth guard for the `-` / `not` self-recursion.
     function  ParseUnaryInner: TExprValue;
+    function  IsLocalOrMember(const Name: string): Boolean;
+    function  IsDataGlobal(const Name: string): Boolean;
+    function  TryUnitQualified(const First: string; out Value: TExprValue): Boolean;
     function  ParsePrimary: TExprValue;
     function  MatchKeyword(const KW: string): Boolean;
     function  ApplyArith(const L, R: TExprValue; const Op: string): TExprValue;
@@ -204,20 +215,29 @@ type
     // Target-width pointer read that yields 0 rather than failing, for the
     // "try this address too" probes where an unreadable address is just a miss.
     function  ReadPointerOrZero(Addr: UInt64): UInt64;
+    // The object Base denotes, for member lookup. False for anything that is not
+    // a reference to a live instance -- a record included, even when its first
+    // field happens to hold one.
+    function  IsInstance(const Base: TExprValue): Boolean;
+    // The members of a live object, class by class. Owned by the evaluator and
+    // kept for the last object asked about: a chain asks several times.
+    function  MembersOf(const Base: TExprValue): TInstanceMembers;
+    function  IsClassOf(const ClassName: string; const Base: TExprValue): Boolean;
     // `Obj[X]` on a class instance: finds the class's `default` array property,
-    // walking the ancestor chain (TStringList's default is TStrings.Strings).
-    // False when the receiver is not an instance or no ancestor declares one.
-    function  TryFindDefaultProperty(const Base: TExprValue;
-                out PropName, DeclClass, PropType: string;
-                out PropKind: Byte; out PropSize: Integer): Boolean;
+    // from the declared class up (TStringList's default is TStrings.Strings).
+    // False when the receiver is not an instance or no class declares one.
+    function  TryFindDefaultProperty(const Base: TExprValue; out Prop: TInstanceMember): Boolean;
     // True when `PropName` is a known INDEXED property of Base's class (or an
     // ancestor). Lets `obj.Prop[i]` skip the speculative zero-argument getter
-    // call: if the member is indexed, `[i]` is its argument, full stop. On a hit
-    // `PropType` is its declared return type, passed on so the call decodes the
-    // result by the DECLARED type rather than guessing from the getter's locals.
-    function  IsKnownIndexedProperty(const Base: TExprValue;
-                const PropName: string; out PropType: string;
-                out PropKind: Byte; out PropSize: Integer): Boolean;
+    // call: if the member is indexed, `[i]` is its argument, full stop.
+    function  IsKnownIndexedProperty(const Base: TExprValue; const PropName: string;
+                out Prop: TInstanceMember): Boolean;
+    // Calls the getter of an array property with its indices.
+    function  ApplyIndexedProperty(const Base: TExprValue; const Prop: TInstanceMember;
+                const Indices: TArray<TExprValue>): TExprValue;
+    // The address of a getter whose class is a generic instantiation, where only
+    // its link name says which one; 0 for every other getter.
+    function  GetterAddressByLinkName(const Prop: TClassMember): UInt64;
     function  ApplyVarArrayIndex(const Base: TExprValue; const Indices: TArray<Int64>): TExprValue;
     // Static Pascal array `array[lo..hi, ...] of T` (possibly multi-dim).
     function  IsStaticArrayHint(const H: string): Boolean;
@@ -239,7 +259,11 @@ type
                 // ReturnKindHint drives the RAX/XMM0/var-out ABI choice and
                 // ReturnSizeHint sizes the var-out slot for a record/set return.
                 ReturnKindHint: Byte = 0;
-                ReturnSizeHint: Integer = 0): TExprValue;
+                ReturnSizeHint: Integer = 0;
+                // The routine itself, when the caller has already resolved it.
+                KnownVA: UInt64 = 0;
+                // `inherited M`: call the method named, not its override.
+                NonVirtual: Boolean = False): TExprValue;
     // `TClassName.Member[(args)]` on a bare class reference (Base.IsTypeRef).
     // Invokes a class method / class function with Self = the class VMT.
     function  ApplyClassRefMember(const ClassName, Member: string;
@@ -254,6 +278,8 @@ type
 
     // Value construction
     function  InvalidValue(const Msg: string): TExprValue;
+    function  IsUntyped(const V: TExprValue): Boolean;
+    function  UntypedValue(const V: TExprValue): TExprValue;
     function  LocalToExpr(const L: TLocalValue): TExprValue;
     function  ResolveIdent(const Name: string): TExprValue;
     // `$exception` -- the exception in scope right now, as an ordinary
@@ -305,6 +331,7 @@ type
     constructor Create(const Debugger: IDebugTarget; Rtti: TDelphiRtti = nil;
                        DebugInfo: TDebugInfoSet = nil;
                        AllowCalls: Boolean = True);
+    destructor Destroy; override;
     function Evaluate(const Expr: string; out Val: TExprValue): Boolean;
     // Set after Create when a denied-method veto applies (a watch / Debug
     // Console evaluation, where calls are allowed but a safelist deny still
@@ -350,6 +377,12 @@ begin
 end;
 
 { Tokenizer }
+
+destructor TExprEvaluator.Destroy;
+begin
+  FMembers.Free;
+  inherited Destroy;
+end;
 
 procedure TExprEvaluator.SkipWS;
 begin
@@ -576,6 +609,24 @@ begin
     Result.RawValue := LastError;
 end;
 
+function TExprEvaluator.IsUntyped(const V: TExprValue): Boolean;
+begin
+  Result := V.IsValid and (V.TypeHint = '') and (V.ValueKind = 0);
+end;
+
+function TExprEvaluator.UntypedValue(const V: TExprValue): TExprValue;
+// The bytes are there and what they mean is not known. Only a cast or `@` can
+// use such a value; everything else would be computing with a guess.
+begin
+  var Reason := 'its type is not in the loaded debug information';
+  if FDebugInfo <> nil then
+    Reason := FDebugInfo.WhyTypeIsUnknown;
+  var Name := V.Origin;
+  if Name = '' then
+    Name := FExpr;
+  Result := InvalidValue(Format('<%s: %s%s>', [Name, Reason, V.UntypedBytes]));
+end;
+
 function TExprEvaluator.LocalToExpr(const L: TLocalValue): TExprValue;
 begin
   // A local the debugger knows it cannot read here: the reason is the error.
@@ -583,6 +634,8 @@ begin
     Exit(InvalidValue(Format('<%s: %s>', [L.TypeHint, L.Unavailable])));
   Result          := Default(TExprValue);
   Result.TypeHint    := L.TypeHint;
+  Result.Origin      := L.Name;
+  Result.UntypedBytes := UntypedBytesNote(L);
   Result.ValueKind     := L.TypeKind;
   Result.ParamStatus   := L.ParamStatus;
   Result.IsSymbolRef   := True;
@@ -598,6 +651,10 @@ begin
     Result.RawValue := L.RawValue;
     Result.IsValid  := L.ValueValid;
   end;
+  // What `Self` is does not depend on the debug information: a method's own
+  // object. In a class method it is a class reference, which this does not match.
+  if IsUntyped(Result) and SameText(L.Name, 'Self') and (FRtti <> nil) and FRtti.IsClassInstance(Result.RawValue) then
+    Result.TypeHint := FRtti.GetInstanceClassName(Result.RawValue);
 end;
 
 function TExprEvaluator.TryGetRegister(const Regs: TRegisterSnapshot;
@@ -654,8 +711,9 @@ begin
     Exit(LocalToExpr(LV));
 
   if not SameText(Name, 'Self') and FDebugger.EvaluateLocalName('Self', SelfLV) then begin
+    FMemberMatched := False;
     Result := ApplyDot(LocalToExpr(SelfLV), Name);
-    if Result.IsValid then
+    if Result.IsValid or FMemberMatched then
       Exit;
   end;
 
@@ -711,6 +769,8 @@ begin
     Exit(InvalidValue(Format(
       '<%s: threadvar -- per-thread storage is not resolved yet>', [Name])));
 
+  if (FDebugInfo <> nil) and FDebugInfo.AreSymbolsStillLoading then
+    Exit(InvalidValue(Format('<%s: not found; the symbols are still loading>', [Name])));
   Result := InvalidValue(Format('<%s: not found>', [Name]));
 end;
 
@@ -1077,85 +1137,83 @@ end;
 
 { Indexing }
 
-function TExprEvaluator.TryFindDefaultProperty(const Base: TExprValue;
-  out PropName, DeclClass, PropType: string;
-  out PropKind: Byte; out PropSize: Integer): Boolean;
+function TExprEvaluator.IsInstance(const Base: TExprValue): Boolean;
 begin
-  Result    := False;
-  PropName  := '';
-  DeclClass := '';
-  PropType  := '';
-  PropKind  := 0;
-  PropSize  := 0;
-  if (FRtti = nil) or (FDebugInfo = nil) or (not Base.IsValid) then
-    Exit;
-  if not FRtti.IsClassInstance(Base.RawValue) then
-    Exit;
-
-  for var ClassName in FRtti.GetClassChainNames(Base.RawValue) do begin
-    var Members: TArray<TClassMember>;
-    if not FDebugInfo.GetClassMembers(ClassName, Members) then
-      Continue;
-    for var M in Members do
-      if (M.Kind = cmkProperty) and M.IsDefaultProperty and (M.Name <> '') then begin
-        PropName := M.Name;
-        PropType := M.TypeName;
-        PropKind := M.TypeKind;
-        PropSize := M.TypeSize;
-        // The member list of a class already includes its inherited members, so
-        // the flag may be found while scanning a descendant. Dispatch against
-        // the class that DECLARES it when that is known, since the getter's
-        // symbol lives there.
-        if M.DeclClass <> '' then
-          DeclClass := M.DeclClass
-        else
-          DeclClass := ClassName;
-        Exit(True);
-      end;
-  end;
+  if (FRtti = nil) or not Base.IsValid or Base.IsTypeRef or (Base.RawValue < 65536) then
+    Exit(False);
+  if IsByValueAggregate(Base.TypeHint) then
+    Exit(False);
+  Result := FRtti.IsClassInstance(Base.RawValue);
 end;
 
-function TExprEvaluator.IsKnownIndexedProperty(const Base: TExprValue;
-  const PropName: string; out PropType: string;
-  out PropKind: Byte; out PropSize: Integer): Boolean;
+function TExprEvaluator.MembersOf(const Base: TExprValue): TInstanceMembers;
 begin
-  Result   := False;
-  PropType := '';
-  PropKind := 0;
-  PropSize := 0;
-  if (FRtti = nil) or (FDebugInfo = nil) or (not Base.IsValid) then
-    Exit;
-  if not FRtti.IsClassInstance(Base.RawValue) then
-    Exit;
-  for var ClassName in FRtti.GetClassChainNames(Base.RawValue) do begin
-    var Members: TArray<TClassMember>;
-    if not FDebugInfo.GetClassMembers(ClassName, Members) then
-      Continue;
-    for var M in Members do begin
-      if (M.Kind <> cmkProperty) or not SameText(M.Name, PropName) then
-        Continue;
-      if M.IsIndexed then begin
-        PropType := M.TypeName;
-        PropKind := M.TypeKind;
-        PropSize := M.TypeSize;
-        Exit(True);
-      end;
-      // IsIndexed can be lost when the class FIELDLIST is empty (RSM fallback /
-      // a BPL type). A getter that TAKES parameters is an indexed property just
-      // the same: `[...]` are its arguments, not a post-index of its result.
-      if M.GetterName <> '' then begin
-        var GParams: TArray<TMethodParam>;
-        var GHasSelf: Boolean;
-        if FDebugInfo.TryGetMethodParams(ClassName, M.GetterName, GParams, GHasSelf) and
-           (Length(GParams) > 0) then begin
-          PropType := M.TypeName;
-          PropKind := M.TypeKind;
-          PropSize := M.TypeSize;
-          Exit(True);
-        end;
-      end;
-    end;
+  if (FMembers = nil) or (FMembersAddr <> Base.RawValue) then begin
+    FreeAndNil(FMembers);
+    FMembers     := TInstanceMembers.Create(FRtti, FDebugInfo, nil, Base.RawValue, FDebugger.ImageBase);
+    FMembersAddr := Base.RawValue;
   end;
+  Result := FMembers;
+end;
+
+function TExprEvaluator.IsClassOf(const ClassName: string; const Base: TExprValue): Boolean;
+// The object's class or an ancestor, by its own RTTI: the debug information may
+// not describe a class whose unit has none.
+begin
+  if not IsInstance(Base) then
+    Exit(False);
+  for var Level in MembersOf(Base).Levels do
+    if SameText(Level.Name, ClassName) then
+      Exit(True);
+  Result := False;
+end;
+
+function TExprEvaluator.TryFindDefaultProperty(const Base: TExprValue; out Prop: TInstanceMember): Boolean;
+begin
+  Result := (FDebugInfo <> nil) and IsInstance(Base) and
+            MembersOf(Base).TryFindDefault(Base.TypeHint, Prop);
+end;
+
+function TExprEvaluator.IsKnownIndexedProperty(const Base: TExprValue; const PropName: string;
+  out Prop: TInstanceMember): Boolean;
+begin
+  if (FDebugInfo = nil) or not IsInstance(Base) then
+    Exit(False);
+  if not MembersOf(Base).TryFind(PropName, Base.TypeHint, Prop) then
+    Exit(False);
+  if (Prop.Source <> msDebugInfo) or (Prop.Member.Kind <> cmkProperty) then
+    Exit(False);
+  if Prop.Member.IsIndexed then
+    Exit(True);
+  // IsIndexed can be lost when the class FIELDLIST is empty (RSM fallback /
+  // a BPL type). A getter that TAKES parameters is an indexed property just
+  // the same: `[...]` are its arguments, not a post-index of its result.
+  if Prop.Member.GetterName = '' then
+    Exit(False);
+  var GetterParams: TArray<TMethodParam>;
+  var HasSelf: Boolean;
+  Result := FDebugInfo.TryGetMethodParams(Prop.DeclClass, Prop.Member.GetterName, GetterParams, HasSelf) and
+            (Length(GetterParams) > 0);
+end;
+
+function TExprEvaluator.GetterAddressByLinkName(const Prop: TClassMember): UInt64;
+begin
+  Result := 0;
+  var Rva: UInt64;
+  if (Prop.GetterSymbol <> '') and FDebugInfo.FindRoutineByLinkName(Prop.GetterSymbol, Rva) then
+    Result := FDebugger.RvaToVA(Rva);
+end;
+
+function TExprEvaluator.ApplyIndexedProperty(const Base: TExprValue; const Prop: TInstanceMember;
+  const Indices: TArray<TExprValue>): TExprValue;
+begin
+  var Member := Prop.Member;
+  var Routine := Member.Name;   // the property's own name: ApplyMethodCall binds it to its getter
+  var GetterVA := GetterAddressByLinkName(Member);
+  if GetterVA <> 0 then
+    Routine := Member.GetterName;
+  Result := ApplyMethodCall(Base, Routine, Indices, Prop.DeclClass, Member.TypeName, 0, False, False,
+              Member.TypeKind, Member.TypeSize, GetterVA);
 end;
 
 function TExprEvaluator.ApplyIndex(const Base: TExprValue; Idx: Int64): TExprValue;
@@ -1555,7 +1613,8 @@ function TExprEvaluator.ApplyMethodCall(const Base: TExprValue;
   const MethodName: string; const Args: TArray<TExprValue>;
   const ExplicitClass: string; const ReturnTypeHint: string;
   ClassRefSelf: UInt64; ForceClassMethod: Boolean;
-  Speculative: Boolean; ReturnKindHint: Byte; ReturnSizeHint: Integer): TExprValue;
+  Speculative: Boolean; ReturnKindHint: Byte; ReturnSizeHint: Integer;
+  KnownVA: UInt64; NonVirtual: Boolean): TExprValue;
 
   // Authoritative return-type lookup: every Delphi function records its
   // `Result` slot as a local in the procedure's $28 RSM record. Var-out
@@ -1648,6 +1707,7 @@ function TExprEvaluator.ApplyMethodCall(const Base: TExprValue;
 var
   ClassName, FullName: string;
   FuncVA: UInt64;
+  ClassesToAsk: TArray<string>;   // the receiver's classes, in lookup order
   Rax, Xmm0: UInt64;
   Slot: UInt64;
   WantsFloatReturn, WantsStringReturn: Boolean;
@@ -1730,32 +1790,43 @@ begin
       ClassName := ExplicitClass
     else
       ClassName := FRtti.GetInstanceClassName(Base.RawValue);
+    // Which class of the object the lookup starts from: the one the source code
+    // sees, whose method wins over a descendant's that merely has its name.
+    var SeenAs := ExplicitClass;
+    if (SeenAs = '') and not ForceClassMethod then
+      SeenAs := Base.TypeHint;
+    if not ForceClassMethod then begin
+      var Levels := MembersOf(Base).Levels;
+      for var Level in MembersOf(Base).SearchOrder(SeenAs) do
+        ClassesToAsk := ClassesToAsk + [Levels[Level].Name];
+      if (ExplicitClass = '') and (ClassesToAsk <> nil) then
+        ClassName := ClassesToAsk[0];
+    end;
     if ClassName = '' then
       Exit(InvalidValue('<receiver has no class name>'));
     FullName := ClassName + '.' + MethodName;
   end;
-  if not FDebugger.TryResolveSymbolVA(FullName, FuncVA) then begin
+  FuncVA := KnownVA;
+  if (FuncVA = 0) and not FDebugger.TryResolveSymbolVA(FullName, FuncVA) then begin
     // Inherited method: the symbol lives under the class that DECLARES it, not
     // under the receiver's runtime class. `dataset.FieldByName('X')` on a
     // TAppDataSet must resolve TDataSet.FieldByName; looking only under the
-    // runtime class made every inherited method uncallable, and an explicit
-    // cast did not help because the cast does not change the receiver's class.
+    // runtime class made every inherited method uncallable.
     //
     // Walked over the RUNTIME chain rather than a debug-info one so it works
     // for classes whose declaring module has no symbols of its own.
-    if (not IsFreeProc) and (not ForceClassMethod) and (FRtti <> nil) then
-      for var Ancestor in FRtti.GetClassChainNames(Base.RawValue) do begin
-        if SameText(Ancestor, ClassName) then
-          Continue;
-        var Inherited_ := Ancestor + '.' + MethodName;
-        if FDebugger.TryResolveSymbolVA(Inherited_, FuncVA) then begin
-          DapLog(Format('  inherited method HIT "%s" (receiver class "%s")',
-            [Inherited_, ClassName]));
-          FullName  := Inherited_;
-          ClassName := Ancestor;
-          Break;
-        end;
+    for var Ancestor in ClassesToAsk do begin
+      if SameText(Ancestor, ClassName) then
+        Continue;
+      var Inherited_ := Ancestor + '.' + MethodName;
+      if FDebugger.TryResolveSymbolVA(Inherited_, FuncVA) then begin
+        DapLog(Format('  inherited method HIT "%s" (receiver class "%s")',
+          [Inherited_, ClassName]));
+        FullName  := Inherited_;
+        ClassName := Ancestor;
+        Break;
       end;
+    end;
   end;
 
   if FuncVA = 0 then begin
@@ -1764,6 +1835,7 @@ begin
     // property whose getter is a different method name (e.g. GetLevel),
     // redirect through the class-member table: look up the property by
     // the requested member name, then dispatch on its GetterName.
+    var Getter := '';
     if (not IsFreeProc) and (FDebugInfo <> nil) then begin
       var Members: TArray<TClassMember>;
       var GotMembers := FDebugInfo.GetClassMembers(ClassName, Members);
@@ -1779,7 +1851,8 @@ begin
              (Members[I].Kind = cmkProperty) then begin
             // Path A: TD32-derived demangled getter name (already populated).
             if Members[I].GetterName <> '' then begin
-              FullName := ClassName + '.' + Members[I].GetterName;
+              Getter   := Members[I].GetterName;
+              FullName := ClassName + '.' + Getter;
               if FDebugger.TryResolveSymbolVA(FullName, FuncVA) then begin
                 DapLog(Format('  IdxPropFB pathA HIT FullName="%s"', [FullName]));
                 Break;
@@ -1803,7 +1876,8 @@ begin
             for var J := 0 to High(Members) do
               if (Members[J].Hash = Members[I].GetterHash) and
                  (Members[J].Kind = cmkMethod) and (Members[J].Name <> '') then begin
-                FullName := ClassName + '.' + Members[J].Name;
+                Getter   := Members[J].Name;
+                FullName := ClassName + '.' + Getter;
                 if FDebugger.TryResolveSymbolVA(FullName, FuncVA) then begin
                   DapLog(Format('  IdxPropFB pathB HIT FullName="%s"', [FullName]));
                   Break;
@@ -1814,9 +1888,24 @@ begin
           end;
       end;
     end;
-    if not FDebugger.TryResolveSymbolVA(FullName, FuncVA) then
+    // The getter of a property may itself be inherited, or abstract where the
+    // property is declared and only implemented further down.
+    if FuncVA = 0 then
+      for var Candidate in ClassesToAsk do
+        if (Getter <> '') and FDebugger.TryResolveSymbolVA(Candidate + '.' + Getter, FuncVA) then begin
+          ClassName := Candidate;
+          FullName  := Candidate + '.' + Getter;
+          Break;
+        end;
+    if (FuncVA = 0) and (Getter <> '') then
+      Exit(InvalidValue(Format('<%s.%s: its getter %s has no symbol in the loaded debug information>',
+        [ClassName, MethodName, Getter])));
+    if (FuncVA = 0) and not FDebugger.TryResolveSymbolVA(FullName, FuncVA) then
       Exit(InvalidValue(Format('<%s not found>', [FullName])));
   end;
+  // A virtual or dynamic method runs its override, as the call in the source does.
+  if (not IsFreeProc) and (not ForceClassMethod) and (not NonVirtual) then
+    FuncVA := FRtti.ResolveOverride(Base.RawValue, ClassName, FuncVA);
 
   // A bare name that is actually a DATA global (a unit `var`, e.g. SampleApp's
   // cross-binary `Globals` in libSharedFormsD29.bpl) must be READ, not invoked.
@@ -1836,6 +1925,8 @@ begin
   end;
   if IsFreeProc and (not FDebugger.AddressIsExecutable(FuncVA)) then
     Exit(InvalidValue(Format('<%s is not a callable procedure>', [FullName])));
+  if IsFreeProc and (FRtti <> nil) and FRtti.IsClassSymbol(FuncVA) then
+    Exit(InvalidValue(Format('<%s is a class, not a procedure>', [FullName])));
 
   // First try the RSM: if a property in the same class binds to this method
   // by hash, take the return ABI from the property's typeId. This catches
@@ -1876,16 +1967,20 @@ begin
     var HintKind := TypeNameToKind(ReturnTypeHint);
     if not IsManagedReturnKind(HintKind) and (ReturnKindHint <> TK_UNKNOWN) then
       HintKind := ReturnKindHint;
+    // A class the type tables do not describe still has a VMT with a symbol.
+    var ClassVmt: UInt64;
+    if (HintKind = TK_UNKNOWN) and FDebugger.TryResolveClassRef(ReturnTypeHint, ClassVmt) then
+      HintKind := TK_CLASS;
     if HintKind <> TK_UNKNOWN then begin
       RetTypeName     := ReturnTypeHint;
       RetKind         := HintKind;
       HaveBoundReturn := True;
-    end else if not HaveBoundReturn then begin
-      // No resolvable kind and nothing from the probe: keep the name so the
-      // formatter at least has a type hint, and let the ABI default to RAX.
-      RetTypeName     := ReturnTypeHint;
-      RetKind         := TK_UNKNOWN;
-    end;
+    end else if not HaveBoundReturn then
+      // How a value comes back depends on what it is: called as if it were a
+      // plain number, a function that returns a string or a record writes its
+      // result through an argument nobody passed.
+      Exit(InvalidValue(Format('<%s: not called, the loaded debug information does not describe the type it returns, %s>',
+        [FullName, ReturnTypeHint])));
   end else if ReturnKindHint <> TK_UNKNOWN then begin
     // No declared name, but the member carried an id-resolved kind.
     RetKind         := ReturnKindHint;
@@ -1975,7 +2070,10 @@ begin
     // TD32 types a managed dynamic-array Result as `^Element` (it has no
     // distinct dyn-array encoding). Such a function still returns via the hidden
     // var-out slot, so route it through the same slot-deref path as a dyn-array.
-    if RetTypeName.StartsWith('^') then
+    // A pointer to a pointer is none of those: `PList: ^TArray<T>` comes back in
+    // the register, and the slot nobody wrote to read as nil.
+    if RetTypeName.StartsWith('^') and
+       not (RetTypeName.StartsWith('^^') and (ReturnKindHint = TK_POINTER)) then
       WantsStringReturn := True;
   end else if Length(Args) > 0 then begin
     // Fallback heuristic: dispatch on first arg's declared TypeHint.
@@ -2146,6 +2244,11 @@ begin
       Result.TypeHint := 'Integer';
     Result.RawValue := Rax;
     Result.Size     := 8;
+    // On x86 the result is EDX:EAX, and EDX is part of it for a 64-bit type
+    // only: else it is whatever the routine left there.
+    if (FDebugger.TargetLayout.PointerSize = 4) and not SmallRecInRax and
+       not (HaveBoundReturn and (RetKind = TK_INT64)) then
+      Result.RawValue := Rax and $FFFFFFFF;
   end;
   Result.IsValid := True;
 end;
@@ -2182,6 +2285,9 @@ end;
 //   3. Qualified-name lookup (e.g. `ComputeNested.X`) for nested-proc
 //      parent locals -- handled by `EvaluateName`.
 function TExprEvaluator.ApplyDot(const Base: TExprValue; const Field: string): TExprValue;
+type
+  TAccessorLookup = reference to function(const Accepts: TFunc<TClassMember, Boolean>;
+    out Accessor: TClassMember): Boolean;
 
   // Returns the storage size for a primitive Delphi type identified by its
   // TypeKind plus optional TypeName. Strings, classes and dynamic arrays are
@@ -2222,6 +2328,7 @@ function TExprEvaluator.ApplyDot(const Base: TExprValue; const Field: string): T
   begin
     Result := Default(TExprValue);
     Result.TypeHint     := F.TypeName;
+    Result.Origin       := F.Name;
     Result.Address      := F.FieldAddr;
     Result.TypeInfoAddr := F.TypeInfoAddr;
     Size := PrimTypeSize(F.TypeName);
@@ -2448,10 +2555,8 @@ function TExprEvaluator.ApplyDot(const Base: TExprValue; const Field: string): T
     Size: Integer;
   begin
     Result := Default(TExprValue);
-    if M.TypeName <> '' then
-      Result.TypeHint := M.TypeName
-    else
-      Result.TypeHint := 'Pointer';
+    Result.TypeHint := M.TypeName;
+    Result.Origin   := M.Name;
     // The member's resolved kind travels with the value. It is what separates a
     // flattened dynamic array from a genuine typed pointer -- both spelled `^T`
     // -- and dropping it made `MRec.Tags` evaluate to a bare address while
@@ -2498,129 +2603,148 @@ function TExprEvaluator.ApplyDot(const Base: TExprValue; const Field: string): T
     Result := InvokeGetter(FuncVA, ObjAddr, P);
   end;
 
-  function TryResolveViaRsm(const Field: string; out V: TExprValue): Boolean;
-  var
-    ClassName: string;
-    Members:   TArray<TClassMember>;
+  // Reads a member the debug information describes: a field, or a property
+  // through whatever its record names. FindAccessor looks up the field or the
+  // method a property is bound to.
+  function ResolveDebugMember(ObjAddr: UInt64; const M: TClassMember; const DeclClass: string;
+    const FindAccessor: TAccessorLookup): TExprValue;
+  begin
+    if M.Kind = cmkField then
+      Exit(ResolveRsmField(ObjAddr, M));
+
+    // TD32 names a method getter explicitly. It leaves member hashes 0 and
+    // FieldOffset 0 for those, so the name comes first.
+    // The id-resolved return kind/size choose the getter's ABI; the return type
+    // NAME two same-named types would share.
+    if M.GetterName <> '' then
+      Result := ApplyMethodCall(Base, M.GetterName, [], DeclClass, M.TypeName, 0, False, False,
+                  M.TypeKind, M.TypeSize, GetterAddressByLinkName(M))
+    else begin
+      var Accessor: TClassMember;
+      // RSM: bound by a NON-ZERO getter hash to a field or a method.
+      var GetterHash := M.GetterHash;
+      var IsBoundByHash := (GetterHash <> 0) and FindAccessor(
+        function(Candidate: TClassMember): Boolean
+        begin
+          Result := (Candidate.Hash = GetterHash) and (Candidate.Kind in [cmkField, cmkMethod]);
+        end, Accessor);
+      if IsBoundByHash and (Accessor.Kind = cmkMethod) then begin
+        var AccessorClass := Accessor.DeclClass;
+        if AccessorClass = '' then
+          AccessorClass := DeclClass;
+        Exit(ResolveRsmMethodProp(ObjAddr, M, Accessor, AccessorClass));
+      end;
+      var FieldName := 'F' + M.Name;
+      if IsBoundByHash then
+        Result := ResolveRsmField(ObjAddr, Accessor)
+      else if M.FieldOffset > 0 then begin
+        // Field-backed property carrying the field's byte offset itself.
+        Accessor := M;
+        Accessor.Kind := cmkField;
+        Result := ResolveRsmField(ObjAddr, Accessor);
+      end
+      // `read FName`: TD32 sometimes loses the offset AND the getter (measured on
+      // Exception.Message, which is backed by FMessage).
+      else if FindAccessor(
+        function(Candidate: TClassMember): Boolean
+        begin
+          Result := (Candidate.Kind = cmkField) and SameText(Candidate.Name, FieldName);
+        end, Accessor) then
+        Result := ResolveRsmField(ObjAddr, Accessor)
+      else
+        Exit(InvalidValue(Format('<%s.%s: the loaded debug information does not say how this property is read>',
+          [DeclClass, M.Name])));
+    end;
+    // The getter's own outcome, value or specific error, is the answer.
+    if Result.IsValid and (M.TypeName <> '') then
+      Result.TypeHint := M.TypeName;
+    if Result.IsValid and (M.TypeKind = TK_DYNARRAY) then
+      Result.ValueKind := TK_DYNARRAY;
+  end;
+
+  // A member of a live object. True when a class of the object declares Field,
+  // whether or not it could be read: V then carries the value or the reason.
+  function TryResolveOnInstance(out V: TExprValue): Boolean;
+  begin
+    V := Default(TExprValue);
+    var Members := MembersOf(Base);
+    var Found: TInstanceMember;
+    var HasMember := Members.TryFind(Field, Base.TypeHint, Found);
+    // A method declared nearer than the field or property hides it, and named
+    // without parentheses it is a call. One that takes arguments must not be
+    // called without them.
+    if FDebugInfo <> nil then begin
+      var Order := Members.SearchOrder(Base.TypeHint);
+      for var Distance := 0 to High(Order) do begin
+        if HasMember and (Distance >= Found.Distance) then
+          Break;
+        var ClassName := Members.Levels[Order[Distance]].Name;
+        var Params: TArray<TMethodParam>;
+        var HasSelf: Boolean;
+        if not FDebugInfo.TryGetMethodParams(ClassName, Field, Params, HasSelf) then
+          Continue;
+        if Length(Params) = 0 then
+          V := ApplyMethodCall(Base, Field, [], ClassName)
+        else
+          V := InvalidValue(Format('<%s.%s requires %d argument(s)>', [ClassName, Field, Length(Params)]));
+        Exit(True);
+      end;
+    end;
+    if not HasMember then
+      Exit(False);
+
+    case Found.Source of
+      msRttiProperty: V := ResolveProperty(Base.RawValue, Found.Prop);
+      msRttiField:    V := ReadFieldValue(Found.Field);
+      msDebugInfo:
+        V := ResolveDebugMember(Base.RawValue, Found.Member, Found.DeclClass,
+          function(const Accepts: TFunc<TClassMember, Boolean>; out Accessor: TClassMember): Boolean
+          begin
+            var Bound: TInstanceMember;
+            Result   := Members.TryFindDeclared(Found.Level, Accepts, Bound);
+            Accessor := Bound.Member;
+          end);
+    end;
+    Result := True;
+  end;
+
+  // A member of a record, or of a class value whose VMT is not recognisable:
+  // only the declared type says what is there.
+  function TryResolveByDeclaredType(out V: TExprValue): Boolean;
   begin
     Result := False;
     V      := Default(TExprValue);
-    if FDebugInfo = nil then begin
-      DapLog(Format('  RsmDot: FDebugInfo=nil for "%s"', [Field]));
+    if (FDebugInfo = nil) or (Base.TypeHint = '') then
       Exit;
-    end;
-    if FRtti = nil then begin
-      DapLog(Format('  RsmDot: FRtti=nil for "%s"', [Field]));
+    var Members: TArray<TClassMember>;
+    if not FDebugInfo.GetClassMembers(Base.TypeHint, Members) then
       Exit;
-    end;
-    ClassName := FRtti.GetInstanceClassName(Base.RawValue);
-    // Decide whether Base is a class instance pointer (member offset added
-    // to RawValue, the actual heap pointer) or an inline value (record,
-    // struct) where the bytes live at Base.Address and member offsets
-    // add to Address. The runtime VMT check disambiguates: when it
-    // succeeds we're on a class, otherwise treat as a record / inline
-    // value. Without this split, accessing `FPoint.X` on a TPoint3D
-    // field falls into the class branch and reads from `floatBits + 0`
-    // -- garbage -- instead of `recordAddress + 0`.
-    var IsClass: Boolean := (ClassName <> '') and
-                             FRtti.IsClassInstance(Base.RawValue);
-    if ClassName = '' then
-      ClassName := Base.TypeHint;
-    DapLog(Format('  RsmDot field="%s" Base.Raw=$%x Base.Addr=$%x ClassName="%s" BaseHint="%s" IsClass=%s',
-      [Field, Base.RawValue, Base.Address, ClassName, Base.TypeHint,
-       BoolToStr(IsClass, True)]));
-    if ClassName = '' then Exit;
-    // Disambiguate a bare class name shared by two units (Data.DB.TFields vs the
-    // nested System.Classes.TFieldsCache.TFields) by the OBJECT's real instance
-    // size, read from its VMT. Without it, member resolution and expansion used
-    // whichever record was indexed first and showed the wrong class's fields.
-    var InstSize := 0;
-    if IsClass then
-      InstSize := FRtti.GetInstanceSize(Base.RawValue);
-    if not FDebugInfo.GetClassMembers(ClassName, Members, InstSize) then begin
-      DapLog(Format('  RsmDot: no class members for "%s"', [ClassName]));
+    // The bytes of a record are AT its address; a class variable holds the
+    // address of the object. Adding a record's member offset to its first eight
+    // bytes read `floatBits + 0` for the X of a TPoint3D.
+    var ObjAddr := Base.Address;
+    if FDebugInfo.LookupTypeKind(Base.TypeHint) = TK_CLASS then
+      ObjAddr := Base.RawValue;
+    if ObjAddr = 0 then
       Exit;
-    end;
-    DapLog(Format('  RsmDot: class "%s" has %d members', [ClassName, Length(Members)]));
-
-    var ObjAddr: UInt64;
-    if IsClass then
-      ObjAddr := Base.RawValue
-    else
-      ObjAddr := Base.Address;
-    if ObjAddr = 0 then Exit;
-
-    for var I := 0 to High(Members) do begin
-      if not SameText(Members[I].Name, Field) then Continue;
-      case Members[I].Kind of
-        cmkField: begin
-          V := ResolveRsmField(ObjAddr, Members[I]);
-          Exit(True);
-        end;
-        cmkProperty: begin
-          // TD32 names a method getter explicitly -> method-backed; invoke it
-          // FIRST. TD32 leaves member hashes 0 and FieldOffset 0 for getter
-          // properties, so neither the hash match nor the FieldOffset fallback
-          // below could classify it (and a 0 = 0 hash match would falsely bind
-          // it to the first field). RSM carries no GetterName, so this is
-          // TD32-only; RSM keeps the hash path.
-          if Members[I].GetterName <> '' then begin
-            // Resolve the getter against its DECLARING class (DeclClass), so an
-            // INHERITED getter (e.g. TComponent.GetComponentCount on a
-            // TApplication instance) is found under the right class symbol.
-            // Pass the id-resolved return kind/size (from GetClassMembers) so the
-            // getter's ABI is chosen deterministically, not by re-looking-up the
-            // return type NAME (which two same-named types would share).
-            V := ApplyMethodCall(Base, Members[I].GetterName, [], Members[I].DeclClass,
-                   Members[I].TypeName, 0, False, False,
-                   Members[I].TypeKind, Members[I].TypeSize);
-            if V.IsValid and (Members[I].TypeName <> '') then
-              V.TypeHint := Members[I].TypeName;
-            // Propagate the getter's own outcome (value OR its specific error,
-            // e.g. "<getter ... not in MAP>" / "<method invocation failed>")
-            // instead of falling through to the generic "<.Name not found>",
-            // which hid the real reason a getter-backed property failed.
-            Exit(True);
-          end;
-          // RSM: bind via a NON-ZERO getter hash to a sibling field or method.
-          for var J := 0 to High(Members) do begin
-            if (Members[I].GetterHash = 0) or
-               (Members[J].Hash <> Members[I].GetterHash) then Continue;
-            if Members[J].Kind = cmkField then begin
-              V := ResolveRsmField(ObjAddr, Members[J]);
-              if (Members[I].TypeName <> '') and V.IsValid then
-                V.TypeHint := Members[I].TypeName;
-              Exit(True);
-            end else if Members[J].Kind = cmkMethod then begin
-              V := ResolveRsmMethodProp(ObjAddr, Members[I], Members[J], ClassName);
+    // From the end: a descendant's members follow its ancestors'.
+    for var I := High(Members) downto 0 do begin
+      if not SameText(Members[I].Name, Field) or (Members[I].Kind = cmkMethod) then
+        Continue;
+      var DeclClass := Members[I].DeclClass;
+      if DeclClass = '' then
+        DeclClass := Base.TypeHint;
+      V := ResolveDebugMember(ObjAddr, Members[I], DeclClass,
+        function(const Accepts: TFunc<TClassMember, Boolean>; out Accessor: TClassMember): Boolean
+        begin
+          for var J := High(Members) downto 0 do
+            if Accepts(Members[J]) then begin
+              Accessor := Members[J];
               Exit(True);
             end;
-          end;
-          // Field-backed property carries the backing field's byte offset
-          // directly (TD32 field-backed property, or RSM without a hash match).
-          if Members[I].FieldOffset > 0 then begin
-            var Synth: TClassMember;
-            Synth := Members[I];
-            Synth.Kind := cmkField;
-            V := ResolveRsmField(ObjAddr, Synth);
-            if V.IsValid and (Members[I].TypeName <> '') then
-              V.TypeHint := Members[I].TypeName;
-            Exit(True);
-          end;
-          // Field-name convention `read FName`: TD32 sometimes loses a property's
-          // backing offset AND getter name (e.g. Exception.Message off 0, no
-          // getter, really backed by FMessage). Bind to a sibling field 'F'+Name.
-          for var J := 0 to High(Members) do
-            if (Members[J].Kind = cmkField) and
-               SameText(Members[J].Name, 'F' + Members[I].Name) then begin
-              V := ResolveRsmField(ObjAddr, Members[J]);
-              if V.IsValid and (Members[I].TypeName <> '') then
-                V.TypeHint := Members[I].TypeName;
-              Exit(True);
-            end;
-          Exit;
-        end;
-      end;
+          Result := False;
+        end);
+      Exit(True);
     end;
   end;
 
@@ -2680,60 +2804,22 @@ begin
     [Field, Base.RawValue, BoolToStr(Base.IsValid, True), Base.TypeHint,
      BoolToStr(FRtti <> nil, True),
      BoolToStr((FRtti <> nil) and (Base.RawValue >= 65536) and FRtti.IsClassInstance(Base.RawValue), True)]));
-  // The RTTI-based paths (1 + 2) require a valid VMT (IsClassInstance). The
-  // RSM-based path (3) only needs the static class-name TypeHint and a
-  // plausible pointer -- it does not deref the VMT. Splitting the gate lets
-  // class-member lookup work for classes whose VMT can't be recognised at
-  // runtime (e.g. an early breakpoint where the form isn't fully initialised,
-  // or simply a Self pointer whose VMT slot isn't where IsValidVmt expects).
-  if (FRtti <> nil) and Base.IsValid and (Base.RawValue >= 65536) and
-     FRtti.IsClassInstance(Base.RawValue) then begin
-    // 1. Property name match via TPropInfo RTTI (published / $M+ classes).
-    //    This path carries full PropTypeInfoAddr so enum-name resolution and
-    //    record/dyn-array expansion keep working -- preferred when available.
-    var Props := FRtti.GetClassProperties(Base.RawValue);
-    for var I := 0 to High(Props) do
-      if SameText(Props[I].Name, Field) then
-        Exit(ResolveProperty(Base.RawValue, Props[I]));
-
-    // 2. Direct field name match (e.g. `TheWidget.FName`).
-    var Fields := FRtti.ExpandClass(Base.RawValue);
-    for var I := 0 to High(Fields) do
-      if SameText(Fields[I].Name, Field) then
-        Exit(ReadFieldValue(Fields[I]));
-
-    // 3. RSM-driven class-member resolution. Catches $M- classes (no published
-    //    table -> RTTI returns nothing) and private/public members invisible to
-    //    TPropInfo. Only kicks in when paths 1/2 miss.
-    var RsmVal: TExprValue;
-    // A True result means a class member matched Field; surface its outcome
-    // (value or its own specific error) instead of dropping an invalid result
-    // and falling through to the generic "<.Field not found>".
-    if TryResolveViaRsm(Field, RsmVal) then
-      Exit(RsmVal);
-  end;
-
-  // 3b. RSM-based resolution OUTSIDE the IsClassInstance gate. The RSM
-  // path covers two cases the inner block misses:
-  //   - Class instances on which IsValidVmt failed (e.g. big SampleApp VCL
-  //     forms whose VMT slot is laid out differently from what
-  //     IsValidVmt expects).
-  //   - Records / inline value types accessed by field, where Base
-  //     carries the record's address (Base.Address) but
-  //     Base.RawValue is the first 8 bytes of the record's payload --
-  //     useless as an instance pointer.
-  // TryResolveViaRsm picks the right ObjAddr internally (RawValue for
-  // confirmed classes, Address for everything else).
-  if Base.IsValid and (Base.TypeHint <> '') and
-     ((Base.RawValue >= 65536) or (Base.Address >= 65536)) then begin
-    var RsmVal2: TExprValue;
-    // TryResolveViaRsm returns True only when a class member actually matched
-    // Field. When it did, surface its outcome -- value OR its own specific
-    // error (e.g. a getter that could not be invoked) -- rather than dropping
-    // an invalid result and falling through to the generic "<.Field not found>"
-    // below, which hid the real reason getter-backed properties failed.
-    if TryResolveViaRsm(Field, RsmVal2) then
-      Exit(RsmVal2);
+  // 1-3. A live object: published properties and the field RTTI, then what the
+  // debug information adds (classes compiled without RTTI, public properties),
+  // class by class from the one the source code sees.
+  if IsInstance(Base) then begin
+    var OnInstance: TExprValue;
+    if TryResolveOnInstance(OnInstance) then begin
+      FMemberMatched := True;
+      Exit(OnInstance);
+    end;
+  end
+  // 3b. A record, or a class whose VMT cannot be recognised (an early stop in a
+  // constructor): only the declared type is left to go by.
+  else if (Base.TypeHint <> '') and ((Base.RawValue >= 65536) or (Base.Address >= 65536)) then begin
+    var ByType: TExprValue;
+    if TryResolveByDeclaredType(ByType) then
+      Exit(ByType);
   end;
 
   // 3c. A parameterless METHOD named without parentheses. In Pascal `Obj.M` IS
@@ -2752,7 +2838,7 @@ begin
   if Base.IsValid and (FDebugInfo <> nil) then begin
     var CallClass := '';
     var CallBase  := Base;
-    if (FRtti <> nil) and (Base.RawValue >= 65536) then
+    if IsInstance(Base) then
       CallClass := FRtti.GetInstanceClassName(Base.RawValue);
     // Not a class instance: the receiver may be an INTERFACE reference, which
     // addresses a field inside the implementing object rather than the object.
@@ -2871,6 +2957,8 @@ begin
     SkipWS;
     if FPos > Length(FExpr) then
       Break;
+    if CharInSet(FExpr[FPos], ['[', '.', '^']) and IsUntyped(Result) then
+      Exit(UntypedValue(Result));
     case FExpr[FPos] of
       '[': begin
         Inc(FPos);
@@ -2896,14 +2984,15 @@ begin
         // is what `Obj[X]` means in Pascal. Checked before the array forms: an
         // object is not an array, and without this it fell through to
         // "<cannot index type>".
-        var DefaultProp, DefaultPropClass, DefaultPropType: string;
-        var DefaultPropKind: Byte;
-        var DefaultPropSize: Integer;
-        if (not Result.IsTypeRef) and
-           TryFindDefaultProperty(Result, DefaultProp, DefaultPropClass, DefaultPropType,
-             DefaultPropKind, DefaultPropSize) then
-          Result := ApplyMethodCall(Result, DefaultProp, IndexValues, DefaultPropClass,
-                      DefaultPropType, 0, False, False, DefaultPropKind, DefaultPropSize)
+        // A reference to a static array is indexed as the array.
+        if Result.TypeHint.StartsWith('^array[', True) then begin
+          if not Result.DerefPtr then
+            Result.Address := Result.RawValue;
+          Result.TypeHint := Result.TypeHint.Substring(1);
+        end;
+        var DefaultProp: TInstanceMember;
+        if TryFindDefaultProperty(Result, DefaultProp) then
+          Result := ApplyIndexedProperty(Result, DefaultProp, IndexValues)
         else if IsStaticArrayHint(Result.TypeHint) then
           Result := ApplyStaticArrayIndex(Result, Indices)
         else if Length(Indices) = 1 then
@@ -2974,6 +3063,9 @@ begin
           end;
           if not MatchChar(')') then
             Exit(InvalidValue('<missing ) after method args>'));
+          for var Arg in Args do
+            if IsUntyped(Arg) then
+              Exit(UntypedValue(Arg));
           Result := ApplyMethodCall(Result, Field, Args);
         end else if (FPos <= Length(FExpr)) and (FExpr[FPos] = '[') then begin
           // `.Ident[...]` is ambiguous: either `.Ident` is a non-indexed
@@ -2987,11 +3079,8 @@ begin
           // evaluating `.Ident` with no arguments would fire the getter with the
           // index registers holding garbage.
           var HandledAsIndexedCall := False;
-          var IndexedPropType: string;
-          var IndexedPropKind: Byte;
-          var IndexedPropSize: Integer;
-          if IsKnownIndexedProperty(Result, Field, IndexedPropType,
-               IndexedPropKind, IndexedPropSize) then begin
+          var IndexedProp: TInstanceMember;
+          if IsKnownIndexedProperty(Result, Field, IndexedProp) then begin
             Inc(FPos);
             var IdxArgs: TArray<TExprValue>;
             SetLength(IdxArgs, 0);
@@ -3006,8 +3095,7 @@ begin
             end;
             if not MatchChar(']') then
               Exit(InvalidValue('<missing ] after indexed-property args>'));
-            Result := ApplyMethodCall(Result, Field, IdxArgs, '', IndexedPropType,
-                        0, False, False, IndexedPropKind, IndexedPropSize);
+            Result := ApplyIndexedProperty(Result, IndexedProp, IdxArgs);
             HandledAsIndexedCall := True;
           end;
 
@@ -3029,7 +3117,10 @@ begin
                 // had in fact resolved, one line earlier, as an array.
                 IsStaticArrayHint(DotResult.TypeHint) or
                 // TD32 types a dyn-array property as `^Element`; index the result.
-                DotResult.TypeHint.StartsWith('^', True)) then
+                DotResult.TypeHint.StartsWith('^', True) or
+                // An object: the index goes to ITS default property, which is
+                // what `Root.Table[0]` means when Table is a plain property.
+                IsInstance(DotResult)) then
               Result := DotResult
             else begin
               Inc(FPos);
@@ -3059,11 +3150,8 @@ begin
           // Measured on a real application: `DictModules.Enabled` answered
           // `false`, plausibly and with no marker, for a property whose only
           // legal spelling is `Enabled[ModuleName]`.
-          var BarePropType: string;
-          var BarePropKind: Byte;
-          var BarePropSize: Integer;
-          if IsKnownIndexedProperty(Result, Field, BarePropType,
-               BarePropKind, BarePropSize) then
+          var BareProp: TInstanceMember;
+          if IsKnownIndexedProperty(Result, Field, BareProp) then
             Exit(InvalidValue(Format(
               '<%s is an INDEXED property -- it has no value without an index ' +
               '(write %s[...])>', [Field, Field])));
@@ -3417,7 +3505,7 @@ begin
   // as Double ~= 0).
   IsClassCast := (not IsFloatHint(TypeName)) and
                  (not IsStringTypeHint(TypeName)) and
-                 (SameText(TypeName, 'TObject') or
+                 (SameText(TypeName, 'TObject') or IsClassOf(TypeName, V) or
                   ((FDebugInfo <> nil) and FDebugInfo.GetClassMembers(TypeName, Members)));
   if IsClassCast then begin
     Result.RawValue := V.RawValue;
@@ -3784,6 +3872,10 @@ var
   LL, RR, Z: Int64;
   LD, RD, ZD: Double;
 begin
+  if IsUntyped(L) then
+    Exit(UntypedValue(L));
+  if IsUntyped(R) then
+    Exit(UntypedValue(R));
   // Set algebra -- Pascal operators on two set operands: `+` union, `-`
   // difference, `*` intersection. Both sides carry a bitmask in RawValue.
   if L.IsSet and R.IsSet then begin
@@ -3855,6 +3947,10 @@ var
   LB, RB: Boolean;
   LL, RR, Z: Int64;
 begin
+  if IsUntyped(L) then
+    Exit(UntypedValue(L));
+  if IsUntyped(R) then
+    Exit(UntypedValue(R));
   if SameText(L.TypeHint, 'Boolean') and SameText(R.TypeHint, 'Boolean') then begin
     LB := (L.RawValue and $FF) <> 0;
     RB := (R.RawValue and $FF) <> 0;
@@ -4070,6 +4166,10 @@ function TExprEvaluator.ApplyCompare(const L, R: TExprValue; const Op: string): 
   end;
 
 begin
+  if IsUntyped(L) then
+    Exit(UntypedValue(L));
+  if IsUntyped(R) then
+    Exit(UntypedValue(R));
   // A string operand's RawValue is a HEAP POINTER. Comparing those answers a
   // question nobody asked and answers it wrongly: `S = 'abc'` compared S's
   // allocation with the freshly allocated literal's, so it was False whatever S
@@ -4307,6 +4407,8 @@ begin
   if MatchChar('-') then begin
     Inner := ParseUnary;
     if not Inner.IsValid then Exit(Inner);
+    if IsUntyped(Inner) then
+      Exit(UntypedValue(Inner));
     if IsFloatHint(Inner.TypeHint) then
       Exit(MakeDouble(-AsDouble(Inner)));
     Exit(MakeInt64(-AsInt64(Inner)));
@@ -4315,6 +4417,8 @@ begin
   if MatchKeyword('not') then begin
     Inner := ParseUnary;
     if not Inner.IsValid then Exit(Inner);
+    if IsUntyped(Inner) then
+      Exit(UntypedValue(Inner));
     if SameText(Inner.TypeHint, 'Boolean') then
       Exit(MakeBool((Inner.RawValue and $FF) = 0));
     Exit(MakeInt64(not AsInt64(Inner)));
@@ -4351,6 +4455,100 @@ begin
   finally
     Buf.Free;
   end;
+end;
+
+function TExprEvaluator.IsLocalOrMember(const Name: string): Boolean;
+begin
+  var Known: TLocalValue;
+  if FDebugger.EvaluateLocalName(Name, Known) then
+    Exit(True);
+  if not FDebugger.EvaluateLocalName('Self', Known) then
+    Exit(False);
+  var SelfValue := LocalToExpr(Known);
+  if not IsInstance(SelfValue) then
+    Exit(False);
+  var Members := MembersOf(SelfValue);
+  var Found: TInstanceMember;
+  Result := Members.TryFind(Name, SelfValue.TypeHint, Found) or
+    Members.TryFindDeclared(0,
+      function(Member: TClassMember): Boolean
+      begin
+        Result := (Member.Kind = cmkMethod) and SameText(Member.Name, Name);
+      end, Found);
+end;
+
+function TExprEvaluator.IsDataGlobal(const Name: string): Boolean;
+begin
+  Result := (FDebugInfo <> nil) and (FDebugInfo.GlobalsNamed(Name) <> nil);
+end;
+
+function TExprEvaluator.TryUnitQualified(const First: string; out Value: TExprValue): Boolean;
+// `Unit1.Total`, `Vcl.Forms.Application`. First has just been read; the longest
+// dotted prefix that names a unit's variable is taken, and what follows it is
+// left to the suffixes. The scoping is the language's: a local or a member of
+// Self of the name of the unit hides the unit, and the name of a unit in use
+// goes before the declarations of the other units.
+var
+  Parts: TArray<string>;
+  Ends:  TArray<Integer>;
+
+  procedure ReadParts;
+  begin
+    Parts := [First];
+    Ends  := [FPos];
+    var Start := FPos;
+    while (FPos < Length(FExpr)) and (FExpr[FPos] = '.') and
+          CharInSet(FExpr[FPos + 1], ['A'..'Z', 'a'..'z', '_']) do begin
+      Inc(FPos);
+      Parts := Parts + [ScanIdent];
+      Ends  := Ends + [FPos];
+    end;
+    FPos := Start;
+  end;
+
+  function UnitOf(Last: Integer): string;
+  begin
+    Result := string.Join('.', Copy(Parts, 0, Last));
+  end;
+
+  function TryVariable(MayAbbreviate: Boolean): Boolean;
+  begin
+    for var Last := High(Parts) downto 1 do begin
+      var Global: TLocalValue;
+      var Refusal: string;
+      if FDebugger.EvaluateUnitGlobal(UnitOf(Last), Parts[Last], MayAbbreviate, Global, Refusal) then begin
+        FPos  := Ends[Last];
+        Value := LocalToExpr(Global);
+        Exit(True);
+      end;
+      if Refusal <> '' then begin
+        Value := InvalidValue('<' + Refusal + '>');
+        Exit(True);
+      end;
+    end;
+    Result := False;
+  end;
+
+begin
+  Value := Default(TExprValue);
+  if (FPos >= Length(FExpr)) or (FExpr[FPos] <> '.') or (FDebugInfo = nil) then
+    Exit(False);
+  ReadParts;
+  if (Length(Parts) < 2) or IsLocalOrMember(First) then
+    Exit(False);
+  if TryVariable(False) then
+    Exit(True);
+  if IsDataGlobal(First) then
+    Exit(False);
+  if TryVariable(True) then
+    Exit(True);
+  for var Last := High(Parts) downto 1 do
+    if FDebugInfo.HasUnit(UnitOf(Last)) then begin
+      Value := InvalidValue(Format('<%s.%s: the loaded debug information has no variable %1:s of unit %0:s>',
+        [UnitOf(Last), Parts[Last]]));
+      Exit(True);
+    end;
+  Result := False;
 end;
 
 function TExprEvaluator.ParsePrimary: TExprValue;
@@ -4581,7 +4779,7 @@ begin
       if not MatchChar(')') then
         Exit(InvalidValue('<missing ) in inherited call>'));
     end;
-    Exit(ApplyMethodCall(SelfVal, MethodName, Args, ParentClass));
+    Exit(ApplyMethodCall(SelfVal, MethodName, Args, ParentClass, '', 0, False, False, 0, 0, 0, {NonVirtual=}True));
   end;
 
   // Identifier. Three paths in order:
@@ -4593,6 +4791,8 @@ begin
   //   * Bare enum value (`wmPaused`) -> enum ordinal.
   if CharInSet(FExpr[FPos], ['A'..'Z', 'a'..'z', '_']) then begin
     var Name := ScanIdent;
+    if TryUnitQualified(Name, Result) then
+      Exit;
     SkipWS;
     if (FPos <= Length(FExpr)) and (FExpr[FPos] = '(') then begin
       Inc(FPos);
@@ -4609,10 +4809,13 @@ begin
       end;
       if not MatchChar(')') then
         Exit(InvalidValue('<missing ) in call>'));
+      if (Length(Args) = 1) and not IsBuiltinIntrinsic(Name) and (IsKnownTypeName(Name) or IsClassOf(Name, Args[0])) then
+        Exit(ApplyCast(Name, Args[0]));
+      for var Arg in Args do
+        if IsUntyped(Arg) then
+          Exit(UntypedValue(Arg));
       if IsBuiltinIntrinsic(Name) then
         Exit(ApplyIntrinsic(Name, Args));
-      if (Length(Args) = 1) and IsKnownTypeName(Name) then
-        Exit(ApplyCast(Name, Args[0]));
       // A known intrinsic that this evaluator does not implement is refused HERE
       // rather than by symbol resolution: there is no symbol to find, and "not
       // found" reads as an accusation about the user's variable.
@@ -4682,12 +4885,15 @@ begin
   // an evaluator instance that is reused for a second expression starts fresh.
   FDepth     := 0;
   FCallCount := 0;
+  FreeAndNil(FMembers);
   Val   := ParseExpr;
   SkipWS;
   // If input was not fully consumed, report a parse error.
   if (FPos <= Length(FExpr)) and Val.IsValid then
     Val := InvalidValue(Format('<unexpected token at %d: "%s">',
             [FPos, Copy(FExpr, FPos, 8)]));
+  if IsUntyped(Val) then
+    Val := UntypedValue(Val);
   Result := Val.IsValid;
 end;
 

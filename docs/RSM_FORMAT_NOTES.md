@@ -19,7 +19,9 @@ not a PDB / DWARF / STABS dialect: there is no public format spec.
 The debugger uses it for everything the `.map` cannot provide:
 
 - Per-procedure list of locals (name, RBP-relative offset, type id).
-- Globals discovered by name (RVA still resolved through the `.map`).
+- Globals: name, type id and address (see "Global variable" in
+  `RSM_RECORD_TYPES.md`). The debugger takes the address from the `.map` and uses
+  the one here to find the right record.
 - A per-file user-type table that resolves the local/global `typeId` to a
   type name string.
 
@@ -194,14 +196,17 @@ The `$46` variant is used exclusively by the program's main `begin..end` block
 ### Global variable (`63 20`)
 
 ```
-63 20 [LEN] [NAME] 66 00 00 [TYPEID] [3 bytes — opaque RVA encoding]
+63 20 [LEN] [NAME] {66|E6} 00 00 [4-byte hash, E6 only] [TYPEID VLE] [ADDRESS VLE]
 ```
+
+The tag is `27` for a variable with an initial value.
 
 A variant uses `0xC6` instead of `0x66` for some Delphi runtime globals
 (`ModuleIsLib` and similar) and carries a longer opaque payload; the
 parser preserves the name but does not decode the type for that variant.
-The RVA itself is *not* recovered from the `.rsm` — the global's address
-is resolved through the `.map` file's PUBLICS section.
+The global's address is resolved through the `.map` file's PUBLICS section; the
+address in the record is compared with it to tell variables of the same name
+apart.
 
 ### Named constant (`0x25`)
 

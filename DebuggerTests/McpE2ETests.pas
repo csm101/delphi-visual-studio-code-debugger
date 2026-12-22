@@ -42,6 +42,9 @@ type
     [Test] procedure Bpl_Breakpoint_Stops;
     [Test] procedure SetBreakpointsPlural_Stops;
     [Test] procedure LaunchFromConfig_Stops;
+    // `cwd` of launch_debuggee, of a launch.json and of launch_project, and a
+    // directory that does not exist.
+    [Test] procedure Launch_Cwd_IsTheWorkingDirectoryOfTheProgram;
     // launch_project: DDK's debug target as the launch request. A stand-in
     // ddk (a .cmd printing a fixture describing TestTarget) is named through
     // the server's --ddk-exe switch, so the whole path - switch, process run,
@@ -4575,6 +4578,67 @@ begin
       Result := Result + Item.Value;
   finally
     Output.Free;
+  end;
+end;
+
+procedure TMcpE2ETests.Launch_Cwd_IsTheWorkingDirectoryOfTheProgram;
+const
+  SCRATCH_PREFIX = 'mcp_cwd_';
+
+  function Slashed(const Path: string): string;
+  begin
+    Result := StringReplace(Path, '\', '/', [rfReplaceAll]);
+  end;
+
+begin
+  var Exe := TargetDir + 'Win64\Debug\LaunchDirSample.exe';
+  var Dir := ExcludeTrailingPathDelimiter(TargetDir);
+  PurgeLeftoverTempDirs(SCRATCH_PREFIX);
+  var Scratch := MakeTestScratchDir(SCRATCH_PREFIX);
+  try
+    var ConfigFile := TPath.Combine(Scratch, 'launch.json');
+    TFile.WriteAllText(ConfigFile, '{ "configurations": [ { "type": "delphi", "name": "x", "program": "' +
+      Slashed(Exe) + '", "cwd": "${workspaceFolder}" } ] }');
+    var Target := TPath.Combine(Scratch, 'target.json');
+    TFile.WriteAllText(Target, '{ "project_id": 7, "project": "LaunchDirSample", "kind": "program",' +
+      ' "project_file": "' + Slashed(TargetDir) + 'LaunchDirSample.dproj", "executable": "' + Slashed(Exe) + '",' +
+      ' "host_application": null, "platform": "Win64", "bitness": 64, "symbols": { "map": null, "rsm": null },' +
+      ' "source_root": "' + Slashed(Dir) + '", "source_search_paths": [], "modules": [], "args": [], "warnings": [] }');
+    var Stub := TPath.Combine(Scratch, 'ddk.cmd');
+    TFile.WriteAllText(Stub, '@echo off' + sLineBreak + 'type "' + Target + '"' + sLineBreak);
+
+    for var Tool in ['launch_debuggee', 'launch_from_config', 'launch_project'] do begin
+      var Args := TJSONObject.Create;
+      if Tool = 'launch_debuggee' then
+        Args.AddPair('program', Exe).AddPair('cwd', Dir)
+      else if Tool = 'launch_from_config' then
+        Args.AddPair('configFile', ConfigFile).AddPair('workspaceFolder', Dir)
+      else
+        Args.AddPair('project', 'LaunchDirSample').AddPair('cwd', Dir);
+      var C := TMcpTestClient.Start(McpExe, '--ddk-exe "' + Stub + '"');
+      try
+        C.Call('initialize', nil).Free;
+        var Reply := C.CallTool(Tool, Args);
+        try
+          Assert.IsTrue(Reply is TJSONObject, Tool + ': ' + Reply.ToJSON);
+        finally
+          Reply.Free;
+        end;
+        C.CallTool('continue_and_wait', nil).Free;
+        Assert.Contains(DebuggeeOutputText(C), 'cwd=' + Dir, Tool);
+
+        var IsError: Boolean;
+        var Missing := TargetDir + 'no such directory';
+        var Answer := C.CallToolText('launch_debuggee',
+          TJSONObject.Create.AddPair('program', Exe).AddPair('cwd', Missing), IsError);
+        Assert.IsTrue(IsError, Answer);
+        Assert.Contains(Answer, Missing);
+      finally
+        C.Free;
+      end;
+    end;
+  finally
+    DeleteTempDirWithRetry(Scratch);
   end;
 end;
 

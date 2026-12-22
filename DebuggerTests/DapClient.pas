@@ -75,6 +75,7 @@ type
     // it. Applied by EVERY launch variant on purpose: an option that only some
     // of them honour is a trap for whoever writes the next test.
     procedure MaybeAddRawStackScan(Req: TJSONObject);
+    procedure MaybeAddWorkingDir(Req: TJSONObject);
     // Emits `delphiProjectFile` into a launch/attach request when the test set
     // it. Same rule as above: every launch AND attach variant carries it, since
     // the project-scoped rule files must be reachable from both.
@@ -90,6 +91,8 @@ type
     // Set before Launch/Attach to give the session a project scope, which is
     // what makes the adapter look for <Project>.ExceptionSettings[.local].json.
     DelphiProjectFile: string;
+    // Set before Launch: the program's working directory (`cwd`).
+    WorkingDir: string;
 
     constructor Create;
     destructor  Destroy; override;
@@ -676,7 +679,8 @@ begin
     raise EDapError.CreateFmt('Timeout after %d ms waiting for response to %s', [TimeoutMs, TimeoutDetail(Seq)]);
 
   if not Msg.GetValue<Boolean>('success', False) then begin
-    var Err := Msg.GetValue<string>('message', 'unknown error');
+    // The readable text is in the body; `message` is DAP's short form.
+    var Err := Msg.GetValue<string>('body.error.format', Msg.GetValue<string>('message', 'unknown error'));
     Msg.Free;
     raise EDapError.CreateFmt('DAP request failed: %s', [Err]);
   end;
@@ -746,6 +750,12 @@ begin
     Req.AddPair('delphiProjectFile', DelphiProjectFile);
 end;
 
+procedure TDapClient.MaybeAddWorkingDir(Req: TJSONObject);
+begin
+  if WorkingDir <> '' then
+    Req.AddPair('cwd', WorkingDir);
+end;
+
 procedure TDapClient.MaybeAddRawStackScan(Req: TJSONObject);
 begin
   if RawStackScan then
@@ -781,6 +791,7 @@ begin
   Req.AddPair('sourceRoot',   SourceRoot);
   Req.AddPair('stopAtEntry',  TJSONBool.Create(False));
   Req.AddPair('noDebug',      TJSONBool.Create(False));
+  MaybeAddWorkingDir(Req);
   MaybeAddRawStackScan(Req);
   MaybeAddDelphiProjectFile(Req);
   Req.AddPair('useGlobalExceptionRules', TJSONBool.Create(False)); // test isolation: ignore the machine-wide rules file
@@ -818,6 +829,7 @@ begin
   Req.AddPair('sourceRoot',   SourceRoot);
   Req.AddPair('stopAtEntry',  TJSONBool.Create(False));
   Req.AddPair('noDebug',      TJSONBool.Create(False));
+  MaybeAddWorkingDir(Req);
   Req.AddPair('useGlobalExceptionRules', TJSONBool.Create(False));
   if Length(Args) > 0 then begin
     var ArgArr := TJSONArray.Create;
@@ -845,6 +857,7 @@ begin
   Req.AddPair('sourceRoot',   SourceRoot);
   Req.AddPair('stopAtEntry',  TJSONBool.Create(False));
   Req.AddPair('noDebug',      TJSONBool.Create(False));
+  MaybeAddWorkingDir(Req);
   MaybeAddRawStackScan(Req);
   MaybeAddDelphiProjectFile(Req);
   Req.AddPair('useGlobalExceptionRules',   TJSONBool.Create(True));
@@ -884,6 +897,7 @@ begin
   Req.AddPair('sourceRoot',   SourceRoot);
   Req.AddPair('stopAtEntry',  TJSONBool.Create(StopAtEntry));
   Req.AddPair('noDebug',      TJSONBool.Create(False));
+  MaybeAddWorkingDir(Req);
   MaybeAddRawStackScan(Req);
   MaybeAddDelphiProjectFile(Req);
   Req.AddPair('useGlobalExceptionRules', TJSONBool.Create(False)); // test isolation: ignore the machine-wide rules file
@@ -912,6 +926,7 @@ begin
   Req.AddPair('sourceRoot',   SourceRoot);
   Req.AddPair('stopAtEntry',  TJSONBool.Create(StopAtEntry));
   Req.AddPair('noDebug',      TJSONBool.Create(False));
+  MaybeAddWorkingDir(Req);
   MaybeAddRawStackScan(Req);
   MaybeAddDelphiProjectFile(Req);
   Req.AddPair('useGlobalExceptionRules', TJSONBool.Create(False)); // test isolation: ignore the machine-wide rules file

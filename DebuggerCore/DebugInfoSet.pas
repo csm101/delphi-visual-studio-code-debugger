@@ -47,6 +47,9 @@ type
     Lo, Hi: UInt64;
   end;
 
+  /// <summary>What a test hides, see TDebugInfoSet.TypesWithheldForTests.</summary>
+  TWithheldTypes = (twNothing, twMissing, twStillLoading);
+
   TDebugInfoSet = class
   private
     FRevision:        UInt64;
@@ -74,8 +77,12 @@ type
     FSigProviders:    TList<IMethodSignatureProvider>;
     FSizeProviders:   TList<ITypeSizeProvider>;
     FPointeeKindProviders: TList<ITypePointeeKindProvider>;
+    FGenericProviders: TList<IGenericClassProvider>;
     FHierProviders:   TList<IClassHierarchyProvider>;
     FBgIndexProviders: TList<IBackgroundIndexProvider>;
+    FReadProgressProviders: TList<ISymbolReadProgress>;
+    FUnitGlobalProviders:   TList<IUnitGlobalProvider>;
+    FGlobalTypeProviders:   TList<IGlobalTypeProvider>;
     FIndexFailureProviders: TList<IBackgroundIndexFailureProvider>;
     function IsSuspectMisTag(const T: string): Boolean;
     // The class-ancestor subset of the above: only a class may refine a class.
@@ -188,6 +195,11 @@ type
                 const ScopeClass: string = ''): Boolean;
     function  GetClassMembers(const ClassName: string;
                 out Members: TArray<TClassMember>; PreferInstanceSize: Integer = 0): Boolean;
+    // See IGenericClassProvider: the members a generic instantiation declares
+    // itself, and the routine a link name belongs to.
+    function  GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+                InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+    function  FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
     // Declared parameters of a class method (first provider that resolves the
     // signature; TD32). Self is excluded from Params; HasSelf reports whether the
     // method takes one (so ABI slot 0 is Self, declared params start at slot 1).
@@ -213,6 +225,32 @@ type
     // callers can bound a retry by "something is still indexing" instead of a
     // blind fixed sleep.
     function  AnyBackgroundIndexingPending: Boolean;
+    /// <summary>Whether an answer given now may be missing something because some
+    /// provider is still reading its file.</summary>
+    /// <returns>True while one is.</returns>
+    function  AreSymbolsStillLoading: Boolean;
+    /// <summary>The unit-level variables of this name, with their units.</summary>
+    /// <param name="Name">The variable's own name.</param>
+    /// <returns>One entry per variable.</returns>
+    function  GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+    /// <summary>Whether some module contains a unit of this name.</summary>
+    /// <param name="UnitName">The full name.</param>
+    /// <returns>True when one does.</returns>
+    function  HasUnit(const UnitName: string): Boolean;
+    /// <summary>The type of the unit-level variable at an address.</summary>
+    /// <param name="Name">The variable's own name.</param>
+    /// <param name="Rva">Its address.</param>
+    /// <param name="TypeName">Its type.</param>
+    /// <returns>True when some source records it.</returns>
+    function  TryTypeOfGlobal(const Name: string; Rva: UInt64; out TypeName: string): Boolean;
+    /// <summary>Why a symbol that was found has no type: what every front end says in
+    /// place of a value it would have to guess.</summary>
+    /// <returns>A clause without a final period.</returns>
+    function  WhyTypeIsUnknown: string;
+    /// <summary>Test seam, twNothing in production: the debugger behaves as if no
+    /// provider knew the type of a variable, for good or because it is still
+    /// reading. Process-wide; a test sets it and clears it in a <c>finally</c>.</summary>
+    class var TypesWithheldForTests: TWithheldTypes;
     /// <summary>What ended the background index build of every registered
     /// provider whose build did not complete (a reader's index thread that
     /// raised). To be called on the thread that registers providers.</summary>
@@ -277,8 +315,12 @@ begin
   FSigProviders    := TList<IMethodSignatureProvider>.Create;
   FSizeProviders   := TList<ITypeSizeProvider>.Create;
   FPointeeKindProviders := TList<ITypePointeeKindProvider>.Create;
+  FGenericProviders     := TList<IGenericClassProvider>.Create;
   FHierProviders   := TList<IClassHierarchyProvider>.Create;
   FBgIndexProviders := TList<IBackgroundIndexProvider>.Create;
+  FReadProgressProviders := TList<ISymbolReadProgress>.Create;
+  FUnitGlobalProviders   := TList<IUnitGlobalProvider>.Create;
+  FGlobalTypeProviders   := TList<IGlobalTypeProvider>.Create;
   FIndexFailureProviders := TList<IBackgroundIndexFailureProvider>.Create;
 end;
 
@@ -302,8 +344,12 @@ begin
   FSigProviders.Free;
   FSizeProviders.Free;
   FPointeeKindProviders.Free;
+  FGenericProviders.Free;
   FHierProviders.Free;
   FBgIndexProviders.Free;
+  FReadProgressProviders.Free;
+  FUnitGlobalProviders.Free;
+  FGlobalTypeProviders.Free;
   FIndexFailureProviders.Free;
   inherited;
 end;
@@ -374,9 +420,26 @@ begin
   var PointeeP: ITypePointeeKindProvider;
   if Supports(Provider, ITypePointeeKindProvider, PointeeP) then
     FPointeeKindProviders.Add(PointeeP);
+  var GenericP: IGenericClassProvider;
+  if Supports(Provider, IGenericClassProvider, GenericP) then
+    // One that also knows the types by id (TD32) describes a member better than
+    // one that only names its type (RSM), so it is asked first.
+    if Supports(Provider, ITypeSizeProvider) then
+      FGenericProviders.Insert(0, GenericP)
+    else
+      FGenericProviders.Add(GenericP);
   var BgIdxP: IBackgroundIndexProvider;
   if Supports(Provider, IBackgroundIndexProvider, BgIdxP) then
     FBgIndexProviders.Add(BgIdxP);
+  var ProgressP: ISymbolReadProgress;
+  if Supports(Provider, ISymbolReadProgress, ProgressP) then
+    FReadProgressProviders.Add(ProgressP);
+  var UnitGlobalP: IUnitGlobalProvider;
+  if Supports(Provider, IUnitGlobalProvider, UnitGlobalP) then
+    FUnitGlobalProviders.Add(UnitGlobalP);
+  var GlobalTypeP: IGlobalTypeProvider;
+  if Supports(Provider, IGlobalTypeProvider, GlobalTypeP) then
+    FGlobalTypeProviders.Add(GlobalTypeP);
   var FailureP: IBackgroundIndexFailureProvider;
   if Supports(Provider, IBackgroundIndexFailureProvider, FailureP) then
     FIndexFailureProviders.Add(FailureP);
@@ -489,9 +552,21 @@ begin
   var PointeeR: ITypePointeeKindProvider;
   if Supports(Provider, ITypePointeeKindProvider, PointeeR) then
     FPointeeKindProviders.Remove(PointeeR);
+  var GenericR: IGenericClassProvider;
+  if Supports(Provider, IGenericClassProvider, GenericR) then
+    FGenericProviders.Remove(GenericR);
   var BgIdxP: IBackgroundIndexProvider;
   if Supports(Provider, IBackgroundIndexProvider, BgIdxP) then
     FBgIndexProviders.Remove(BgIdxP);
+  var ProgressP: ISymbolReadProgress;
+  if Supports(Provider, ISymbolReadProgress, ProgressP) then
+    FReadProgressProviders.Remove(ProgressP);
+  var UnitGlobalP: IUnitGlobalProvider;
+  if Supports(Provider, IUnitGlobalProvider, UnitGlobalP) then
+    FUnitGlobalProviders.Remove(UnitGlobalP);
+  var GlobalTypeP: IGlobalTypeProvider;
+  if Supports(Provider, IGlobalTypeProvider, GlobalTypeP) then
+    FGlobalTypeProviders.Remove(GlobalTypeP);
   var FailureP: IBackgroundIndexFailureProvider;
   if Supports(Provider, IBackgroundIndexFailureProvider, FailureP) then
     FIndexFailureProviders.Remove(FailureP);
@@ -504,6 +579,64 @@ begin
     if P.BackgroundIndexingPending then
       Exit(True);
   Result := False;
+end;
+
+function TDebugInfoSet.GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+// One entry per variable: two sources that name the same address name the same
+// one, and the one that has the type keeps it.
+begin
+  Result := nil;
+  for var P in FUnitGlobalProviders do
+    for var Candidate in P.GlobalsNamed(Name) do begin
+      var Known := -1;
+      for var I := 0 to High(Result) do
+        if Result[I].RVA = Candidate.RVA then
+          Known := I;
+      if Known < 0 then
+        Result := Result + [Candidate]
+      else if Result[Known].TypeHint = '' then
+        Result[Known].TypeHint := Candidate.TypeHint;
+    end;
+end;
+
+function TDebugInfoSet.HasUnit(const UnitName: string): Boolean;
+begin
+  for var P in FUnitGlobalProviders do
+    if P.HasUnit(UnitName) then
+      Exit(True);
+  Result := False;
+end;
+
+function TDebugInfoSet.TryTypeOfGlobal(const Name: string; Rva: UInt64; out TypeName: string): Boolean;
+begin
+  TypeName := '';
+  for var Known in GlobalsNamed(Name) do
+    if (Known.RVA = Rva) and (Known.TypeHint <> '') then begin
+      TypeName := Known.TypeHint;
+      Exit(True);
+    end;
+  for var P in FGlobalTypeProviders do
+    if P.TryTypeOfGlobal(Name, Rva, TypeName) then
+      Exit(True);
+  Result := False;
+end;
+
+function TDebugInfoSet.AreSymbolsStillLoading: Boolean;
+begin
+  if TypesWithheldForTests <> twNothing then
+    Exit(TypesWithheldForTests = twStillLoading);
+  for var P in FReadProgressProviders do
+    if P.IsStillReading then
+      Exit(True);
+  Result := AnyBackgroundIndexingPending;
+end;
+
+function TDebugInfoSet.WhyTypeIsUnknown: string;
+begin
+  if AreSymbolsStillLoading then
+    Result := 'its type is not known yet, the symbols are still loading'
+  else
+    Result := 'its type is not in the loaded debug information';
 end;
 
 function TDebugInfoSet.BackgroundIndexFailures: TArray<string>;
@@ -1523,6 +1656,26 @@ begin
       Members := ProviderMembers;
       Exit(True);
     end;
+end;
+
+function TDebugInfoSet.GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+  InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+begin
+  for var P in FGenericProviders do
+    if P.GetGenericClassMembers(ClassName, MethodRvas, InstanceSize, Members) then
+      Exit(True);
+  Members := nil;
+  Result := False;
+end;
+
+function TDebugInfoSet.FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
+begin
+  for var P in FGenericProviders do
+    if P.FindRoutineByLinkName(LinkName, Rva) then
+      Exit(True);
+  // `{Unit}TList<...>.GetItem`: the way the RSM and the MAP name it.
+  Rva := 0;
+  Result := LinkName.StartsWith('{') and NameToRva(LinkName, Rva);
 end;
 
 function TDebugInfoSet.TryGetMethodParams(const ClassName, MethodName: string;

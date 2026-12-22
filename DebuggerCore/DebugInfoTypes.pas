@@ -325,6 +325,16 @@ type
     function BackgroundIndexingPending: Boolean;
   end;
 
+  /// <summary>Optional: a provider that answers with what it has read so far while
+  /// a thread of its own reads the rest. Not IBackgroundIndexProvider: a name lookup
+  /// waits for those, while this one has waited already, up to its own budget.</summary>
+  ISymbolReadProgress = interface
+    ['{7C0B2D4E-5A51-4C0E-9B63-2B7C5D1E8F10}']
+    /// <summary>Whether an answer given now may be missing something.</summary>
+    /// <returns>True while the reading goes on.</returns>
+    function IsStillReading: Boolean;
+  end;
+
   /// <summary>Optional: a provider whose index is built on a thread of its own
   /// and can therefore FAIL where nobody is looking. An exception on such a
   /// thread used to end it without a word: the provider kept whatever had been
@@ -420,6 +430,42 @@ type
     // O(1) after a one-time lazy scan: True when a global named Name is
     // declared in more than one unit of this binary.
     function GlobalNameCollidesAcrossUnits(const Name: string): Boolean;
+  end;
+
+  /// <summary>A unit-level variable, with the unit that declares it.</summary>
+  TUnitGlobal = record
+    /// <summary>The unit, dotted name included, in the spelling of the source of the answer.</summary>
+    UnitName: string;
+    Name:     string;
+    RVA:      UInt64;
+    /// <summary>Its type, empty when the source does not record types.</summary>
+    TypeHint: string;
+  end;
+
+  /// <summary>Optional: a provider that knows which unit each unit-level variable belongs to.
+  /// TD32 has it in the link name, a MAP in the public's name.</summary>
+  IUnitGlobalProvider = interface
+    ['{B2D4C1E6-7E0B-4B1C-8E52-0B6F4C1D9A77}']
+    /// <summary>The variables of this name, of every unit.</summary>
+    /// <param name="Name">The variable's own name, without a unit.</param>
+    /// <returns>One entry per variable.</returns>
+    function GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+    /// <summary>Whether the module contains a unit of this name.</summary>
+    /// <param name="UnitName">The full name.</param>
+    /// <returns>True when it does.</returns>
+    function HasUnit(const UnitName: string): Boolean;
+  end;
+
+  /// <summary>Optional: a provider that knows the type of a unit-level variable whose address
+  /// another one supplied.</summary>
+  IGlobalTypeProvider = interface
+    ['{0E8A4F0B-55C3-4B7E-9D0C-6A1F2B3C4D5E}']
+    /// <summary>The type of the variable of this name at this address.</summary>
+    /// <param name="Name">The variable's own name.</param>
+    /// <param name="Rva">Its address.</param>
+    /// <param name="TypeName">Its type.</param>
+    /// <returns>True when exactly one type is recorded for it.</returns>
+    function TryTypeOfGlobal(const Name: string; Rva: UInt64; out TypeName: string): Boolean;
   end;
 
   // Per-unit uses clause (the units a given unit depends on, as recorded by the
@@ -522,11 +568,20 @@ type
                               // for method-backed properties. Empty for
                               // RSM-sourced properties (which bind via
                               // Hash<->GetterHash).
+    GetterSymbol: string;     // TD32: the getter's own link name, filled only for a
+                              // member of a generic instantiation, whose getter
+                              // the readable name cannot single out (dcc32 states
+                              // every TList<T> as `%TList__1`). RSM: the getter's
+                              // full `{Unit}TList<...>.GetItem`. Resolved through
+                              // IGenericClassProvider.FindRoutineByLinkName.
     DeclClass:   string;      // class that DECLARES this member (TD32: the class
                               // at the hierarchy level it was collected from). For
                               // an inherited getter the getter symbol lives under
                               // DeclClass, not the runtime leaf class. Empty for
                               // RSM-sourced members.
+    // cmkMethod, RSM: the method has parameters of its own. What tells a getter
+    // of an array property (`P[I]`) from a plain one there.
+    TakesArguments: Boolean;
     // cmkProperty:
     IsIndexed:   Boolean;     // True for an indexed (array) property
                               // (`property P[I]: T`). Its getter needs an index
@@ -540,6 +595,9 @@ type
     // Prefer these over re-deriving from TypeName when they are non-zero.
     TypeKind:    Byte;        // Delphi System.TypInfo.TTypeKind ordinal (0 = unknown)
     TypeSize:    Integer;     // declared type's byte size (0 = unknown)
+    // A field no provider lists, taken from the object's own RTTI: the type's
+    // RTTI in the debuggee (0 = the member is a provider's).
+    TypeInfoAddr: UInt64;
   end;
 
   IClassMemberProvider = interface
@@ -557,6 +615,29 @@ type
   IClassHierarchyProvider = interface
     ['{6E2D9A14-7C53-4B8E-9F21-3A5D0C8E1B48}']
     function GetParentClassName(const ClassName: string; out Parent: string): Boolean;
+  end;
+
+  /// <summary>Generic instantiations, which the debug information names in its own way: the
+  /// RTTI's `TList&lt;Unit1.TItem&gt;` is `TList__1&lt;^Unit1.TItem&gt;` for dcc64 and `%TList__1`, whatever
+  /// the argument, for dcc32. A name cannot tell two instantiations apart, the link name of a
+  /// routine of the class can.</summary>
+  IGenericClassProvider = interface
+    ['{7C0E5B92-4D1F-4E6A-A3B8-1F92D0C4E7A1}']
+    /// <summary>The members a generic instantiation declares itself, its ancestors' left out.</summary>
+    /// <param name="ClassName">The class as its RTTI names it, arguments included.</param>
+    /// <param name="MethodRvas">Routines the class's VMT holds: the one the class itself
+    /// declares is what identifies the instantiation.</param>
+    /// <param name="InstanceSize">The class's instance size, 0 when unknown; used only to
+    /// accept the single instantiation there is when no routine identifies one.</param>
+    /// <param name="Members">The members.</param>
+    /// <returns>False when the instantiation could not be identified.</returns>
+    function GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+      InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+    /// <summary>The routine with exactly this link (mangled) name.</summary>
+    /// <param name="LinkName">The name, as TClassMember.GetterSymbol carries it.</param>
+    /// <param name="Rva">Its first instruction.</param>
+    /// <returns>True when the provider records it.</returns>
+    function FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
   end;
 
   // What a POINTER type id points at, as a Delphi TTypeKind. Asked by TYPE ID
@@ -627,7 +708,63 @@ type
       out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
   end;
 
+/// <summary>A class name reduced to what the RTTI and every symbol format agree on: lower
+/// case, without unit or enclosing class, and with a generic's arity in place of its arguments
+/// (`TList&lt;Unit1.TItem&gt;`, `TList__1&lt;^Unit1.TItem&gt;` and `%TList__1` all give `tlist__1`).</summary>
+/// <param name="Name">The class name, in any of those spellings.</param>
+/// <returns>The key.</returns>
+function ClassNameKey(const Name: string): string;
+/// <summary>True for the name of a generic instantiation, in any spelling.</summary>
+/// <param name="Name">The class name.</param>
+/// <returns>True when the class is an instantiation.</returns>
+function IsGenericClassName(const Name: string): Boolean;
+
 implementation
+
+function ClassNameKey(const Name: string): string;
+begin
+  // One pass: the last component at nesting level 0, and the commas of its
+  // argument list at level 1.
+  var Component := '';
+  var Depth := 0;
+  var Arity := 0;
+  for var C in Name do
+    case C of
+      '<': begin
+        if Depth = 0 then
+          Arity := 1;
+        Inc(Depth);
+      end;
+      '>': Dec(Depth);
+      ',':
+        if Depth = 1 then
+          Inc(Arity);
+      '.', '@':
+        if Depth = 0 then begin
+          Component := '';
+          Arity := 0;
+        end;
+    else
+      if (Depth = 0) and not CharInSet(C, ['^', '%', ' ']) then
+        Component := Component + C;
+    end;
+  // The arity of an instantiation is written `__1` by the symbol formats and
+  // ``1` by the compiler for a type nested in one.
+  Component := Component.Replace('`', '__').Replace('$', '_').ToLower;
+  if (Arity > 0) and (Component.IndexOf('__') < 0) then
+    Component := Component + '__' + Arity.ToString;
+  Result := Component;
+end;
+
+function IsGenericClassName(const Name: string): Boolean;
+begin
+  if (Name.IndexOf('<') > 0) or Name.StartsWith('%') then
+    Exit(True);
+  var Key := ClassNameKey(Name);
+  var ArityAt := Key.LastIndexOf('__');
+  var Arity: Integer;
+  Result := (ArityAt > 0) and TryStrToInt(Key.Substring(ArityAt + 2), Arity);
+end;
 
 function SymbolAvailabilityName(Availability: TSymbolAvailability): string;
 begin

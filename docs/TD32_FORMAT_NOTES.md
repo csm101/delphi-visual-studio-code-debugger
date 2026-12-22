@@ -366,6 +366,13 @@ record is NOT always the first byte of an instruction.
   land on zero or undecodable bytes. A `$CC` planted on one of the x86 `end.`
   records sends the program into an endless access violation
   (`DevTools\ProbeCostProbe -hits -bisect`).
+- **The record of such an `end.` belongs to the next unit's address.** It lies
+  just past the code of its own module, which the MODULE subsection states (next
+  section). When the unit linked there has no line numbers, that address, and the
+  whole routine by the nearest-record rule, passed for source of the wrong unit:
+  a step into a sourceless method stopped on it. The reader keeps the record, so
+  that a breakpoint on the line can be refused with its reason, and presents no
+  address as that line (`FStrayRvas`).
 - **Inside a procedure range, 99.92 % (x64) and 99.19 % (x86) of the records
   are confirmed** as instruction boundaries by a decode that starts at proven
   places. A few are provably inside an instruction (130 and 1 173), nearly all
@@ -398,6 +405,28 @@ record is NOT always the first byte of an instruction.
 So "every line record starts an instruction" holds only for a record inside a
 procedure range, and there only almost. A breakpoint on a line the user picked
 has never met the exceptions; anything that touches every record does.
+
+### The MODULE subsection (`$120`) — measured
+
+Measured 2026-12-22 on both bitnesses, equal to the segment rows of the MAP. A
+header of 28 bytes: overlay u16, library u16, segment count u16 (at +4), style
+u16, name index u32, timestamp u32, 12 reserved bytes. Then 12 bytes for each
+segment:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u16 | segment |
+| 2 | u16 | flags, bit 0 = code |
+| 4 | u32 | offset in the segment |
+| 8 | u32 | size |
+
+A module without a code row states nothing about its code and is not judged by it.
+
+### Which unit a global belongs to
+
+The global symbol records do not say: a variable is listed under its plain name.
+Its link name in the same table does carry the unit, dotted ones included:
+`_ZN3Vcl5Forms11ApplicationE` (dcc64), `@Vcl@Forms@Application` (dcc32).
 
 ## Type table (`SST_TYPES` / `SST_GLOBAL_TYPES`)
 
@@ -903,6 +932,15 @@ Two consequences that are easy to get wrong:
   VMT follows. `CPP_ABI_SUPPORT` is defined for WIN64/EXTERNALLINKER only, so on
   Win32 that detection collapses to a no-op instead of a second read that could
   never match.
+
+### The field table behind the FieldTable slot
+
+The classic entries (published fields) are offset u32, type index u16, name
+`ShortString`, and nothing else. `System.TypInfo` shows an `AttrData` after the name
+in a comment; the binary has none, and skipping one there misread every class
+with a published field: the table was discarded, and with it what RTTI knew of the
+private fields. The extended entries after them repeat the published fields with
+their types.
 
 The numbers live in `DebuggerCore\TargetLayout.pas` (`TTargetLayout.For32Bit` /
 `For64Bit`), which is the source of truth; the table above records what was

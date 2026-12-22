@@ -2336,6 +2336,7 @@ begin
   Opts.SourceRoot       := FSourceRoot;
   Opts.ExtraSourcePaths := FExtraSourcePaths;
   Opts.Args             := ArgStr;
+  Opts.WorkingDir       := Args.GetValue<string>('cwd', '');
   Opts.StopAtEntry      := FStopAtEntry;
   Opts.Modules          := SessionModules;
   Opts.ExceptionRules      := ApplyExceptionRules(Args);

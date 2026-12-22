@@ -658,6 +658,7 @@ begin
   Opts             := Default(TLaunchOptions);
   Opts.ExePath     := ArgText(Args, 'program');
   Opts.Args        := ArgText(Args, 'args');
+  Opts.WorkingDir  := ArgText(Args, 'cwd');
   Opts.MapPath     := ArgText(Args, 'mapFile');
   Opts.RsmPath     := ArgText(Args, 'rsmFile');
   Opts.SourceRoot  := ArgText(Args, 'sourceRoot');
@@ -681,6 +682,8 @@ begin
   if not LaunchConfig.LoadLaunchConfig(CfgFile, ArgText(Args, 'configName'),
        ArgText(Args, 'workspaceFolder'), Opts, Err) then
     Exit(False);
+  if ArgText(Args, 'cwd') <> '' then
+    Opts.WorkingDir := ArgText(Args, 'cwd');
   Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   Result := ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
     Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err);
@@ -705,6 +708,8 @@ begin
   // `args` in a launch.json entry override what the RAD Studio plugin wrote.
   if (Args <> nil) and (Args.FindValue('args') <> nil) then
     Opts.Args := Args.GetValue<string>('args', '');
+  // DDK's description of a project has no working directory.
+  Opts.WorkingDir := ArgText(Args, 'cwd');
   if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
        Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
     Exit(False);

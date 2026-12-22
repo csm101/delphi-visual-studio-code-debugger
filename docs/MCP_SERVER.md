@@ -133,7 +133,8 @@ tool descriptions do not repeat it.
   when delphi-devkit (DDK) is present.** Args: `project` (required: a DDK
   project id, a project name, or a `.dproj` / `.dpr` / `.dpk` path; a path DDK
   does not manage is described ad hoc, `compiler` picking its compiler), `args`
-  (overrides the run parameters DDK reports), `stopAtEntry`,
+  (overrides the run parameters DDK reports), `cwd` (as in `launch_debuggee`;
+  DDK reports no working directory), `stopAtEntry`,
   `exceptionFilters`, `delphiExceptionClasses` as in `launch_debuggee`. The
   server runs `ddk.exe debug-target <project> --json` (located through
   `--ddk-exe`, then `DDK_EXE`, then PATH, then the packaged DDK extension's
@@ -157,7 +158,9 @@ tool descriptions do not repeat it.
   start time, architecture. Optional `nameFilter`.
 - `launch_debuggee` — start a target under the debugger. **Always stops at entry**
   so you can set breakpoints before any user code runs; then `continue_and_wait`.
-  Args: `program` (required), `args`, `mapFile`, `rsmFile`, `sourceRoot`,
+  Args: `program` (required), `args`, `cwd` (working directory of the program; one
+  that does not exist is an error that names it; without it the program starts in
+  this server's own), `mapFile`, `rsmFile`, `sourceRoot`,
   `sourceSearchPaths` (array of additional source roots — `;`-separated and
   `${env:VAR}` supported), `workspaceFolder`, `stepIsolationReleaseMs` /
   `stepIsolation` (a step keeps every other thread frozen, stepped-over calls
@@ -187,9 +190,10 @@ tool descriptions do not repeat it.
   Args: `configFile` (defaults to `.vscode\launch.json` under the current
   directory), `configName` (defaults to the first Delphi entry),
   `workspaceFolder` (defaults to the folder holding `.vscode`, or to a
-  workspace's first folder). `attach_from_config` reads the same files.
+  workspace's first folder), `cwd` (instead of the configuration's own).
+  `attach_from_config` reads the same files.
   Only **project knowledge** is taken from the configuration: program, symbol
-  files, source paths, arguments. The human's **run-control preferences** —
+  files, source paths, arguments, working directory (`cwd`). The human's **run-control preferences** —
   `exceptionFilters`, `stepIsolation` — are deliberately not read: a
   configuration that silences every exception must not blind the agent, and
   which exceptions to stop on is the agent's call while it debugs
@@ -660,7 +664,7 @@ gone, with what a query had flushed before.
   ends the process and the run records its exit code). Arguments: exactly one
   of `program`, `project` (a DDK project, as `launch_project`) or `configFile`
   (+ `configName`, as `launch_from_config`); the launch arguments of
-  `launch_debuggee` (`args`, `sourceRoot`, `sourceSearchPaths`, `mapFile`,
+  `launch_debuggee` (`args`, `cwd`, `sourceRoot`, `sourceSearchPaths`, `mapFile`,
   `rsmFile`, the exception arguments, the step isolation); the fields of a
   collection (`include`, `exclude`, `name`, `appendTo`, `reference`,
   `startPaused`); `waitSeconds` (default 30, at most 600): the longest this

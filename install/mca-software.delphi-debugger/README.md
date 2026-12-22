@@ -324,6 +324,7 @@ Press `F5`. Set breakpoints in the gutter of any `.pas` file.
 |---|---|
 | `program` | **Required.** Path to the `.exe` to debug |
 | `args` | Command-line arguments passed to the debuggee |
+| `cwd` | Working directory of the debuggee, e.g. `"${workspaceFolder}"`. A directory that does not exist is an error. Default: the debug adapter's own |
 | `mapFile` | `.map` path. Defaults to `program` with a `.map` extension |
 | `rsmFile` | `.rsm` path. Defaults to `program` with a `.rsm` extension |
 | `sourceRoot` | Root directory for source-file lookup |

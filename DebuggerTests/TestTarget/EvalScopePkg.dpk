@@ -1,0 +1,14 @@
+﻿package EvalScopePkg;
+
+// The runtime package EvalScopeSample.exe loads (see EvalScopeSample.dpr): a
+// global of a unit that is not in the executable.
+
+{$RUNONLY}
+
+requires
+  rtl;
+
+contains
+  EvalScopePkgUnit in 'EvalScopePkgUnit.pas';
+
+end.

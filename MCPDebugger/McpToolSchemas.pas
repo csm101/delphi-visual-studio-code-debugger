@@ -129,6 +129,8 @@ const
     'says "length not trusted".';
 
   // The hold of the other threads, on every launch and attach tool.
+  CWD_DESC = 'Working directory of the program (full path). A directory that does not exist is an error. ' +
+    'Omit it to give the program the debugger''s own.';
   HOLD_THREADS_DESC =
     'Default true: while one thread executes the instruction under a breakpoint (its byte away ' +
     'for that instruction), every other thread is suspended so none passes the breakpoint unseen. ' +
@@ -200,6 +202,7 @@ begin
     'after, then use continue_and_wait.',
     WithExceptionRuleProps([Prop('program', 'string', 'Full path to the target .exe.', True),
      Prop('args', 'string', 'Command-line arguments passed to the target.'),
+     Prop('cwd', 'string', CWD_DESC),
      Prop('mapFile', 'string', 'Override path to the .map (defaults to the exe with .map).'),
      Prop('rsmFile', 'string', 'Override path to the .rsm (defaults to the exe with .rsm).'),
      Prop('sourceRoot', 'string', 'Primary root directory to resolve source files against.'),
@@ -220,6 +223,7 @@ begin
     WithExceptionRuleProps([Prop('configFile', 'string', 'Path to launch.json or to a .code-workspace. Defaults to .vscode\launch.json under the current directory.'),
      Prop('configName', 'string', 'Which configuration ("name") to use. Defaults to the first of type "delphi" / "delphi-win64".'),
      Prop('workspaceFolder', 'string', 'Base for ${workspaceFolder}. Defaults to the folder holding .vscode for a launch.json, or to the first folder of a .code-workspace.'),
+     Prop('cwd', 'string', 'Working directory of the program, instead of the configuration''s own "cwd".'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
      Prop('holdThreadsAtBreakpoints', 'boolean', HOLD_THREADS_DESC)])));
@@ -259,6 +263,7 @@ begin
     WithExceptionRuleProps([Prop('project', 'string', 'DDK project reference: a project id, a project name, or a path to a .dproj/.dpr/.dpk (a path DDK does not manage is described ad hoc).', True),
      Prop('compiler', 'string', 'Compiler configuration for an ad-hoc project path: a key like "12.0" or a product name like "Delphi 12". Ignored for a managed project.'),
      Prop('args', 'string', 'Command-line arguments for the target, overriding the run parameters DDK reports (dproj Debugger_RunParams fused with DDK Start Parameters).'),
+     Prop('cwd', 'string', CWD_DESC),
      Prop('stopAtEntry', 'boolean', 'Accepted for compatibility; the launch always stops at entry.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
      Prop('stepIsolation', 'string', '"auto" (default: freeze other threads for each step, release on a detected deadlock) or "none" (never freeze; the IDE''s behaviour).'),

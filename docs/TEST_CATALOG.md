@@ -5052,11 +5052,69 @@ inside `CreateFile`.
       the reader, a cancelled TD32 load.
 
 `StepInto_ThroughAnInterface_LandsAsWithTheSymbolsRead` pins only that the wait
-changes nothing for an interface call, which is stepped over either way
-(`KNOWN_UNKNOWNS.md`).
+changes nothing for an interface call. That the method is entered is section BC.
 
 Not proven here: a module whose `.map` alone is still being indexed, and the
 length of a wait on a package of hundreds of MB.
+
+## BC. Names, types, indexed properties, interface steps, working directory (0.10.1)
+
+Each on both bitnesses. "Debug" is a build with TD32, "RsmOnly" one with `.rsm`
+and `.map` alone. In brackets what the test says with the fix disabled.
+
+`EvalScopeTests.pas` on `EvalScopeSample.exe` (`EvalScopeUnitA`,
+`EvalScope.Dotted`, and the runtime package `EvalScopePkg.bpl`):
+
+- [x] **A field, method or property that hides an ancestor's**
+      (`HiddenMembers_TheMostDerivedDeclarationWins`, both builds): from outside, in a
+      method of the class, in one of the ancestor, through a cast; the class has a
+      published field, as a form does [`FTag reads 1003, expected 3`].
+      `HiddenMembers_ExpansionShowsBoth`: two rows, two values.
+      `HiddenMembers_AssignmentWritesTheRightOne`.
+- [x] **A type that cannot be resolved** (GitHub #11,
+      `UnknownType_IsRefusedWithTheReason`): `TDebugInfoSet.TypesWithheldForTests`
+      makes resolution fail; globals, a local, the frame's arguments and expansion
+      are refused, with the reason that applies: missing, or still loading
+      [`GHiding has the value $29CDA20 (THiding)`].
+- [x] **Indexed properties** (GitHub #15, `IndexedProperties_ReadRight`, both
+      builds): the default property of a property's value, one declared on a base
+      class, a `TList<T>`, the getter-backed ones that already worked
+      [`<"TDerivedIndex" has no default array property ...>`; for the generic
+      `TList<EvalScopeSample.TElement>.Items not found`; for the x86 result width
+      `read failed @ 0x102AA0E14`].
+- [x] **A global qualified with its unit** (GitHub #14,
+      `UnitQualifiedGlobals_ReadTheVariableOfThatUnit`): the same name in two units
+      and in a package, a dotted unit name
+      [`<Pointer has no member GShared>`, `<EvalScope: not found>`].
+      `UnitQualifiedGlobals_AreRefusedNotGuessed`: another unit's variable, an
+      unknown unit; and a class name used as a routine, which used to run the
+      bytes of the class. `ALocalNamedLikeAUnit_KeepsItsPlace`.
+
+`InterfaceStepTests.pas` on `InterfaceStepSample.exe`:
+
+- [x] **A step into an interface call enters the method**
+      (`StepInto_ThroughAnInterface_EntersTheMethod`): register, `stdcall`, `cdecl`,
+      `pascal`, `safecall`, virtual and dynamic methods, with a one-byte and a
+      four-byte offset [`Near RegAdd: on line 173, expected 71`].
+- [x] **What must still end on the next line**: a method without source
+      (`StepInto_AMethodWithoutSource_EndsOnTheNextLine`; with the check of a line
+      record's module off, it stops in it as `InterfaceStepTypes.pas:36`), and code
+      that starts like a stub (`StepInto_CodeThatLooksLikeAStub_EndsOnTheNextLine`;
+      with the method-table check off, it stops inside).
+- [x] **The decoder on its own** (`Decoder_KnowsTheStubsAndNothingElse`): every
+      shape, each cut short, and near misses.
+
+`LaunchDirTests.pas` on `LaunchDirSample.exe`, which prints its directory, and
+`Launch_Cwd` in `McpE2ETests.pas`:
+
+- [x] **`cwd`** through the session, the debug adapter, `launch_debuggee` and a
+      `launch.json`: honoured; absent, the debugger's own as before; missing on
+      disk, an error that names it [the program prints the debugger's
+      directory].
+
+Not proven here: a real form (measured by hand on both bitnesses with a VCL
+form that has its own `FTag`), and the same classes built with Delphi 11
+(measured by hand, same results).
 
 ## What the suite does NOT prove (2026-08-08)
 

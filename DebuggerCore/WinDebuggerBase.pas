@@ -17,6 +17,7 @@ uses
   DapProtocol, DebugInfoTypes, DebugInfoSet, DebugTarget, ExceptionRules,
   TargetLayout, DelphiValueReaders,
   Disassembler,        // IDisassembler: exact instruction lengths for stepping
+  InterfaceStubs,      // DecodeInterfaceStub, for a step into through an interface
   ZydisDisassembler,   // the only backend today; reached ONLY through the seam
   X86Decode,   // TCallSiteAnswer: the call-site verdict seam (x86 supplies it)
   CodePatchMap,        // TCodePatchMap, ICodePatchTarget: what is written into code besides breakpoints
@@ -327,6 +328,11 @@ type
     // landing there is judged like a single step of the step into
     // (StepIntoReturnLanding). 0 otherwise.
     FStepIntoReturnVA: UInt64;
+    // The adjustor stub of an interface method a step into is going through
+    // (GoesThroughInterfaceStub): its first byte and the one behind its last.
+    // 0 when it is not in one.
+    FStepStubStartVA: UInt64;
+    FStepStubEndVA:   UInt64;
     // Range-based step-over: single-step inside the current function's RVA
     // range; when a CALL leaves the function (or recurses into it) run
     // full-speed to the return address, then resume single-stepping. Membership
@@ -1002,6 +1008,7 @@ type
     // back on the line the step started from, the step into goes on
     // single-stepping (True); anywhere else it is the landing (False).
     function  StepIntoReturnLanding(BpVA: UInt64; Tid: DWORD): Boolean;
+    procedure ResumeStepInto(VA: UInt64; Tid: DWORD);
     // The step in flight has reached its own target BpVA (a return address):
     // reported, taken up again (StepIntoReturnLanding), or held until the lines
     // of a module on their way are there.
@@ -1027,6 +1034,17 @@ type
     // True when the instruction at VA jumps through a memory operand
     // (`jmp [mem]`, FF /4 with ModRM $25): an import thunk.
     function  IsJumpThroughMemoryAt(VA: UInt64): Boolean;
+    // A landing of a step into that is on the way through the adjustor stub of
+    // an interface method: the step goes on, and True. False when it is a
+    // landing like any other, the method behind the stub included.
+    function  GoesThroughInterfaceStub(Tid: DWORD; VA: UInt64): Boolean;
+    // The stub that starts at VA, proven by the interface reference the thread
+    // is about to adjust: its method table holds VA.
+    function  FindInterfaceStub(Tid: DWORD; VA: UInt64; out StubEnd: UInt64): Boolean;
+    function  MethodTableHolds(Table, MethodVA: UInt64): Boolean;
+    function  IsInStepStub(VA: UInt64): Boolean;
+    // A step into runs on to the return address of sourceless code.
+    procedure RunStepIntoToReturn(ReturnVA: UInt64);
     // Drops a thread's run (its one-shot goes); the re-arm it owed is the
     // caller's to complete.
     procedure AbandonRunPast(Tid: DWORD);
@@ -1082,6 +1100,7 @@ type
     // The routine stores the register parameter ParamIndex into its home slot,
     // and has done so by PC.
     function  StoresParamAtHome(FrameRBP, FuncEntryVA, PC, HomeAddr: UInt64; ParamIndex: Integer): Boolean;
+    function  GetTypedLocalValues: TArray<TLocalValue>;
     function  CollectLocalsForFrame(FrameRBP: UInt64; FuncEntryVA: UInt64;
                 const FuncName, NamePrefix: string;
                 FramePcRva: UInt64): TArray<TLocalValue>;
@@ -1426,7 +1445,7 @@ type
     procedure HandleExitProcess(const Ev: TDebugEvent);
     procedure DrainUntilExit(TimeoutMs: Cardinal);
     procedure CloseTargetHandles;
-    procedure LaunchWithCapturedStdio(const CommandLine: string);
+    procedure LaunchWithCapturedStdio(const CommandLine, WorkingDir: string);
     procedure DrainDebuggeeStdio;
     procedure EmitDebuggeeStdio(const Bytes: TBytes; Final: Boolean);
     procedure FinishDebuggeeStdio;
@@ -1468,7 +1487,7 @@ type
     constructor Create(ADebugInfo: TDebugInfoSet; PreferredBase: UInt64);
     destructor  Destroy; override;
     // Called from debug thread
-    procedure Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
+    procedure Launch(const CommandLine, WorkingDir: string; StopAtEntry, CaptureStdio: Boolean);
     procedure Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
     /// <summary>IAttachStopTarget: whether the break that ends an attach is
     /// reported as a stop. To be called before <c>Attach</c>.</summary>
@@ -1581,6 +1600,12 @@ type
     // local -> Self.<name> -> global resolution priority.
     function  EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean;
+    function  EvaluateUnitGlobal(const UnitName, Name: string; MayAbbreviate: Boolean; out Value: TLocalValue;
+                out Refusal: string): Boolean;
+    function  UnitGlobalsMatching(const UnitName, Name: string; MayAbbreviate: Boolean): TArray<TUnitGlobal>;
+    function  ModuleFileAt(VA: UInt64): string;
+    function  NarrowedToStoppedModule(const Globals: TArray<TUnitGlobal>): TArray<TUnitGlobal>;
+    procedure ReadGlobalValue(Rva: UInt64; var Value: TLocalValue);
     function  ReadProcessMemoryAt(VA: UInt64; Buf: Pointer; Size: NativeUInt): Boolean;
     function  IsRangeReadable(VA, Size: UInt64): Boolean;
     function  ReadCodeMemoryAt(VA: UInt64; Buf: Pointer; Size: NativeUInt): NativeUInt;
@@ -2196,18 +2221,22 @@ type
     lpAttributeList: PProcThreadAttributeList;
   end;
 
-// CreateProcess for a debuggee: DEBUG_ONLY_THIS_PROCESS plus ExtraFlags. The
+// CreateProcess for a debuggee: DEBUG_ONLY_THIS_PROCESS plus ExtraFlags. An empty
+// WorkingDir gives it this process's own, as CreateProcess does by itself. The
 // process and thread handles arrive again with CREATE_PROCESS_DEBUG_EVENT, so the
 // ones returned here are closed.
-procedure CreateDebuggeeProcess(const CommandLine: string; InheritHandles: Boolean;
+procedure CreateDebuggeeProcess(const CommandLine, WorkingDir: string; InheritHandles: Boolean;
   ExtraFlags: DWORD; const [Ref] Startup: TStartupInfo);
 begin
   // CreateProcessW may write into the command-line buffer.
   var Writable := CommandLine;
   UniqueString(Writable);
+  var CurrentDirectory: PChar := nil;
+  if WorkingDir <> '' then
+    CurrentDirectory := PChar(WorkingDir);
   var ProcessInfo: TProcessInformation;
   if not CreateProcess(nil, PChar(Writable), nil, nil, InheritHandles,
-       DEBUG_ONLY_THIS_PROCESS or ExtraFlags, nil, nil, Startup, ProcessInfo) then
+       DEBUG_ONLY_THIS_PROCESS or ExtraFlags, nil, CurrentDirectory, Startup, ProcessInfo) then
     RaiseLastOSError;
   CloseHandle(ProcessInfo.hThread);
   CloseHandle(ProcessInfo.hProcess);
@@ -2215,7 +2244,7 @@ end;
 
 // CreateProcess with STARTF_USESTDHANDLES (stderr shares StdOutput) and an
 // attribute list that limits inheritance to exactly StdInput and StdOutput.
-procedure CreateDebuggeeWithStdHandles(const CommandLine: string; StdInput, StdOutput: THandle);
+procedure CreateDebuggeeWithStdHandles(const CommandLine, WorkingDir: string; StdInput, StdOutput: THandle);
 begin
   var ListSize: NativeUInt := 0;
   // Sizing call: fails by design and reports the size the list needs.
@@ -2240,7 +2269,7 @@ begin
     StartupEx.StartupInfo.hStdOutput := StdOutput;
     StartupEx.StartupInfo.hStdError  := StdOutput;
     StartupEx.lpAttributeList        := List;
-    CreateDebuggeeProcess(CommandLine, True, EXTENDED_STARTUPINFO_PRESENT, StartupEx.StartupInfo);
+    CreateDebuggeeProcess(CommandLine, WorkingDir, True, EXTENDED_STARTUPINFO_PRESENT, StartupEx.StartupInfo);
   finally
     DeleteProcThreadAttributeList(List);
   end;
@@ -4077,6 +4106,11 @@ begin
   if (FStepIntoReturnVA = 0) or (BpVA <> FStepIntoReturnVA) or (FStepMode <> smOut) then
     Exit(False);
   FStepIntoReturnVA := 0;
+  // The lookup of a dynamic method returned into the stub that called it.
+  if IsInStepStub(BpVA) then begin
+    ResumeStepInto(BpVA, Tid);
+    Exit(True);
+  end;
   if not FStepHasFromLoc then
     Exit(False);
   var Loc: TSourceLocation;
@@ -4087,12 +4121,112 @@ begin
   // The callee returned into the middle of the line the step started from
   // (`if Callee then`): the plain single-step judgement goes on to a new line.
   DapLog(Format('Step into: back from sourceless code at $%x, still on line %d: stepping on', [BpVA, Loc.Line]));
+  ResumeStepInto(BpVA, Tid);
+  Result := True;
+end;
+
+procedure TWinDebugger.ResumeStepInto(VA: UInt64; Tid: DWORD);
+begin
   FStepOverVA := 0;
   FStepMode   := smInto;
   if not FStepFreezeActive then
     FreezeThreadsForStep(Tid);
-  KeepSingleStepping(Tid, BpVA);
+  KeepSingleStepping(Tid, VA);
+end;
+
+function TWinDebugger.IsInStepStub(VA: UInt64): Boolean;
+begin
+  Result := (FStepStubStartVA <> 0) and (VA >= FStepStubStartVA) and (VA < FStepStubEndVA);
+end;
+
+function TWinDebugger.MethodTableHolds(Table, MethodVA: UInt64): Boolean;
+const
+  // More methods than any interface has; the walk ends before, at the first
+  // entry that is not code.
+  MAX_METHODS = 4096;
+begin
+  for var Index := 0 to MAX_METHODS - 1 do begin
+    var Entry: UInt64;
+    if not ReadTargetPointer(Table + UInt64(Index * TargetLayout.PointerSize), Entry) then
+      Exit(False);
+    if Entry = MethodVA then
+      Exit(True);
+    if (Entry = 0) or not AddressIsExecutable(Entry) then
+      Exit(False);
+  end;
+  Result := False;
+end;
+
+function TWinDebugger.FindInterfaceStub(Tid: DWORD; VA: UInt64; out StubEnd: UInt64): Boolean;
+begin
+  StubEnd := 0;
+  var Code: TBytes;
+  SetLength(Code, MAX_INTERFACE_STUB_BYTES);
+  // Fewer at the end of a section: the decoder takes what there is.
+  SetLength(Code, ReadCodeMemoryAt(VA, @Code[0], System.Length(Code)));
+  var StubLength: Integer;
+  var SelfAt := DecodeInterfaceStub(Code, TargetLayout.PointerSize = 8, StubLength);
+  var Regs: TRegisterSnapshot;
+  if (SelfAt = ssNone) or not ReadThreadRegisters(Tid, Regs) then
+    Exit(False);
+  var Reference: UInt64 := 0;
+  case SelfAt of
+    ssRcx: Reference := Regs.Rcx;
+    ssEax: Reference := Regs.Rax and $FFFFFFFF;
+    ssFirstStackArgument:
+      if not ReadTargetPointer(Regs.StackPtr + UInt64(TargetLayout.PointerSize), Reference) then
+        Exit(False);
+  end;
+  var Table: UInt64;
+  Result := (Reference <> 0) and ReadTargetPointer(Reference, Table) and MethodTableHolds(Table, VA);
+  if Result then
+    StubEnd := VA + UInt64(StubLength);
+end;
+
+function TWinDebugger.GoesThroughInterfaceStub(Tid: DWORD; VA: UInt64): Boolean;
+begin
+  if IsInStepStub(VA) then begin
+    KeepSingleStepping(Tid, VA);
+    Exit(True);
+  end;
+  if FStepStubStartVA <> 0 then begin
+    // Out of the stub: at the method, or in the RTL's lookup of a dynamic one,
+    // which returns to the stub and is nothing to stop in, with source or without.
+    var ReturnVA: UInt64;
+    if ReadTargetPointer(CurrentRSP(Tid), ReturnVA) and IsInStepStub(ReturnVA) then begin
+      RunStepIntoToReturn(ReturnVA);
+      Exit(True);
+    end;
+    FStepStubStartVA := 0;
+    FStepStubEndVA   := 0;
+  end;
+  var StubEnd: UInt64;
+  if not FindInterfaceStub(Tid, VA, StubEnd) then
+    Exit(False);
+  FStepStubStartVA := VA;
+  FStepStubEndVA   := StubEnd;
+  KeepSingleStepping(Tid, VA);
   Result := True;
+end;
+
+procedure TWinDebugger.RunStepIntoToReturn(ReturnVA: UInt64);
+begin
+  FStepMode   := smOut;
+  FStepOverVA := ReturnVA;
+  FStepMinSP  := 0;
+  // The landing there is judged as a single step of this step into
+  // would be (StepIntoReturnLanding): back on the line the step started
+  // from -- `if Callee then`, the call returning mid-line -- it goes on.
+  FStepIntoReturnVA := ReturnVA;
+  // If a persistent BP already exists at the return address, rely on
+  // the BP hit handler to report srStep -- don't plant a duplicate.
+  if FindBreakpointByVA(ReturnVA) >= 0 then
+    Exit;
+  var BP := Default(TBreakpointRec);
+  BP.VA        := ReturnVA;
+  BP.IsOneShot := True;
+  PlantInt3(BP);
+  FBreakpoints.Add(BP);
 end;
 
 function TWinDebugger.IsJumpThroughMemoryAt(VA: UInt64): Boolean;
@@ -8491,6 +8625,8 @@ begin
   FStepMinSP             := 0;
   FStepMode              := smNone;
   FStepIntoReturnVA      := 0;
+  FStepStubStartVA       := 0;
+  FStepStubEndVA         := 0;
   FIsStopped             := True;
   FPendingContinueStatus := DBG_CONTINUE;
   // No sample is taken while the program is stopped.
@@ -9446,6 +9582,13 @@ begin
       KeepSingleStepping(Ev.dwThreadId, ExcAddr);
       Exit;
     end;
+    // Nor is the adjustor stub of an interface method, whose line, when it has
+    // one, is that of the code the linker put before it.
+    if GoesThroughInterfaceStub(Ev.dwThreadId, ExcAddr) then begin
+      if FStepMode = smOut then
+        ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
+      Exit;
+    end;
     // No line YET is not "no line": the pivot below would step over a routine
     // that has source.
     if (not HasCurLoc) and LandingWaitsForSymbols(Ev, ExcAddr) then
@@ -9507,26 +9650,7 @@ begin
       // Same guard as ckStepOut: a leaf-convention guess must never be
       // patched with an INT3.
       if IsPlausibleReturnAddress(RetAddr) then begin
-        FStepMode   := smOut;
-        FStepOverVA := RetAddr;
-        FStepMinSP  := 0;
-        // The landing there is judged as a single step of this step into
-        // would be (StepIntoReturnLanding): back on the line the step started
-        // from -- `if Callee then`, the call returning mid-line -- it goes on.
-        FStepIntoReturnVA := RetAddr;
-        // If a persistent BP already exists at the return address, rely on
-        // the BP hit handler to report srStep -- don't plant a duplicate.
-        if FindBreakpointByVA(RetAddr) < 0 then begin
-          var BP := Default(TBreakpointRec);
-          BP.VA         := RetAddr;
-          BP.OrigByte   := 0;
-          BP.SourceFile := '';
-          BP.SourceLine := 0;
-          BP.IsOneShot  := True;
-          BP.IsPlanted  := False;
-          PlantInt3(BP);
-          FBreakpoints.Add(BP);
-        end;
+        RunStepIntoToReturn(RetAddr);
         ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
         Exit;
       end;
@@ -10247,7 +10371,7 @@ begin
   end;
 end;
 
-procedure TWinDebugger.Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
+procedure TWinDebugger.Launch(const CommandLine, WorkingDir: string; StopAtEntry, CaptureStdio: Boolean);
 begin
   FStopAtEntry  := StopAtEntry;
   FFirstBreak   := False;
@@ -10257,12 +10381,12 @@ begin
   // VCL main forms instead). GUI debuggees show their forms as usual; their own
   // subsystem decides whether a console is allocated.
   if CaptureStdio then begin
-    LaunchWithCapturedStdio(CommandLine);
+    LaunchWithCapturedStdio(CommandLine, WorkingDir);
     Exit;
   end;
   var Startup := Default(TStartupInfo);
   Startup.cb := SizeOf(Startup);
-  CreateDebuggeeProcess(CommandLine, False, 0, Startup);
+  CreateDebuggeeProcess(CommandLine, WorkingDir, False, 0, Startup);
 end;
 
 // A console debuggee shares this process's console, and when it is given no
@@ -10284,7 +10408,7 @@ end;
 // pass every other inheritable handle of this process, the protocol pipes
 // included, and a debuggee holding a copy of our stdout would keep the client
 // from ever seeing it close.
-procedure TWinDebugger.LaunchWithCapturedStdio(const CommandLine: string);
+procedure TWinDebugger.LaunchWithCapturedStdio(const CommandLine, WorkingDir: string);
 begin
   var Inheritable := Default(TSecurityAttributes);
   Inheritable.nLength        := SizeOf(Inheritable);
@@ -10299,7 +10423,7 @@ begin
       RaiseLastOSError;
     try
       SetHandleInformation(PipeRead, HANDLE_FLAG_INHERIT, 0);
-      CreateDebuggeeWithStdHandles(CommandLine, NulInput, PipeWrite);
+      CreateDebuggeeWithStdHandles(CommandLine, WorkingDir, NulInput, PipeWrite);
     except
       CloseHandle(PipeRead);
       CloseHandle(PipeWrite);
@@ -11247,6 +11371,85 @@ begin
     end;
 end;
 
+procedure TWinDebugger.ReadGlobalValue(Rva: UInt64; var Value: TLocalValue);
+begin
+  var ReadCap := 0;
+  if (Value.TypeHint = '') and not FDebugInfo.MaxSymbolBytesAt(Rva, ReadCap) then
+    ReadCap := 0;
+  Value.ExtentBytes := ReadCap;
+  Value.ValueValid := ReadValueSlotRaw(
+    function(A: UInt64; Dest: Pointer; Size: Integer): Boolean
+    begin
+      Result := ReadProcessMemoryAt(A, Dest, Size);
+    end,
+    Value.Address, Value.TypeHint, TargetLayout.PointerSize, Value.RawValue, ReadCap);
+end;
+
+function TWinDebugger.UnitGlobalsMatching(const UnitName, Name: string; MayAbbreviate: Boolean): TArray<TUnitGlobal>;
+begin
+  Result := nil;
+  var Abbreviated: TArray<TUnitGlobal> := nil;
+  for var Global in FDebugInfo.GlobalsNamed(Name) do
+    if SameText(Global.UnitName, UnitName) then
+      Result := Result + [Global]
+    else if Global.UnitName.EndsWith('.' + UnitName, True) then
+      Abbreviated := Abbreviated + [Global];
+  if (Result = nil) and MayAbbreviate then
+    Result := Abbreviated;
+end;
+
+function TWinDebugger.ModuleFileAt(VA: UInt64): string;
+begin
+  Result := ModuleNameForBase(ModuleBaseContaining(VA));
+  if Result = '' then
+    Result := 'the main executable';
+end;
+
+function TWinDebugger.NarrowedToStoppedModule(const Globals: TArray<TUnitGlobal>): TArray<TUnitGlobal>;
+// A unit linked into two modules of the process has its variables twice, and the
+// code that is running uses those of its own module.
+begin
+  if Length(Globals) < 2 then
+    Exit(Globals);
+  Result := nil;
+  var FrameModule := ModuleFileAt(CurrentRIP(FStoppedTid));
+  for var Global in Globals do
+    if SameText(ModuleFileAt(RvaToVA(Global.RVA)), FrameModule) then
+      Result := Result + [Global];
+  if Result = nil then
+    Result := Globals;
+end;
+
+function TWinDebugger.EvaluateUnitGlobal(const UnitName, Name: string; MayAbbreviate: Boolean;
+  out Value: TLocalValue; out Refusal: string): Boolean;
+begin
+  Value   := Default(TLocalValue);
+  Refusal := '';
+  if FDebugInfo = nil then
+    Exit(False);
+  var Found := NarrowedToStoppedModule(UnitGlobalsMatching(UnitName, Name, MayAbbreviate));
+  if Found = nil then
+    Exit(False);
+  if Length(Found) > 1 then begin
+    var Places: TArray<string> := nil;
+    for var Global in Found do
+      Places := Places + [Format('%s.%s in %s', [Global.UnitName, Global.Name, ModuleFileAt(RvaToVA(Global.RVA))])];
+    Refusal := Format('%s.%s can be any of: %s', [UnitName, Name, string.Join(', ', Places)]);
+    Exit(False);
+  end;
+  Value.Name     := UnitName + '.' + Name;
+  Value.Kind     := lkLocal;
+  Value.Address  := RvaToVA(Found[0].RVA);
+  if TDebugInfoSet.TypesWithheldForTests = twNothing then
+    Value.TypeHint := Found[0].TypeHint;
+  var RecordedType: string;
+  if (Value.TypeHint = '') and (TDebugInfoSet.TypesWithheldForTests = twNothing) and
+     FDebugInfo.TryTypeOfGlobal(Name, Found[0].RVA, RecordedType) then
+    Value.TypeHint := RecordedType;
+  ReadGlobalValue(Found[0].RVA, Value);
+  Result := True;
+end;
+
 function TWinDebugger.EvaluateGlobalName(const Name: string;
   out Value: TLocalValue): Boolean;
 var
@@ -11535,8 +11738,14 @@ begin
     HaveGSym := FDebugInfo.FindGlobalForRva(ScopeRva, Name, GSym);
   if (not HaveGSym) and (Pos('.', Name) = 0) then
     HaveGSym := TryResolveFromGlobalProviders(Name, GSym);
-  if HaveGSym then
+  if HaveGSym and (TDebugInfoSet.TypesWithheldForTests = twNothing) then
     Value.TypeHint := GSym.TypeHint;
+  // The .rsm records a unit-level variable by its address, not in the list the
+  // lookups above search.
+  var RecordedType: string;
+  if (Value.TypeHint = '') and not AcceptedCodeEntry and (TDebugInfoSet.TypesWithheldForTests = twNothing) and
+     FDebugInfo.TryTypeOfGlobal(TailName(Name), Rva, RecordedType) then
+    Value.TypeHint := RecordedType;
 
   // Width-aware read (same rule as locals): narrow primitives leave the
   // upper RawValue bytes zeroed instead of folding in the neighbouring
@@ -11569,17 +11778,7 @@ begin
     Exit(True);
   end;
 
-  var ReadCap := 0;
-  if Value.TypeHint = '' then
-    if not FDebugInfo.MaxSymbolBytesAt(Rva, ReadCap) then
-      ReadCap := 0;
-  Value.ValueValid := ReadValueSlotRaw(
-    function(A: UInt64; Dest: Pointer; Size: Integer): Boolean
-    begin
-      Result := ReadProcessMemoryAt(A, Dest, Size);
-    end,
-    Value.Address, Value.TypeHint, TargetLayout.PointerSize, Value.RawValue,
-    ReadCap);
+  ReadGlobalValue(Rva, Value);
 
   DapLog(Format('EvaluateGlobalName "%s": Rva=$%x VA=$%x Raw=$%x ' +
     'rsmGlobal=%s TypeHint="%s"',
@@ -16001,6 +16200,17 @@ begin
 end;
 
 function TWinDebugger.GetLocalValues: TArray<TLocalValue>;
+begin
+  Result := GetTypedLocalValues;
+  if TDebugInfoSet.TypesWithheldForTests = twNothing then
+    Exit;
+  for var I := 0 to High(Result) do begin
+    Result[I].TypeHint := '';
+    Result[I].TypeKind := 0;
+  end;
+end;
+
+function TWinDebugger.GetTypedLocalValues: TArray<TLocalValue>;
 var
   Ctx:    TContext;
   TH:     THandle;

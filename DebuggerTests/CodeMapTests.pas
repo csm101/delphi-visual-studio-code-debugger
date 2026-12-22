@@ -278,6 +278,8 @@ begin
       Format('%s: %d records against %d line addresses', [Binary.Caption, Length(Table.Records), Length(Rvas)]));
     if Length(Table.Records) <> Length(Rvas) then
       Continue;
+    var RangesComplete: Boolean;
+    var Routines := Binary.Reader.RoutineRanges(RangesComplete);
     var WithoutUnit := 0;
     for var I := 0 to High(Table.Records) do begin
       var Rec := Table.Records[I];
@@ -290,6 +292,19 @@ begin
         Continue;
       end;
       var Loc: TSourceLocation;
+      // A unit's final `end.` past the unit's code: in the table, and no line of
+      // the address. No routine of that unit can contain it.
+      if Binary.Reader.IsLineRecordOutsideItsUnit(Rec.Rva) then begin
+        Check(not Binary.Reader.RvaToSourceLine(Rec.Rva, Loc),
+          Format('%s: $%x is outside its unit and has line %d', [Binary.Caption, Rec.Rva, Loc.Line]));
+        var UnitOfRecord := '';
+        if (Rec.UnitIndex >= 0) and (Rec.UnitIndex <= High(Table.Units)) then
+          UnitOfRecord := Table.Units[Rec.UnitIndex];
+        for var Routine in Routines do
+          Check((Rec.Rva < Routine.StartRva) or (Rec.Rva >= Routine.EndRva) or not SameText(Routine.UnitName, UnitOfRecord),
+            Format('%s: $%x is in %s of its own unit', [Binary.Caption, Rec.Rva, Routine.Name]));
+        Continue;
+      end;
       if not Binary.Reader.RvaToSourceLine(Rec.Rva, Loc) then begin
         Check(False, Format('%s: RvaToSourceLine does not know record $%x', [Binary.Caption, Rec.Rva]));
         Continue;

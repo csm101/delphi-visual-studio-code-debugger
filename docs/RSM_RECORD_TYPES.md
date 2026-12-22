@@ -100,18 +100,26 @@ previous subrecord shares it (the parser handles both forms by tracking
 fully decoded — the parser scans up to 32 bytes for the first plausible
 local-var record start.
 
-### Global variable  (`63 20`, status: confirmed for `0x66` payload, inferred for `0xC6`)
+### Global variable  (`63 20` / `63 27`, status: confirmed for `66` and `E6`, inferred for `C6`)
 
 ```
-63 20 [LEN] [NAME ANSI] {66 | C6} ...
+{20|27} [LEN] [NAME ANSI] {66 | E6} 00 00 [4-byte hash if E6] [TYPEID VLE] [ADDRESS VLE]
 ```
 
-Two payload variants:
+Measured 2026-12-22 on programs of both compilers, against the MAP publics.
 
-- `66 00 00 [TYPEID] [3 bytes opaque RVA encoding]`
-  — standard user globals; `TYPEID` resolves through the user type table.
-  RVA is not derived from these bytes; it comes from the `.map` PUBLICS
-  section.
+- Tag `20`: a variable without an initial value; `27`: one with an initial value.
+  Both occur with and without the `63` in front.
+- `TYPEID` belongs to the unit that declares the variable, like every type id.
+- `ADDRESS` is the RVA in a dcc64 file and the linked address (RVA plus image
+  base) in a dcc32 file. Every unit-level variable of the fixtures has a record.
+  What stood here before, "3 bytes opaque RVA encoding", is this field.
+
+`TRsmFile.TryTypeOfGlobal` finds the record by name and address, which is how a
+global gets its type when TD32 is absent.
+
+One more variant:
+
 - `C6 ...` — Delphi runtime globals (e.g. `ModuleIsLib`). Parser captures
   the name but stores `TypeId = 0` and an empty `TypeHint`. The remaining
   payload is opaque.
@@ -155,6 +163,12 @@ type-marker byte is `$46` rather than `$66`. The parser additionally
 filters on `FormatFlag = 1` because some RTL global records also contain
 the byte `0x46` in non-marker positions; restricting to inline-format
 avoids those false positives.
+
+`TYPEID` is the 1-based position of the type in the program unit's own `$66`
+import list, in the ordinary VLE: `06` is the third entry, `FD 03` the 255th.
+The list holds names that are no identifiers (`@InitExe`, `.TWidget`,
+`{Unit}TList<...>`); a reader that stops at one of them numbers what follows
+wrong or not at all.
 
 These records live in a separate file region from the program's main
 procedure record. They are picked up in the `CollectMainBlockLocals`
@@ -280,6 +294,10 @@ member record, allowing members to be grouped back to their class.
 > class's unit (see `MemberMatchesClassUnit` in `RsmDecoders.pas`). Members
 > with an unknown unit on either side are kept (conservative).
 
+> The hash also collides on small programs: the fields of `TInitContext` came out
+> among those of `TComponent`. `TInstanceMembers` drops a field whose offset lies on
+> the VMT pointer, or on a field to which RTTI gives another name.
+
 Names with a leading `{Unit}` prefix (e.g. `{System}TArray<System.Integer>`)
 are stored unprefixed in the type table.
 
@@ -321,19 +339,30 @@ are stored unprefixed in the type table.
 
 ```
 2E [NameLen] [Name ANSI] [flags(1)] [vis(1)] [reserved(1)]
-   E2 [bodyHash16 LE] 01 [8C|9C] 9C 01 [perRecHash16 LE]
+   [VMT slot VLE] [bodyHash VLE] 01 [method flags VLE] 9C 01 [perRecHash16 LE]
    <opaque tail> 08 [classHash] FF
 ```
 
 - `vis`: same encoding as field records.
-- `bodyHash16`: 16-bit method-body hash (LE) immediately after the `E2`
-  marker. Property records bind to a method getter by matching their
-  `getterHash16` to this `bodyHash16`.
+- `VMT slot`: twice the slot of a virtual method; a fixed value says "not
+  virtual", `$E2` in a dcc64 file and `$E8` in a dcc32 file. (Taken for a marker
+  byte until 2026-12-22, which lost the virtual methods and all of the Win32
+  ones.)
+- `bodyHash`: property records bind to a method getter by matching their
+  `getterHash16` to it.
+- `method flags`: bit 3 (`$08`) = no parameters, bit 1 (`$02`) = function. The
+  values met are `8C`, `88`, `9C`, `98`.
 - `perRecHash16`: a separate per-record sequence index, used elsewhere.
-- The byte after the `01` is `8C` when the method has arguments and
-  `9C` when it is parameterless. It does NOT encode the return ABI
-  class — see `KNOWN_UNKNOWNS.md` for how the evaluator infers the
-  return type via the bound property's `TypeIdByte` instead.
+- The record does not state the return type. It is the type of the getter's
+  `Result` local, which is also the only place where the element type of an array
+  property is found: the type id of such a property names no type.
+
+A VLE has as many further bytes as its first byte has trailing 1 bits; the value
+is in the bits above them.
+
+> **A record can be a coincidence.** A mangled name inside the file passes for a
+> member record and used to swallow the first member of the class after it
+> (`TMarked.FMark` on Win64). A candidate that runs over a real record is dropped.
 
 ### Class constructor  (`0x2F`, status: inferred)
 

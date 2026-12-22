@@ -94,6 +94,13 @@ type
   /// ended.</summary>
   ETD32LoadCancelled = class(Exception);
 
+  // One stretch of code of a module, as its MODULE subsection gives it.
+  TTD32CodeRange = record
+    Segment: Word;
+    Start:   Cardinal;
+    Size:    Cardinal;
+  end;
+
   TTD32DirectoryEntry = record
     SubType:  Word;
     ModIndex: Word;
@@ -188,6 +195,8 @@ type
     IsProperty: Boolean;// True when the member came from an LF_MEMBER whose
                         // type points at a Borland $0030..$0035 property
                         // descriptor.
+    GetterNameIdx: Cardinal; // NAMES index of the getter's link name; 0 when
+                        // the property reads a field.
     GetterName: string; // For method-backed properties: demangled method
                         // name (e.g. 'GetMyLabel'). Empty for field-backed
                         // properties and ordinary fields.
@@ -223,12 +232,13 @@ type
 
   TTD32FileReader = class(TInterfacedObject, ISourceLineProvider,
                           IFunctionNameProvider, IGlobalSymbolProvider,
-                          ILocalSymbolProvider, IUnitScopedGlobalProvider,
+                          ILocalSymbolProvider, IUnitScopedGlobalProvider, IUnitGlobalProvider,
                           IUnitScopedFuncProvider,
                           IClassMemberProvider, IEnumInfoProvider,
                           ITypeSizeProvider, IClassHierarchyProvider,
                           ITypePointeeKindProvider,
                           IMethodSignatureProvider, ISourceFileListProvider,
+                          IGenericClassProvider,
                           ILineRecordProvider, IRoutineRangeProvider,
                           ICodeMapWindowProvider)
   private
@@ -347,11 +357,19 @@ type
     // ParseSourceModule. Lets per-module ALIGN_SYMBOLS globals be attributed to
     // their declaring unit (foundation for unit-scoped global resolution).
     FModIndexUnit:  TDictionary<Word, string>;
+    // Module index -> its code. A line record outside it is not the module's.
+    FModuleCode:    TDictionary<Word, TArray<TTD32CodeRange>>;
+    // The addresses of those records. They stay in the line table, where a
+    // breakpoint on such a line is refused with its reason, but no address is
+    // presented as that line.
+    FStrayRvas:     TDictionary<UInt64, Boolean>;
     // Unit-scoped globals: key = lcase(unit)+'|'+lcase(name) -> the global as
     // declared in THAT unit. Populated from ALIGN_SYMBOLS (which carry a
     // ModIndex). Resolves the cross-unit same-name collision the flat
     // FNameToRva/FGlobalByName (first-hit) cannot.
     FUnitGlobals:   TDictionary<string, TGlobalSymbol>;
+    FGlobalsByName: TDictionary<string, TArray<TUnitGlobal>>;   // key = name, lower case
+    FGlobalUnits:   TDictionary<string, Boolean>;               // units seen in link names, lower case
     // Per-unit proc attribution (IUnitScopedFuncProvider): 'unit|name' (lower)
     // -> RVA. FNameToRva is name-keyed so same-named procs in several units
     // collapse; this keeps each unit's copy so resolution can pick the one the
@@ -398,6 +416,14 @@ type
     // Built lazily by EnsureOwnerTypeNames; nil until first asked.
     FOwnerTypeNames:  TDictionary<string, Byte>;
                                                       // -> index in FTypes
+    // A type whose name FNameToTypeIdx already holds, chained behind it: the
+    // index of the next type of that name. Two units can declare one class name,
+    // and a scan of the whole table per lookup is what finding the second cost.
+    FNextSameName:    TDictionary<Integer, Integer>;
+    // ClassNameKey -> the class types of generic instantiations with that key.
+    // Built by the first question about one; immutable afterwards.
+    FGenericTypes:    TDictionary<string, TArray<Integer>>;
+    FGenericTypesLock: TObject;
     FNameToTypeIdx:   TDictionary<string, Integer>;   // lowercase demangled
                                                       // class/struct/enum name
                                                       // -> index in FTypes
@@ -431,6 +457,8 @@ type
     function  ScopeSeesNestedOwner(const ScopeClass, Owner: string): Boolean;
     procedure EnsureOwnerTypeNames;
     procedure ParseAllSourceModules;
+    procedure ReadModuleCode;
+    function  IsInModuleCode(ModIndex, Segment: Word; Offset: Cardinal): Boolean;
     procedure ParseSourceModule(const Entry: TTD32DirectoryEntry);
     procedure ParseAllAlignSymbols;
     procedure ParseAlignSymbols(const Entry: TTD32DirectoryEntry);
@@ -486,6 +514,7 @@ type
     procedure AppendLocalToScope(const L: TLocalSymbol; NameIdx: Cardinal;
                                  const ScopeName: string; ScopeRva: UInt64);
     procedure HandlePub32(Payload: PByte; PayloadEnd: PByte);
+    procedure NoteUnitGlobal(const Mangled: string; const Global: TGlobalSymbol);
     procedure HandleGData32(Payload: PByte; PayloadEnd: PByte;
                 OwningModIndex: Integer = -1);
     procedure HandleRegister(Payload, PayloadEnd: PByte;
@@ -493,6 +522,14 @@ type
                              BlockStartRva, BlockEndRva: UInt64);
     procedure ParseAllTypeTables;
     procedure ParseTypeTable(const Entry: TTD32DirectoryEntry);
+    procedure RegisterTypeName(const Key: string; TypeIdx: Integer);
+    // One member of a class type, as the provider interfaces hand it out.
+    function  ClassMemberAt(TypeIdx, MemberIdx: Integer): TClassMember;
+    // The class types of the instantiations of one generic class.
+    function  GenericTypesOf(const ClassName: string): TArray<Integer>;
+    // True when a routine's link name is that of a method the type itself
+    // declares -- not of a class nested in it.
+    class function LinkNameIsMethodOf(const RoutineLinkName, TypeLinkName: string): Boolean; static;
     procedure ParseImportTable;
     function  RvaToFilePtr(Rva: Cardinal): PByte;
     // Computes a symbol's exe-space RVA from a CodeView (1-based segment, offset)
@@ -571,6 +608,13 @@ type
 
     // ISourceLineProvider
     function    RvaToSourceLine(Rva: UInt64; out Loc: TSourceLocation): Boolean;
+    /// <summary>True when the line record at this address lies outside the code
+    /// of its own unit (a unit's final <c>end.</c>). <c>LineRecordTable</c> and
+    /// <c>SourceLineToRva</c> have the record, <c>RvaToSourceLine</c> refuses
+    /// the address.</summary>
+    /// <param name="Rva">The address of a line record.</param>
+    /// <returns>False also when there is no record at the address.</returns>
+    function    IsLineRecordOutsideItsUnit(Rva: UInt64): Boolean;
     function    SourceLineToRva(const FileName: string; Line: Integer;
                   out Rva: UInt64): Boolean;
     function    SortedRvas: TArray<UInt64>;
@@ -593,6 +637,8 @@ type
     // ONE binary (TD32's flat name index keeps the first-hit). These resolve the
     // collision by the owning unit (attributed from ALIGN_SYMBOLS ModIndex ->
     // SOURCE_MODULE unit).
+    function    GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+    function    HasUnit(const UnitName: string): Boolean;
     function    FindGlobalInUnit(const Name, UnitHint: string;
                   out Global: TGlobalSymbol): Boolean;
     function    GlobalNameCollidesAcrossUnits(const Name: string): Boolean;
@@ -613,6 +659,11 @@ type
     /// 5.4 s, and whoever ends a session joins the thread that is doing
     /// it.</summary>
     property    CancelRequested: TFunc<Boolean> read FCancelRequested write FCancelRequested;
+
+    // IGenericClassProvider
+    function    GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+      InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+    function    FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
 
     // IClassMemberProvider -- backed by FTypes / FNameToTypeIdx.
     function    GetClassMembers(const TypeName: string;
@@ -862,8 +913,14 @@ begin
   FRvaLocalChains  := TDictionary<UInt64, TTD32LocalChain>.Create;
   FTypeIdToRecord:= TDictionary<Cardinal, Integer>.Create;
   FNameToTypeIdx := TDictionary<string, Integer>.Create;
+  FNextSameName  := TDictionary<Integer, Integer>.Create;
+  FGenericTypesLock := TObject.Create;
   FModIndexUnit  := TDictionary<Word, string>.Create;
+  FModuleCode    := TDictionary<Word, TArray<TTD32CodeRange>>.Create;
+  FStrayRvas     := TDictionary<UInt64, Boolean>.Create;
   FUnitGlobals   := TDictionary<string, TGlobalSymbol>.Create;
+  FGlobalsByName := TDictionary<string, TArray<TUnitGlobal>>.Create;
+  FGlobalUnits   := TDictionary<string, Boolean>.Create;
   FUnitProcs     := TDictionary<string, UInt64>.Create;
   FGlobalFirstUnit  := TDictionary<string, string>.Create;
   FCollidingGlobals := TDictionary<string, Boolean>.Create;
@@ -885,8 +942,15 @@ begin
   FTypeIdToRecord.Free;
   FOwnerTypeNames.Free;
   FNameToTypeIdx.Free;
+  FNextSameName.Free;
+  FGenericTypes.Free;
+  FGenericTypesLock.Free;
   FModIndexUnit.Free;
+  FModuleCode.Free;
+  FStrayRvas.Free;
   FUnitGlobals.Free;
+  FGlobalsByName.Free;
+  FGlobalUnits.Free;
   FUnitProcs.Free;
   FGlobalFirstUnit.Free;
   FCollidingGlobals.Free;
@@ -1505,6 +1569,53 @@ begin
   Result := DecodeTD32Name(Buf);
 end;
 
+procedure TTD32FileReader.ReadModuleCode;
+// MODULE subsection: 28 bytes, the segment count at +4, then 12 bytes a segment
+// (segment, flags with bit 0 = code, offset, size). Identical to the segment
+// rows of the MAP on both bitnesses.
+const
+  HEADER_BYTES  = 28;
+  SEGMENT_BYTES = 12;
+  FLAG_CODE     = 1;
+begin
+  for var DirIdx := 0 to Integer(FDirCount) - 1 do begin
+    var Entry: TTD32DirectoryEntry;
+    if not ReadDirectoryEntry(DirIdx, Entry) or (Entry.SubType <> SST_MODULE) then
+      Continue;
+    var Base := FTd32Base + Entry.Offset;
+    if (Base < FDebugBase) or (Base + Entry.Size > FDebugEnd) or (Entry.Size < HEADER_BYTES) then
+      Continue;
+    var SegmentCount := Min(Integer(PWord(Base + 4)^), (Integer(Entry.Size) - HEADER_BYTES) div SEGMENT_BYTES);
+    var Ranges: TArray<TTD32CodeRange> := nil;
+    for var I := 0 to SegmentCount - 1 do begin
+      var Raw := Base + HEADER_BYTES + SEGMENT_BYTES * I;
+      if (PWord(Raw + 2)^ and FLAG_CODE) = 0 then
+        Continue;
+      var Range: TTD32CodeRange;
+      Range.Segment := PWord(Raw)^;
+      Range.Start   := PCardinal(Raw + 4)^;
+      Range.Size    := PCardinal(Raw + 8)^;
+      Ranges := Ranges + [Range];
+    end;
+    FModuleCode.AddOrSetValue(Entry.ModIndex, Ranges);
+  end;
+end;
+
+function TTD32FileReader.IsInModuleCode(ModIndex, Segment: Word; Offset: Cardinal): Boolean;
+// The linker writes the `end.` of a unit without initialization code just past
+// the unit's code: that address is the next unit's, and one without line
+// numbers would pass for this unit's source. True when the module states no
+// code at all: nothing to judge by.
+begin
+  var Ranges: TArray<TTD32CodeRange>;
+  if not FModuleCode.TryGetValue(ModIndex, Ranges) or (Ranges = nil) then
+    Exit(True);
+  for var Range in Ranges do
+    if (Range.Segment = Segment) and (Offset >= Range.Start) and (Offset - Range.Start < Range.Size) then
+      Exit(True);
+  Result := False;
+end;
+
 procedure TTD32FileReader.ParseSourceModule(const Entry: TTD32DirectoryEntry);
 var
   SecBase: PByte;
@@ -1569,6 +1680,15 @@ begin
         var LineNum: Word := PWord(LinesArr + 2 * P)^;
         if (Offs = 0) or (LineNum = 0) then Continue;
         var Rva: UInt64 := SegOffsetToRva(SegIdx, Offs);
+        var IsOwnCode := IsInModuleCode(Entry.ModIndex, SegIdx, Offs);
+        // The record of the module the address belongs to wins, whichever is
+        // read first.
+        if IsOwnCode then
+          FStrayRvas.Remove(Rva)
+        else if FRvaToLoc.ContainsKey(Rva) then
+          Continue
+        else
+          FStrayRvas.AddOrSetValue(Rva, True);
         var LineEntry: TTD32LineEntry;
         LineEntry.FileId := FileId;
         LineEntry.Line   := LineNum;
@@ -1592,6 +1712,7 @@ end;
 
 procedure TTD32FileReader.ParseAllSourceModules;
 begin
+  ReadModuleCode;
   for var I := 0 to Integer(FDirCount) - 1 do begin
     RaiseIfCancelled;
     var E: TTD32DirectoryEntry;
@@ -1783,6 +1904,48 @@ end;
 
 class function TTD32FileReader.DemangleBorland(const Mangled: string;
   out InnerName, ParentName: string): Boolean;
+
+  // `%TList__1$p23Debugger_issue@TElement%` is one component, `%TList__1`: the
+  // `$` and the `@` in it belong to the arguments, whose names carry their
+  // length. Taken for the start of the signature, that `$` left the real one in
+  // the name -- `%TList__1.GetItem$qqri`.
+  function WithoutTemplateArguments(const Body: string): string;
+
+    function IsBetween(Value, Low, High: Integer): Boolean;
+    begin
+      Result := (Value >= Low) and (Value <= High);
+    end;
+
+  begin
+    Result := '';
+    var Pos := 0;
+    while Pos < Body.Length do begin
+      var Open := Body.IndexOf('%', Pos);
+      var Args := -1;
+      // A template in the SIGNATURE (`Show$qqr%rx14System@Variant%`) is not part
+      // of the name, and the text after it is not either.
+      var Signature := Body.IndexOf('$q', Pos);
+      if (Open >= 0) and ((Signature < 0) or (Open < Signature)) then
+        Args := Body.IndexOf('$', Open);
+      if (Args < 0) or IsBetween(Body.IndexOf('@', Open), Open, Args) then
+        Exit(Result + Body.Substring(Pos));
+      Result := Result + Body.Substring(Pos, Args - Pos);
+      Pos := Args + 1;
+      while (Pos < Body.Length) and (Body.Chars[Pos] <> '%') do begin
+        var NameLen := 0;
+        while (Pos < Body.Length) and CharInSet(Body.Chars[Pos], ['0'..'9']) and (NameLen < Body.Length) do begin
+          NameLen := NameLen * 10 + Ord(Body.Chars[Pos]) - Ord('0');
+          Inc(Pos);
+        end;
+        if NameLen > 0 then
+          Inc(Pos, NameLen)
+        else
+          Inc(Pos);
+      end;
+      Inc(Pos);
+    end;
+  end;
+
 begin
   InnerName  := '';
   ParentName := '';
@@ -1793,6 +1956,7 @@ begin
   var Body := Mangled;
   if Anchored then
     Body := Body.Substring(1);
+  Body := WithoutTemplateArguments(Body);
   var DollarPos := Body.IndexOf('$');
   // Everything from the signature marker on is normally noise -- `@Unit@Proc$qqrv`
   // is just `Proc`. But an entity declared INSIDE a routine is mangled as the
@@ -2252,6 +2416,75 @@ begin
     FNameToRva.Add(AnsiLowerCase(Friendly), Rva);
 end;
 
+// The dotted path a link name spells: `_ZN3Vcl5Forms11ApplicationE` and
+// `@Vcl@Forms@Application` are both `Vcl.Forms.Application`. '' for a name
+// with anything else in it (template arguments, a signature).
+function LinkNamePath(const Mangled: string): string;
+
+  function ItaniumPath(const Body: string): string;
+  begin
+    Result := '';
+    var Pos := 0;
+    while (Pos < Body.Length) and (Body.Chars[Pos] <> 'E') do begin
+      var PartLength := 0;
+      while (Pos < Body.Length) and CharInSet(Body.Chars[Pos], ['0'..'9']) and (PartLength < Body.Length) do begin
+        PartLength := PartLength * 10 + Ord(Body.Chars[Pos]) - Ord('0');
+        Inc(Pos);
+      end;
+      if (PartLength = 0) or (Pos + PartLength > Body.Length) then
+        Exit('');
+      Result := Result + '.' + Body.Substring(Pos, PartLength);
+      Inc(Pos, PartLength);
+    end;
+    Result := Result.Substring(1);
+  end;
+
+begin
+  if Mangled.StartsWith('_ZN') then
+    Exit(ItaniumPath(Mangled.Substring(3)));
+  if not Mangled.StartsWith('@') or (Mangled.IndexOfAny(['$', '%']) >= 0) then
+    Exit('');
+  Result := Mangled.Substring(1).Replace('@', '.');
+end;
+
+procedure TTD32FileReader.NoteUnitGlobal(const Mangled: string; const Global: TGlobalSymbol);
+begin
+  var Path := LinkNamePath(Mangled);
+  var NameAt := Path.LastIndexOf('.');
+  if NameAt <= 0 then
+    Exit;
+  var Entry: TUnitGlobal;
+  Entry.UnitName := Path.Substring(0, NameAt);
+  Entry.Name     := Path.Substring(NameAt + 1);
+  Entry.RVA      := Global.RVA;
+  Entry.TypeHint := Global.TypeHint;
+  FGlobalUnits.AddOrSetValue(AnsiLowerCase(Entry.UnitName), True);
+  var Key := AnsiLowerCase(Entry.Name);
+  var Known: TArray<TUnitGlobal>;
+  if not FGlobalsByName.TryGetValue(Key, Known) then
+    Known := nil;
+  for var Other in Known do
+    if Other.RVA = Entry.RVA then
+      Exit;
+  FGlobalsByName.AddOrSetValue(Key, Known + [Entry]);
+end;
+
+function TTD32FileReader.GlobalsNamed(const Name: string): TArray<TUnitGlobal>;
+begin
+  if not FGlobalsByName.TryGetValue(AnsiLowerCase(Name), Result) then
+    Result := nil;
+end;
+
+function TTD32FileReader.HasUnit(const UnitName: string): Boolean;
+begin
+  if FGlobalUnits.ContainsKey(AnsiLowerCase(UnitName)) then
+    Exit(True);
+  for var Known in FModIndexUnit.Values do
+    if SameText(Known, UnitName) then
+      Exit(True);
+  Result := False;
+end;
+
 procedure TTD32FileReader.HandleGData32(Payload: PByte; PayloadEnd: PByte;
   OwningModIndex: Integer);
 begin
@@ -2300,6 +2533,7 @@ begin
   G.RVA      := Rva;
   G.TypeId   := Integer(TypeIdx);
   G.TypeHint := GetTypeName(TypeIdx);
+  NoteUnitGlobal(Mangled, G);
   var Key := AnsiLowerCase(Friendly);
 
   // Unit-scoped attribution (from ALIGN_SYMBOLS, which carry a ModIndex). Must
@@ -3752,6 +3986,11 @@ begin
   end;
 end;
 
+function TTD32FileReader.IsLineRecordOutsideItsUnit(Rva: UInt64): Boolean;
+begin
+  Result := FStrayRvas.ContainsKey(Rva);
+end;
+
 function TTD32FileReader.RvaToSourceLine(Rva: UInt64;
   out Loc: TSourceLocation): Boolean;
 // Exact-match lookup hits the per-statement RVAs the compiler
@@ -3772,6 +4011,8 @@ var
 begin
   Loc := Default(TSourceLocation);
   var Exact := FindLineRow(Rva);
+  if (Exact >= 0) and FStrayRvas.ContainsKey(Rva) then
+    Exit(False);
   if Exact >= 0 then begin
     Loc.SourceFile := SourceFileName(FLineRows[Exact].FileId);
     Loc.Line       := FLineRows[Exact].Line;
@@ -3791,6 +4032,9 @@ begin
   end;
   if Hi < 0 then Exit;
   Cand := FSortedRvas[Hi];
+  // Past the end of a unit: whatever is here is not that unit's.
+  if FStrayRvas.ContainsKey(Cand) then
+    Exit;
   // The candidate line belongs to some function. If the QUERIED Rva lies past
   // that function's END it is not inside it, so the line would be borrowed from a
   // neighbouring routine -- often in a DIFFERENT UNIT, which then gets reported
@@ -3912,7 +4156,7 @@ begin
           var LineNum: Word := PWord(LinesArr + 2 * P)^;
           if (Offs = 0) or (LineNum = 0) then Continue;
           var Row := FindLineRow(SegOffsetToRva(SegIdx, Offs));
-          if Row >= 0 then
+          if (Row >= 0) and ((Result[Row] < 0) or IsInModuleCode(Entry.ModIndex, SegIdx, Offs)) then
             Result[Row] := Entry.ModIndex;
         end;
       end;
@@ -4151,6 +4395,7 @@ begin
   SetLength(FTypes, 0);
   FTypeIdToRecord.Clear;
   FNameToTypeIdx.Clear;
+  FNextSameName.Clear;
   for var I := 0 to Integer(FDirCount) - 1 do begin
     var E: TTD32DirectoryEntry;
     if not ReadDirectoryEntry(I, E) then Continue;
@@ -4349,8 +4594,11 @@ begin
                 6: // method-backed: payload is the getter's NAMES index;
                    // resolve + demangle so ApplyDot can look up the
                    // method by name at call time.
+                begin
+                  M.GetterNameIdx := Payload14;
                   M.GetterName :=
                     DecodeFriendlyTypeName(ResolveNameByIndex(Payload14));
+                end;
               end;
             end;
             // The underlying value type lives at payload+0 of the
@@ -4641,6 +4889,21 @@ begin
     R.Name := DecodeFriendlyTypeName(ResolveNameByIndex(R.NameIdx));
 end;
 
+procedure TTD32FileReader.RegisterTypeName(const Key: string; TypeIdx: Integer);
+begin
+  var First: Integer;
+  if not FNameToTypeIdx.TryGetValue(Key, First) then begin
+    FNameToTypeIdx.Add(Key, TypeIdx);
+    Exit;
+  end;
+  // Second behind the first, the newest right after it: the order is of no
+  // consequence, both a size match and its fallback look at all of them.
+  var Next: Integer;
+  if FNextSameName.TryGetValue(First, Next) then
+    FNextSameName.Add(TypeIdx, Next);
+  FNextSameName.AddOrSetValue(First, TypeIdx);
+end;
+
 procedure TTD32FileReader.ParseTypeTable(const Entry: TTD32DirectoryEntry);
 begin
   var Base := FTd32Base + Entry.Offset;
@@ -4685,8 +4948,7 @@ begin
       FTypeIdToRecord.Add(TypeId, IndexOffset + I);
     if R.Name <> '' then begin
       var Key := AnsiLowerCase(R.Name);
-      if not FNameToTypeIdx.ContainsKey(Key) then
-        FNameToTypeIdx.Add(Key, IndexOffset + I);
+      RegisterTypeName(Key, IndexOffset + I);
       // dcc32 stores a type's name Borland-mangled (@Unit@TWidget). Callers
       // hold the SOURCE name -- from a runtime VMT, from the RSM, or from a
       // user's watch expression -- so index the demangled form as well.
@@ -5039,23 +5301,25 @@ begin
   // only case it cannot separate is two records with identical name AND size,
   // which TD32 leaves indistinguishable (it records neither VMT nor unit).
   if PreferInstanceSize > 0 then begin
-    var Key := AnsiLowerCase(TypeName);
     // The object's runtime vmtInstanceSize counts the 8-byte VMT self-pointer;
     // the TD32 LF_CLASS Size does not always (observed: Data.DB.TFields is 72 at
     // runtime, 64 in TD32). Accept either, preferring an exact match, so the
     // record is still pinned deterministically to the object's real class.
+    // The tolerance is the target's own pointer, so 4 on a 32-bit one.
+    var PtrSize := 4;
+    if FPe32Plus then
+      PtrSize := 8;
     var Chosen := -1;
-    for var I := 0 to High(FTypes) do begin
-      if (FTypes[I].Kind = tkEnum) or (AnsiLowerCase(FTypes[I].Name) <> Key) then
-        Continue;
+    var I := Idx;
+    repeat
       var Sz := Integer(FTypes[I].Size);
-      if Sz = PreferInstanceSize then begin
+      if (FTypes[I].Kind <> tkEnum) and (Sz = PreferInstanceSize) then begin
         Chosen := I;
         Break;   // exact match wins outright
       end;
-      if (Sz = PreferInstanceSize - 8) and (Chosen < 0) then
+      if (FTypes[I].Kind <> tkEnum) and (Sz = PreferInstanceSize - PtrSize) then
         Chosen := I;
-    end;
+    until not FNextSameName.TryGetValue(I, I);
     if Chosen >= 0 then
       Idx := Chosen;
   end;
@@ -5080,32 +5344,175 @@ begin
     if FTypeIdToRecord.TryGetValue(BaseId, BIdx) then
       AppendClassMembersByIdx(BIdx, Members, Depth + 1);
   end;
-  for var I := 0 to High(FTypes[Idx].Members) do begin
-    var M: TClassMember;
-    M := Default(TClassMember);
-    M.Name        := FTypes[Idx].Members[I].Name;
-    M.TypeName    := FTypes[Idx].Members[I].TypeName;
-    M.FieldOffset := Integer(FTypes[Idx].Members[I].Offset);
-    if FTypes[Idx].Members[I].IsProperty then
-      M.Kind := cmkProperty
-    else
-      M.Kind := cmkField;
-    M.TypeId     := Integer(FTypes[Idx].Members[I].TypeId);
-    M.GetterName := FTypes[Idx].Members[I].GetterName;
-    M.IsIndexed  := FTypes[Idx].Members[I].IsIndexed;
-    M.IsDefaultProperty := FTypes[Idx].Members[I].IsDefaultProperty;
-    M.DeclClass  := FTypes[Idx].Name;  // the class at this hierarchy level
-    // The effective type id is the property's RETURN-type id when present
-    // (M.TypeId for a property still points at the descriptor record), else the
-    // field's own type id. Resolve kind/size from that exact id -- deterministic
-    // where same-named types would otherwise collide.
-    var EffId := FTypes[Idx].Members[I].ReturnTypeId;
-    if EffId = 0 then
-      EffId := FTypes[Idx].Members[I].TypeId;
-    M.TypeKind := TypeKindById(EffId);
-    M.TypeSize := TypeSizeById(EffId);
-    Members := Members + [M];
+  for var I := 0 to High(FTypes[Idx].Members) do
+    Members := Members + [ClassMemberAt(Idx, I)];
+end;
+
+function TTD32FileReader.ClassMemberAt(TypeIdx, MemberIdx: Integer): TClassMember;
+begin
+  var Source := FTypes[TypeIdx].Members[MemberIdx];
+  Result := Default(TClassMember);
+  Result.Name        := Source.Name;
+  Result.TypeName    := Source.TypeName;
+  Result.FieldOffset := Integer(Source.Offset);
+  if Source.IsProperty then
+    Result.Kind := cmkProperty
+  else
+    Result.Kind := cmkField;
+  Result.TypeId            := Integer(Source.TypeId);
+  Result.GetterName        := Source.GetterName;
+  Result.IsIndexed         := Source.IsIndexed;
+  Result.IsDefaultProperty := Source.IsDefaultProperty;
+  Result.DeclClass         := FTypes[TypeIdx].Name;
+  if (Source.GetterNameIdx <> 0) and IsGenericClassName(Result.DeclClass) then
+    Result.GetterSymbol := ResolveNameByIndex(Source.GetterNameIdx);
+  // The effective type id is the property's RETURN-type id when present
+  // (TypeId for a property still points at the descriptor record), else the
+  // field's own type id. Resolve kind/size from that exact id -- deterministic
+  // where same-named types would otherwise collide.
+  var EffId := Source.ReturnTypeId;
+  if EffId = 0 then
+    EffId := Source.TypeId;
+  Result.TypeKind := TypeKindById(EffId);
+  Result.TypeSize := TypeSizeById(EffId);
+end;
+
+function TTD32FileReader.GenericTypesOf(const ClassName: string): TArray<Integer>;
+begin
+  TMonitor.Enter(FGenericTypesLock);
+  try
+    if FGenericTypes = nil then begin
+      var Index := TDictionary<string, TArray<Integer>>.Create;
+      for var I := 0 to High(FTypes) do begin
+        if (FTypes[I].Kind <> tkClass) or (FTypes[I].NameIdx = 0) or not IsGenericClassName(FTypes[I].Name) then
+          Continue;
+        var Key := ClassNameKey(FTypes[I].Name);
+        var Known: TArray<Integer>;
+        if not Index.TryGetValue(Key, Known) then
+          Known := nil;
+        Index.AddOrSetValue(Key, Known + [I]);
+      end;
+      FGenericTypes := Index;
+    end;
+    if not FGenericTypes.TryGetValue(ClassNameKey(ClassName), Result) then
+      Result := nil;
+  finally
+    TMonitor.Exit(FGenericTypesLock);
   end;
+end;
+
+class function TTD32FileReader.LinkNameIsMethodOf(const RoutineLinkName, TypeLinkName: string): Boolean;
+
+  // `7GetItemEx`, `C3Ev`: one component, then the end of the nested name.
+  function IsOneItaniumComponent(const Rest: string): Boolean;
+  begin
+    if Rest = '' then
+      Exit(False);
+    if CharInSet(Rest.Chars[0], ['C', 'D']) then
+      Exit((Length(Rest) > 2) and (Rest.Chars[2] = 'E'));
+    var Pos := 0;
+    var Len := 0;
+    while (Pos < Length(Rest)) and CharInSet(Rest.Chars[Pos], ['0'..'9']) and (Len < Length(Rest)) do begin
+      Len := Len * 10 + Ord(Rest.Chars[Pos]) - Ord('0');
+      Inc(Pos);
+    end;
+    Result := (Len > 0) and (Pos + Len < Length(Rest)) and CharInSet(Rest.Chars[Pos + Len], ['E', 'I']);
+  end;
+
+begin
+  if TypeLinkName.StartsWith('@') then begin
+    if not RoutineLinkName.StartsWith(TypeLinkName + '@') then
+      Exit(False);
+    var Rest := RoutineLinkName.Substring(Length(TypeLinkName) + 1);
+    var SignatureAt := Rest.IndexOf('$');
+    Exit((SignatureAt >= 0) and (Rest.Substring(0, SignatureAt).IndexOf('@') < 0));
+  end;
+  // `_ZTRN...E` names the type record; the routine carries the plain `_ZN...`.
+  var Stem := TypeLinkName;
+  if Stem.StartsWith('_ZT') then
+    Stem := '_Z' + Stem.Substring(4);
+  if not Stem.StartsWith('_ZN') or not Stem.EndsWith('E') then
+    Exit(False);
+  Stem := Stem.Substring(0, Length(Stem) - 1);
+  Result := RoutineLinkName.StartsWith(Stem) and IsOneItaniumComponent(RoutineLinkName.Substring(Length(Stem)));
+end;
+
+function TTD32FileReader.GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+  InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+
+  function TypeDeclaringAnyOf(const Candidates: TArray<Integer>): Integer;
+  begin
+    for var MethodRva in MethodRvas do begin
+      var ProcIdx := FindProcIndex(MethodRva);
+      if (ProcIdx < 0) or (FProcs[ProcIdx].StartRva <> MethodRva) then
+        Continue;
+      var RoutineLinkName := ResolveNameByIndex(FProcs[ProcIdx].NameIdx);
+      for var Candidate in Candidates do
+        if LinkNameIsMethodOf(RoutineLinkName, ResolveNameByIndex(FTypes[Candidate].NameIdx)) then
+          Exit(Candidate);
+    end;
+    Result := -1;
+  end;
+
+  // Without a routine to go by, only a single instantiation of that size is
+  // one that can be named.
+  function OnlyOneOfThatSize(const Candidates: TArray<Integer>): Integer;
+  begin
+    Result := -1;
+    for var Candidate in Candidates do begin
+      if (InstanceSize > 0) and (Integer(FTypes[Candidate].Size) <> InstanceSize) then
+        Continue;
+      if (Result >= 0) and (FTypes[Result].NameIdx <> FTypes[Candidate].NameIdx) then
+        Exit(-1);
+      Result := Candidate;
+    end;
+  end;
+
+begin
+  Members := nil;
+  var Candidates := GenericTypesOf(ClassName);
+  if Candidates = nil then
+    Exit(False);
+  var Found := TypeDeclaringAnyOf(Candidates);
+  if Found < 0 then
+    Found := OnlyOneOfThatSize(Candidates);
+  if Found < 0 then
+    Exit(False);
+  for var I := 0 to High(FTypes[Found].Members) do
+    Members := Members + [ClassMemberAt(Found, I)];
+  Result := True;
+end;
+
+function TTD32FileReader.FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
+const
+  BORLAND_SIGNATURE = '$q';
+
+  // dcc32 names a property's getter without the signature its symbol carries:
+  // `@...@GetItem` for `@...@GetItem$qqri`.
+  function IsSymbolOf(const RoutineLinkName: string): Boolean;
+  begin
+    Result := (RoutineLinkName = LinkName) or RoutineLinkName.StartsWith(LinkName + BORLAND_SIGNATURE);
+  end;
+
+begin
+  Rva := 0;
+  Result := False;
+  var Complete := LinkName;
+  if LinkName.StartsWith('@') and (LinkName.LastIndexOf(BORLAND_SIGNATURE) < LinkName.LastIndexOf('@')) then
+    Complete := LinkName + BORLAND_SIGNATURE + 'qrv';
+  var Inner, Parent: string;
+  if not DemangleItanium(Complete, Inner, Parent) and not DemangleBorland(Complete, Inner, Parent) then
+    Exit;
+  var Friendly := Inner;
+  if Parent <> '' then
+    Friendly := Parent + '.' + Inner;
+  // The readable name first: it is already decoded for every routine, the link
+  // name would have to be read out of the names table for each.
+  for var I := 0 to High(FProcs) do
+    if (FProcs[I].Name = Friendly) and IsSymbolOf(ResolveNameByIndex(FProcs[I].NameIdx)) then begin
+      Rva := FProcs[I].StartRva;
+      Exit(True);
+    end;
 end;
 
 function TTD32FileReader.TypeKindById(TypeId: Cardinal; Depth: Integer): Byte;

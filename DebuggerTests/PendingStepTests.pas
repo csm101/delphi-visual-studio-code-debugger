@@ -523,6 +523,9 @@ begin
         Watch.Free;
       end;
     end;
+    // In the method itself: neither the adjustor stub nor the line after the call.
+    Check(Landed[False].IsAt(LIB_SOURCE, PendingStepLine(LIB_SOURCE, 'LIB_INTERFACE_FIRST')),
+      Format('%s: read beforehand, %s, expected the method in %s', [BITNESS_NAME[Is64], Landed[False].Text, LIB_SOURCE]));
     Check(Landed[True].IsAt(Landed[False].Source, Landed[False].Line), Format('%s: held %s, read beforehand %s',
       [BITNESS_NAME[Is64], Landed[True].Text, Landed[False].Text]));
   end;

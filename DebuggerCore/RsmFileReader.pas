@@ -18,8 +18,16 @@ uses
 type
   TRsmFile = class(TInterfacedObject, ILocalSymbolProvider, IGlobalSymbolProvider,
                    IEnumInfoProvider, IClassMemberProvider, IUnitScopedLocalProvider,
-                   IUnitUsesProvider, IUnitScopedConstProvider,
-                   IBackgroundIndexFailureProvider)
+                   IUnitUsesProvider, IUnitScopedConstProvider, IGenericClassProvider,
+                   IBackgroundIndexFailureProvider, ISymbolReadProgress, IGlobalTypeProvider)
+  private
+    type
+      // A type a unit declares (`$2A`). An id means something only within the
+      // unit that declares it, which its offset gives.
+      TTypeDecl = record
+        Offset: Int64;
+        TypeId: Word;     // what its members and the symbols of the unit refer to
+      end;
   private
     // Memory-mapped file handles
     FFileHandle:     THandle;
@@ -139,6 +147,14 @@ type
     // every hash here to collect the class's member records.
     FClassNameToHash:        TDictionary<string, TArray<Word>>;
 
+    // Every type declaration by id, and those whose name carries its unit --
+    // `{Unit}TList<...>`, the instantiations of generics -- by the name after the
+    // braces. Read in one pass over the file on the first request.
+    FTypeDeclsById:  TDictionary<Word, TArray<TTypeDecl>>;
+    FGenericDecls:   TDictionary<string, TArray<TTypeDecl>>;
+    // Where the unit-level variables are recorded, by lower-case name.
+    FVariablesByName: TDictionary<string, TArray<Int64>>;
+
     // Synchronization between background index builder and foreground callers.
     FIndexReady:     Boolean;
     FLock:           TCriticalSection;
@@ -162,6 +178,23 @@ type
     procedure IndexClassMemberRecords;
     procedure DecodeClassMembers(const ClassName: string;
                 out Members: TArray<TClassMember>);
+    // The members with one of these class hashes that UnitName's section holds,
+    // properties bound to their getters.
+    function  MembersInUnit(const Hashes: TArray<Word>; const UnitName, ProcClassName: string): TArray<TClassMember>;
+    procedure BindPropertyGetters(var Members: TArray<TClassMember>; const ProcClassName, UnitName: string);
+    // The part of the file UnitName's records are in.
+    function  FindUnitSection(const UnitName: string; out SectStart, SectEnd: Int64): Boolean;
+    // The declared type of what a routine of UnitName returns, read straight
+    // from its record: the routines of generics and most of the RTL's are not
+    // in the index of names.
+    function  RoutineResultType(const RoutineName, UnitName: string): string;
+    procedure EnsureTypeDeclarations;
+    function  VariableRecordsNamed(const Name: string): TArray<Int64>;
+    procedure ClearTypeDeclarations;
+    // The name in the declaration at Offset, with its braces if it has them.
+    function  DeclaredName(Offset: Int64): string;
+    // The type UnitName itself declares with this id; '' when there is none.
+    function  TypeDeclaredInUnit(const UnitName: string; TypeId: Integer): string;
     // One-time scan that fills FCollidingProcNames. Idempotent, lock-guarded.
     procedure EnsureCollisionSet;
 
@@ -242,6 +275,7 @@ type
     // from the index must not pin it after a False (the answer was computed
     // against a half-built index and would stay wrong for the whole session).
     function WaitForIndex: Boolean;
+    function IsStillReading: Boolean;
     /// <summary>IBackgroundIndexFailureProvider: what ended the background
     /// index build before it was complete. The index is marked ready all the
     /// same, so nothing waits for it; it holds what the phases that finished
@@ -319,6 +353,7 @@ type
     procedure   EnsureUnitConstsParsed;
     function    GetGlobals: TArray<TGlobalSymbol>;
     function    FindGlobal(const Name: string; out Global: TGlobalSymbol): Boolean;
+    function    TryTypeOfGlobal(const Name: string; Rva: UInt64; out TypeName: string): Boolean;
     function    LookupEnumInfo(const TypeName: string; out Info: TRsmEnumInfo): Boolean;
     // Returns the Delphi TTypeKind byte (1..22) for a known type, or 0 if
     // no TypeInfo record was parsed for that name. tkClass = 7,
@@ -330,6 +365,13 @@ type
                   const ScopeClass: string = ''): Boolean;
     function    GetClassMembers(const ClassName: string;
                   out Members: TArray<TClassMember>; PreferInstanceSize: Integer = 0): Boolean;
+    /// <summary>See IGenericClassProvider.GetGenericClassMembers. The instantiation is
+    /// identified by its full name, so neither the routines nor the size are looked at.</summary>
+    function    GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+                  InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+    /// <summary>See IGenericClassProvider.FindRoutineByLinkName. The format records no
+    /// addresses: always False.</summary>
+    function    FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
     function    AllProcedureNames: TArray<string>;
     function    DiagModuleTypeIds: TArray<TPair<Integer, string>>;
     // Diagnostic: the per-unit `$66` import tables, as `unit=N entries`. A
@@ -362,7 +404,13 @@ const
   // three builds of one file gave three different, undersized sidecars. Those
   // degraded files were then reused by every later session, so without this bump
   // the fix would never be seen by anyone who had already debugged once.
-  RSM_SIDECAR_MAGIC: UInt32 = $52534945; // 'RSIE'
+  // 'RSIE' -> 'RSIH': the locals of a program's main block carry their types, and
+  // types a unit declares itself are resolved by its own table.
+  // 'RSIH' also: a member record is no longer hidden behind a piece of a mangled
+  // name that looks like one.
+  RSM_SIDECAR_MAGIC: UInt32 = $52534948; // 'RSIH'
+  // A unit-level variable, and one with an initial value.
+  RSM_VARIABLE_TAGS = [$20, $27];
   // Local-record tag bytes -- the bare-form sibling of TAG_LOCAL_VAR etc.
   // declared in RsmTags. Kept locally because the old code passes them
   // around as SUBTAG_* members for a different purpose (no $63 prefix).
@@ -603,6 +651,7 @@ begin
   FEnumInfoByName.Free;
   FClassMembers.Free;
   FClassMemberOffsets.Free;
+  ClearTypeDeclarations;
   FClassDeclarationOffsets.Free;
   FClassNameToHash.Free;
   FTypeKindByName.Free;
@@ -673,6 +722,7 @@ begin
   FEnumInfoByName.Clear;
   FClassMembers.Clear;
   FClassMemberOffsets.Clear;
+  ClearTypeDeclarations;
   FClassDeclarationOffsets.Clear;
   FClassNameToHash.Clear;
   FTypeKindByName.Clear;
@@ -927,6 +977,16 @@ end;
 class procedure TRsmFile.SetInteractiveDeadlineTicks(Value: UInt64);
 begin
   GInteractiveDeadlineTicks := Value;
+end;
+
+function TRsmFile.IsStillReading: Boolean;
+begin
+  FLock.Acquire;
+  try
+    Result := not FIndexReady;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TRsmFile.WaitForIndex: Boolean;
@@ -1537,49 +1597,28 @@ begin
             var Sym: TLocalSymbol;
             Sym.Name := VarName;
             Sym.Kind := lkLocal;
-            // Record tail, measured on TestTarget (DevTools\HexDump over the
-            // `$20`/`$46` records of the program main block):
-            //   "Res"       46 00 01 04 | 06    | D8      6-byte tail
-            //   "TheWidget" 46 00 01 04 | 01 04 | E0      7-byte tail
-            // so the width really does vary with bit 0 of the byte at +4, and
-            // consuming two bytes for the odd form is correct -- the offset that
-            // follows lands where it should either way.
-            var TypeIdByte := FData[TypeRefPos + 4];
-            var OffsetPos:  Int64;
-            var WideTypeId := (TypeIdByte and 1) <> 0;
-            if not WideTypeId then begin
-              Sym.TypeId := TypeIdByte;
-              OffsetPos  := TypeRefPos + 5;
-            end else begin
-              Sym.TypeId := TypeIdByte or (Integer(FData[TypeRefPos + 5]) shl 8);
-              OffsetPos  := TypeRefPos + 6;
+            // Record tail, measured on TestTarget (x64):
+            //   "Res"       46 00 01 04 | 06    | D8
+            //   "TheWidget" 46 00 01 04 | FD 03 | E0
+            // The type id is the VLE of every other record.
+            var TypeIdBytes: Integer;
+            if not ClassMember_ReadTypeIdVLE(FData, FDataSize, TypeRefPos + 4, Sym.TypeId, TypeIdBytes) then begin
+              Inc(Off);
+              Continue;
             end;
+            var OffsetPos: Int64 := TypeRefPos + 4 + TypeIdBytes;
             var Decoded, OffBytes: Integer;
             if ReadVleOffset(OffsetPos, Decoded, OffBytes) then begin
               Sym.RbpOffset := Decoded;
               var OUnit: string;
               var OImports: TArray<string>;
               OwningUnitContext(Off, OUnit, OImports);
-              // The SINGLE-byte form indexes the user-type table by the same
-              // rule as everywhere else -- `Res` carries $06, i.e. idx 2, which
-              // is `Integer`, and it is right.
-              //
-              // The TWO-byte form does NOT, and no decoding of it does. Measured
-              // on TestTarget: `TheWidget: TWidget` carries $0401 = 1025, while
-              // that table holds 246 entries (max valid TypeId $01EC); `shr 1`
-              // gives idx 255 (past the end) and `shr 2` gives idx 127
-              // (`PVariant`). `TWidget` is not in the table at all -- its module
-              // type id is $62C9 -- so the value belongs to some other space
-              // that is not yet identified.
-              //
-              // Until it is, resolving it produces a CONFIDENTLY WRONG name:
-              // LookupTypeName(1025) returned `EPrivilege` on Win32 and
-              // `RunClosureParamSampler$2$Intf` on Win64 -- whatever happened to
-              // sit at that index in each build. Leave the hint EMPTY instead.
-              // The value still renders correctly from the runtime VMT
-              // (`$28CB370 (TWidget)`), so the user loses a declared type they
-              // never really had and stops being told a false one.
-              if not WideTypeId then
+              // Either form gives the 1-based position in the unit's list of imported
+              // types: $06 is the third (`Integer`), $03FD the 255th (`TWidget`,
+              // on x64), and past the end of the list it is a type of the
+              // program's own. Only the unit's list may answer: the same position
+              // in any other list is an unrelated type.
+              if OUnit <> '' then
                 Sym.TypeHint := ResolveTypeIdInUnit(OUnit, OImports, Sym.TypeId)
               else
                 Sym.TypeHint := '';
@@ -1842,6 +1881,23 @@ var
       Result := True;
     end;
 
+    // The name of an imported type or routine. Besides identifiers there are
+    // `@InitExe`, `.TWidget` (a VMT) and `{Unit}TList<...>`; taken for no name,
+    // the first of these after a unit reference ended the walk, and every type
+    // imported after it had no name.
+    function ValidImportName(NameOff: Int64; Len: Integer): Boolean;
+    begin
+      Result := False;
+      if (Len < 1) or (Len > 63) or (NameOff + Len > FDataSize) then
+        Exit;
+      if not IsIdentStart(FData[NameOff]) and not (FData[NameOff] in [Ord('@'), Ord('.'), Ord('{')]) then
+        Exit;
+      for var I := 1 to Len - 1 do
+        if not (FData[NameOff + I] in [$20..$7E]) then
+          Exit;
+      Result := True;
+    end;
+
     // True when P plausibly begins a known import-area record. Used to find a
     // record's true extent by validating that the following byte starts another
     // record (instead of guessing payload sizes). A named record additionally
@@ -1859,7 +1915,7 @@ var
       // entry's `63 63`) would otherwise false-match as a $65 record named "cc"
       // and desync the index (Forms stalled at idx 377 this way).
       case FData[P] of
-        $66, $67, $68: Result := ValidUnitName(P + 2, FData[P + 1]);
+        $66, $67, $68: Result := ValidImportName(P + 2, FData[P + 1]);
         $6E:           Result := ValidUnitName(P + 2, FData[P + 1]);
         // A real $9F is a 5-byte record, so a genuine one is followed by
         // another valid record at P+5. Requiring that rejects a stray $9F byte
@@ -2244,6 +2300,9 @@ begin
     // index is the raw value shr 1. Mirrors GetClassMembers.
     if (Result = '') and ((ATypeId and 1) = 1) then
       Result := ResolveTypeNameForUnit(UnitName, ATypeId shr 1, UnitImports, nil);
+    // Not an import: a type of the unit's own.
+    if Result = '' then
+      Result := TypeDeclaredInUnit(UnitName, ATypeId);
     // Same reasoning as ResolveTypeNameForUnit: when the unit HAS an import
     // list and the id resolved to nothing in it, the id is out of that list's
     // range, and the by-id global map is a different table indexed the same
@@ -2815,23 +2874,16 @@ begin
   end;
 end;
 
-function TRsmFile.GetLocalsForFunctionInUnit(const FunctionName, UnitHint: string;
-  out Locals: TArray<TLocalSymbol>): Boolean;
+function TRsmFile.FindUnitSection(const UnitName: string; out SectStart, SectEnd: Int64): Boolean;
 begin
-  Result := False;
-  SetLength(Locals, 0);
-  if (FunctionName = '') or (UnitHint = '') then Exit;
-  WaitForIndex;
-
-  // Find UnitHint's section [SectStart, SectEnd) via the unit anchors (sorted
-  // by offset). UnitHint is the frame's source-unit basename; anchors carry the
-  // RSM unit name -- match case-insensitively.
-  var SectStart: Int64 := -1;
-  var SectEnd:   Int64 := FDataSize;
+  // The anchors are sorted by offset. UnitName may be the frame's source-unit
+  // basename; anchors carry the RSM unit name -- matched case-insensitively.
+  SectStart := -1;
+  SectEnd   := FDataSize;
   FLock.Acquire;
   try
     for var I := 0 to FUnitAnchors.Count - 1 do
-      if SameText(FUnitAnchors[I].Value, UnitHint) then begin
+      if SameText(FUnitAnchors[I].Value, UnitName) then begin
         SectStart := FUnitAnchors[I].Key;
         if I + 1 < FUnitAnchors.Count then
           SectEnd := FUnitAnchors[I + 1].Key;
@@ -2840,7 +2892,75 @@ begin
   finally
     FLock.Release;
   end;
-  if SectStart < 0 then Exit;
+  Result := SectStart >= 0;
+end;
+
+function TRsmFile.RoutineResultType(const RoutineName, UnitName: string): string;
+const
+  MAX_ROUTINE_RECORD = 2048;
+
+  function MatchesAt(Off: Int64; const Bytes: RawByteString): Boolean;
+  begin
+    Result := (Off + Length(Bytes) <= FDataSize) and CompareMem(FData + Off, PAnsiChar(Bytes), Length(Bytes));
+  end;
+
+  // `Result` as a local ($20) or as the hidden slot it is returned through ($23):
+  // [tag] 06 Result [type marker] 00 [format] [type id].
+  function TypeIdOfResultFrom(Start, Limit: Int64): Integer;
+  begin
+    const ResultName: RawByteString = #6'Result';
+    for var Off := Start to Limit do begin
+      if not (FData[Off] in [$20, $23]) or not MatchesAt(Off + 1, ResultName) then
+        Continue;
+      var At := Off + 1 + Length(ResultName);
+      if (At + 6 > FDataSize) or (FData[At + 1] <> 0) or (FData[At + 2] > 1) then
+        Exit(0);
+      var TypeId, IdBytes: Integer;
+      if ClassMember_ReadTypeIdVLE(FData, FDataSize, At + 3 + FData[At + 2], TypeId, IdBytes) then
+        Exit(TypeId);
+      Exit(0);
+    end;
+    Result := 0;
+  end;
+
+begin
+  Result := '';
+  var SectStart, SectEnd: Int64;
+  if (Length(RoutineName) > 255) or not FindUnitSection(UnitName, SectStart, SectEnd) then
+    Exit;
+  var Header: RawByteString := AnsiChar($28) + AnsiChar(Length(RoutineName)) + RawByteString(RoutineName);
+  for var Off := SectStart to SectEnd - Length(Header) do begin
+    if (FData[Off] <> $28) or not MatchesAt(Off, Header) then
+      Continue;
+    // Up to the next routine: a procedure has no Result, and the one after it may.
+    var BodyStart := Off + Length(Header);
+    var Limit := Min(SectEnd - Length(Header), BodyStart + MAX_ROUTINE_RECORD);
+    for var Next := BodyStart to Limit do
+      if (FData[Next] = $FF) and (FData[Next + 1] = $28) then begin
+        Limit := Next;
+        Break;
+      end;
+    var TypeId := TypeIdOfResultFrom(BodyStart, Limit);
+    if TypeId = 0 then
+      Exit;
+    var OwnUnit: string;
+    var UnitImports: TArray<string>;
+    OwningUnitContext(Off, OwnUnit, UnitImports);
+    Exit(ResolveTypeIdInUnit(OwnUnit, UnitImports, TypeId));
+  end;
+end;
+
+function TRsmFile.GetLocalsForFunctionInUnit(const FunctionName, UnitHint: string;
+  out Locals: TArray<TLocalSymbol>): Boolean;
+begin
+  Result := False;
+  SetLength(Locals, 0);
+  if (FunctionName = '') or (UnitHint = '') then Exit;
+  WaitForIndex;
+
+  var SectStart, SectEnd: Int64;
+  if not FindUnitSection(UnitHint, SectStart, SectEnd) then
+    Exit;
 
   // Scan only that unit's section for a proc header (`63 28 len name` or a bare
   // `28 len name`) whose name matches, then parse it. This resolves the
@@ -2999,6 +3119,66 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+function TRsmFile.VariableRecordsNamed(const Name: string): TArray<Int64>;
+begin
+  EnsureTypeDeclarations;
+  FLock.Acquire;
+  try
+    if not FVariablesByName.TryGetValue(LowerCase(Name), Result) then
+      Result := nil;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TRsmFile.TryTypeOfGlobal(const Name: string; Rva: UInt64; out TypeName: string): Boolean;
+// A unit-level variable is `$20 len Name` (`$27` with an initial value), `flags 00 00 [hash] typeId address`: the
+// record of a local with an address in the place of the frame offset
+// (docs/RSM_RECORD_TYPES.md). The address decides: dcc64 writes the RVA and
+// dcc32 the linked address, so the two agree up to the image base, which is a
+// multiple of 64 KB, as is the distance between two modules in one process.
+const
+  HAS_NAME_HASH  = $80;
+  TYPED_VARIABLE = $66;
+  ALLOCATION_GRANULARITY = $10000;
+
+  function TryReadAt(Off: Int64; out TypeId: Integer): Boolean;
+  begin
+    var At := Off + 2 + Length(Name);
+    var Flags := FData[At];
+    if ((Flags and not HAS_NAME_HASH) <> TYPED_VARIABLE) or (FData[At + 1] <> 0) or (FData[At + 2] <> 0) then
+      Exit(False);
+    Inc(At, 3);
+    if (Flags and HAS_NAME_HASH) <> 0 then
+      Inc(At, 4);
+    var IdBytes: Integer;
+    if not ClassMember_ReadTypeIdVLE(FData, FDataSize, At, TypeId, IdBytes) then
+      Exit(False);
+    Inc(At, IdBytes);
+    var Address: UInt64;
+    if not Rsm_ReadVle(FData, FDataSize, At, Address) or (Address < Rva) then
+      Exit(False);
+    Result := (Address - Rva) mod ALLOCATION_GRANULARITY = 0;
+  end;
+
+begin
+  TypeName := '';
+  WaitForIndex;
+  for var Off in VariableRecordsNamed(Name) do begin
+    var TypeId: Integer;
+    if not TryReadAt(Off, TypeId) then
+      Continue;
+    var OwnUnit: string;
+    var UnitImports: TArray<string>;
+    OwningUnitContext(Off, OwnUnit, UnitImports);
+    var Found := ResolveTypeIdInUnit(OwnUnit, UnitImports, TypeId);
+    if (Found = '') or ((TypeName <> '') and (TypeName <> Found)) then
+      Exit(False);
+    TypeName := Found;
+  end;
+  Result := TypeName <> '';
 end;
 
 function TRsmFile.DiagModuleTypeIds: TArray<TPair<Integer, string>>;
@@ -3406,7 +3586,13 @@ begin
       Local.TryGetValue(Hash, Arr);
       Arr := Arr + [Off];
       Local.AddOrSetValue(Hash, Arr);
-      Inc(Off, RecLen);
+      // In the middle of a word it may be a piece of a mangled name instead,
+      // `15DelphiInterface...` being a tag and a length too: its supposed record
+      // ends at the terminator of the next real one, which it would hide.
+      if (Off > 0) and IsIdentCont(FData[Off - 1]) then
+        Inc(Off, 2 + NameLen)
+      else
+        Inc(Off, RecLen);
     end;
     FLock.Acquire;
     try
@@ -3427,82 +3613,25 @@ end;
 procedure TRsmFile.DecodeClassMembers(const ClassName: string;
   out Members: TArray<TClassMember>);
 var
-  NameKey:        string;
-  Hashes:         TArray<Word>;
-  Offsets:        TArray<Int64>;
-  UnitName:       string;
-  UnitImports:    TArray<string>;
-  DeclOff:        Int64;
-  Acc:            TList<TClassMember>;
+  Hashes:   TArray<Word>;
+  UnitName: string;
+  DeclOff:  Int64;
 begin
   SetLength(Members, 0);
-  NameKey := LowerCase(ClassName);
+  var NameKey := LowerCase(ClassName);
 
   FLock.Acquire;
   try
-    if FClassMembers.TryGetValue(NameKey, Members) then Exit;
+    if FClassMembers.TryGetValue(NameKey, Members) then
+      Exit;
     FClassNameToHash.TryGetValue(NameKey, Hashes);
-    if not FClassDeclarationOffsets.TryGetValue(NameKey, DeclOff) then
-      DeclOff := -1;
-    if DeclOff >= 0 then
+    if FClassDeclarationOffsets.TryGetValue(NameKey, DeclOff) then
       UnitName := FindOwningUnit(FUnitAnchors, DeclOff);
-    if UnitName <> '' then
-      FUnitImports.TryGetValue(UnitName, UnitImports);
   finally
     FLock.Release;
   end;
 
-  Acc := TList<TClassMember>.Create;
-  try
-    for var Hash in Hashes do begin
-      FLock.Acquire;
-      try
-        Offsets := nil;
-        FClassMemberOffsets.TryGetValue(Hash, Offsets);
-      finally
-        FLock.Release;
-      end;
-      for var Off in Offsets do begin
-        // Drop foreign members pulled in by a low-16-bit TypeId collision:
-        // keep only records emitted in the class's own unit section. See
-        // MemberMatchesClassUnit for the collision rationale.
-        var MemberUnit: string;
-        FLock.Acquire;
-        try
-          MemberUnit := FindOwningUnit(FUnitAnchors, Off);
-        finally
-          FLock.Release;
-        end;
-        if not MemberMatchesClassUnit(UnitName, MemberUnit) then Continue;
-        var M: TClassMember;
-        if not ClassMember_TryDecode(FData, FDataSize, Off, M) then Continue;
-        if M.TypeId > 0 then begin
-          // Imported types/aliases resolve through the owning unit's $66 list
-          // indexed by ImportTypeId (raw VLE shr 1 for multi-byte ids). Local
-          // class references (e.g. Exception) are not in the import list and
-          // fall back to the class-hash / module typeId map via the raw TypeId.
-          var Resolved := ResolveTypeNameForUnit(UnitName, M.TypeId,
-                                                 UnitImports, FUserTypes);
-          // Multi-byte typeIds carry bit0=1 (the VLE width marker), so the raw
-          // value is odd; ResolveTypeNameForUnit (which needs an even id) above
-          // rejected it. For those the even ImportTypeId = raw shr 1 is the
-          // per-unit import index: resolve it against the owning unit's imports
-          // BEFORE any global lookup (the raw odd id is not a valid key for the
-          // module type map, so LookupTypeName would mis-type it).
-          if (Resolved = '') and (M.ImportTypeId <> M.TypeId) then
-            Resolved := ResolveTypeNameForUnit(UnitName, M.ImportTypeId,
-                                               UnitImports, nil);
-          if Resolved = '' then
-            Resolved := LookupTypeName(M.TypeId);
-          M.TypeName := Resolved;
-        end;
-        Acc.Add(M);
-      end;
-    end;
-    Members := Acc.ToArray;
-  finally
-    Acc.Free;
-  end;
+  Members := MembersInUnit(Hashes, UnitName, ClassName);
 
   FLock.Acquire;
   try
@@ -3510,6 +3639,290 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+function TRsmFile.MembersInUnit(const Hashes: TArray<Word>; const UnitName, ProcClassName: string): TArray<TClassMember>;
+
+  procedure ResolveType(var M: TClassMember; const UnitImports: TArray<string>);
+  begin
+    if M.TypeId <= 0 then
+      Exit;
+    // Imported types/aliases resolve through the owning unit's $66 list
+    // indexed by ImportTypeId (raw VLE shr 1 for multi-byte ids). Local
+    // class references (e.g. Exception) are not in the import list and
+    // fall back to the class-hash / module typeId map via the raw TypeId.
+    M.TypeName := ResolveTypeNameForUnit(UnitName, M.TypeId, UnitImports, FUserTypes);
+    // Multi-byte typeIds carry bit0=1 (the VLE width marker), so the raw
+    // value is odd; ResolveTypeNameForUnit (which needs an even id) above
+    // rejected it. For those the even ImportTypeId = raw shr 1 is the
+    // per-unit import index: resolve it against the owning unit's imports
+    // BEFORE any global lookup (the raw odd id is not a valid key for the
+    // module type map, so LookupTypeName would mis-type it).
+    if (M.TypeName = '') and (M.ImportTypeId <> M.TypeId) then
+      M.TypeName := ResolveTypeNameForUnit(UnitName, M.ImportTypeId, UnitImports, nil);
+    if M.TypeName = '' then
+      M.TypeName := TypeDeclaredInUnit(UnitName, M.TypeId);
+    if M.TypeName = '' then
+      M.TypeName := LookupTypeName(M.TypeId);
+  end;
+
+begin
+  Result := nil;
+  var UnitImports: TArray<string> := nil;
+  if UnitName <> '' then begin
+    FLock.Acquire;
+    try
+      FUnitImports.TryGetValue(UnitName, UnitImports);
+    finally
+      FLock.Release;
+    end;
+  end;
+  for var Hash in Hashes do begin
+    var Offsets: TArray<Int64> := nil;
+    FLock.Acquire;
+    try
+      FClassMemberOffsets.TryGetValue(Hash, Offsets);
+    finally
+      FLock.Release;
+    end;
+    for var Off in Offsets do begin
+      // Drop foreign members pulled in by a low-16-bit TypeId collision:
+      // keep only records emitted in the class's own unit section. See
+      // MemberMatchesClassUnit for the collision rationale.
+      var MemberUnit: string;
+      FLock.Acquire;
+      try
+        MemberUnit := FindOwningUnit(FUnitAnchors, Off);
+      finally
+        FLock.Release;
+      end;
+      if not MemberMatchesClassUnit(UnitName, MemberUnit) then
+        Continue;
+      var M: TClassMember;
+      if not ClassMember_TryDecode(FData, FDataSize, Off, M) then
+        Continue;
+      ResolveType(M, UnitImports);
+      Result := Result + [M];
+    end;
+  end;
+  BindPropertyGetters(Result, ProcClassName, UnitName);
+end;
+
+procedure TRsmFile.BindPropertyGetters(var Members: TArray<TClassMember>; const ProcClassName, UnitName: string);
+// The type of an array property is an id of its own that names no type; what
+// one element is, only the getter's Result says.
+
+  function GetterOf(const Prop: TClassMember): Integer;
+  begin
+    for var I := 0 to High(Members) do
+      if (Members[I].Kind = cmkMethod) and (Members[I].Hash = Prop.GetterHash) then
+        Exit(I);
+    Result := -1;
+  end;
+
+begin
+  for var I := 0 to High(Members) do begin
+    if (Members[I].Kind <> cmkProperty) or (Members[I].GetterHash = 0) then
+      Continue;
+    var Getter := GetterOf(Members[I]);
+    if Getter < 0 then
+      Continue;
+    Members[I].IsIndexed := Members[Getter].TakesArguments;
+    var RoutineName := ProcClassName + '.' + Members[Getter].Name;
+    if ProcClassName.StartsWith('{') then begin
+      Members[I].GetterName   := Members[Getter].Name;
+      Members[I].GetterSymbol := RoutineName;
+    end;
+    if Members[I].TypeName = '' then
+      Members[I].TypeName := RoutineResultType(RoutineName, UnitName);
+  end;
+end;
+
+procedure TRsmFile.EnsureTypeDeclarations;
+
+  // `$2A len Name` followed by `flags 00 00` or `flags 00 08`; the id then
+  // follows, past four more bytes when bit $80 of the flags is set.
+  function TryReadAt(Off: Int64; out Decl: TTypeDecl): Boolean;
+  const
+    HAS_EXTRA_ID = $80;
+  begin
+    Decl := Default(TTypeDecl);
+    var Trailer := Off + 2 + FData[Off + 1];
+    if (Trailer + 9 >= FDataSize) or (FData[Trailer + 1] <> 0) or not (FData[Trailer + 2] in [$00, $08]) then
+      Exit(False);
+    for var I := Off + 2 to Trailer - 1 do
+      if (FData[I] < $20) or (FData[I] > $7E) then
+        Exit(False);
+    var IdAt := Trailer + 3;
+    if (FData[Trailer] and HAS_EXTRA_ID) <> 0 then
+      Inc(IdAt, 4);
+    var IdBytes, TypeId: Integer;
+    if not ClassMember_ReadTypeIdVLE(FData, FDataSize, IdAt, TypeId, IdBytes) or (TypeId = 0) then
+      Exit(False);
+    Decl.Offset := Off;
+    Decl.TypeId := Word(TypeId and $FFFF);
+    Result := True;
+  end;
+
+  // A unit-level variable, told from a local by its last number: an address,
+  // where a local has an offset in its frame.
+  function IsUnitVariableAt(Off: Int64): Boolean;
+  const
+    HAS_NAME_HASH     = $80;
+    TYPED_VARIABLE    = $66;
+    FIRST_IMAGE_ADDRESS = $1000;
+  begin
+    var At := Off + 2 + FData[Off + 1];
+    if (At + 16 >= FDataSize) or ((FData[At] and not HAS_NAME_HASH) <> TYPED_VARIABLE) or
+       (FData[At + 1] <> 0) or (FData[At + 2] <> 0) then
+      Exit(False);
+    if (FData[At] and HAS_NAME_HASH) <> 0 then
+      Inc(At, 4);
+    Inc(At, 3);
+    var TypeId, IdBytes: Integer;
+    if not ClassMember_ReadTypeIdVLE(FData, FDataSize, At, TypeId, IdBytes) then
+      Exit(False);
+    Inc(At, IdBytes);
+    var Address: UInt64;
+    Result := Rsm_ReadVle(FData, FDataSize, At, Address) and (Address >= FIRST_IMAGE_ADDRESS);
+  end;
+
+  procedure AddVariable(Off: Int64);
+  begin
+    var Name: string;
+    if not TryReadIdent(Off + 2, FData[Off + 1], Name) then
+      Exit;
+    var Known: TArray<Int64>;
+    if not FVariablesByName.TryGetValue(LowerCase(Name), Known) then
+      Known := nil;
+    FVariablesByName.AddOrSetValue(LowerCase(Name), Known + [Off]);
+  end;
+
+  procedure AddGeneric(const Decl: TTypeDecl);
+  begin
+    var FullName := DeclaredName(Decl.Offset);
+    var Key := LowerCase(FullName.Substring(FullName.IndexOf('}') + 1));
+    var Known: TArray<TTypeDecl>;
+    if not FGenericDecls.TryGetValue(Key, Known) then
+      Known := nil;
+    FGenericDecls.AddOrSetValue(Key, Known + [Decl]);
+  end;
+
+begin
+  FLock.Acquire;
+  try
+    if FTypeDeclsById <> nil then
+      Exit;
+    FTypeDeclsById := TDictionary<Word, TArray<TTypeDecl>>.Create;
+    FGenericDecls  := TDictionary<string, TArray<TTypeDecl>>.Create;
+    FVariablesByName := TDictionary<string, TArray<Int64>>.Create;
+    var Off: Int64 := 0;
+    while Off < FDataSize - 16 do begin
+      var Decl: TTypeDecl;
+      if (FData[Off] = $2A) and CharInSet(Char(FData[Off + 2]), ['{', '_', 'A'..'Z', 'a'..'z']) and
+         TryReadAt(Off, Decl) then begin
+        var Known: TArray<TTypeDecl>;
+        if not FTypeDeclsById.TryGetValue(Decl.TypeId, Known) then
+          Known := nil;
+        FTypeDeclsById.AddOrSetValue(Decl.TypeId, Known + [Decl]);
+        if FData[Off + 2] = Ord('{') then
+          AddGeneric(Decl);
+      end
+      else if (FData[Off] in RSM_VARIABLE_TAGS) and (FData[Off + 1] <> 0) and IsUnitVariableAt(Off) then
+        AddVariable(Off);
+      Inc(Off);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TRsmFile.ClearTypeDeclarations;
+begin
+  FreeAndNil(FTypeDeclsById);
+  FreeAndNil(FGenericDecls);
+  FreeAndNil(FVariablesByName);
+end;
+
+function TRsmFile.DeclaredName(Offset: Int64): string;
+begin
+  SetString(Result, PAnsiChar(FData + Offset + 2), Integer(FData[Offset + 1]));
+end;
+
+function TRsmFile.TypeDeclaredInUnit(const UnitName: string; TypeId: Integer): string;
+
+  // `TList<Unit1.TItem>.arrayofT`, the `array of T` inside a generic with one
+  // parameter, is the type every other place spells `TArray<Unit1.TItem>`.
+  function WithArrayOfItemSpelledOut(const Name: string): string;
+  const
+    ARRAY_OF_ITEM = '>.arrayofT';
+  begin
+    var ArgsStart := Name.IndexOf('<') + 1;
+    if (ArgsStart = 0) or not Name.EndsWith(ARRAY_OF_ITEM) then
+      Exit(Name);
+    var Arg := Name.Substring(ArgsStart, Name.Length - ArgsStart - Length(ARRAY_OF_ITEM));
+    if Arg.Contains(',') or Arg.Contains('>.') then
+      Exit(Name);
+    Result := 'TArray<' + Arg + '>';
+  end;
+
+begin
+  Result := '';
+  if (UnitName = '') or (TypeId and 1 = 0) then
+    Exit;
+  EnsureTypeDeclarations;
+  FLock.Acquire;
+  try
+    var Decls: TArray<TTypeDecl>;
+    if not FTypeDeclsById.TryGetValue(Word(TypeId and $FFFF), Decls) then
+      Exit;
+    for var Decl in Decls do begin
+      if not SameText(FindOwningUnit(FUnitAnchors, Decl.Offset), UnitName) then
+        Continue;
+      var Name := DeclaredName(Decl.Offset);
+      if Name.StartsWith('{') then
+        Name := Name.Substring(Name.IndexOf('}') + 1);
+      Name := WithArrayOfItemSpelledOut(Name);
+      if (Result <> '') and (Result <> Name) then
+        Exit('');
+      Result := Name;
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TRsmFile.GetGenericClassMembers(const ClassName: string; const MethodRvas: TArray<UInt64>;
+  InstanceSize: Integer; out Members: TArray<TClassMember>): Boolean;
+begin
+  Members := nil;
+  WaitForIndex;
+  EnsureTypeDeclarations;
+  var Decls: TArray<TTypeDecl>;
+  FLock.Acquire;
+  try
+    if not FGenericDecls.TryGetValue(LowerCase(ClassName), Decls) then
+      Exit(False);
+  finally
+    FLock.Release;
+  end;
+  // Each unit that uses the instantiation declares it again, with the same
+  // members; any of them will do.
+  for var Decl in Decls do begin
+    var UnitName: string;
+    var UnitImports: TArray<string>;
+    OwningUnitContext(Decl.Offset, UnitName, UnitImports);
+    Members := MembersInUnit([Decl.TypeId], UnitName, DeclaredName(Decl.Offset));
+    if Members <> nil then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+function TRsmFile.FindRoutineByLinkName(const LinkName: string; out Rva: UInt64): Boolean;
+begin
+  Rva    := 0;
+  Result := False;
 end;
 
 // A built-in scalar / string type name is NEVER a class, so it must never

@@ -468,6 +468,8 @@ type
     SourceRoot:       string;
     ExtraSourcePaths: TArray<string>;
     Args:             string;
+    // The working directory of the program; '' = this process's own.
+    WorkingDir:       string;
     StopAtEntry:      Boolean;
     Modules:          TArray<TSessionModuleConfig>;
     ExceptionRules:   TArray<TExceptionRule>;

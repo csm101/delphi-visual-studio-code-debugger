@@ -34,7 +34,7 @@ type
     // nothing else. Letting "any non-suspect type" win turned a constructor's
     // `AOwner: TComponent` into `ByteBool` on a real 797 MB binary.
     [Test] procedure ClassAncestorHint_IsNotOverriddenByANonClass;
-    [Test] procedure UnknownOrdinalSubrange_MasksHighDword;
+    [Test] procedure UndescribedType_IsRefusedNotGuessed;
     // Guard: a genuine 64-bit type (matched by name) must still show all 8 bytes.
     [Test] procedure Int64ByName_KeepsAllEightBytes;
     // Wrong-data audit (2026-07-19): the Variant auto-detect must NOT accept a
@@ -201,6 +201,8 @@ type
     function  EvaluateName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean;
     function  EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean;
+    function  EvaluateUnitGlobal(const UnitName, Name: string; MayAbbreviate: Boolean; out Value: TLocalValue;
+      out Refusal: string): Boolean;
     function  SetRegisterByName(const Name: string; Value: UInt64): Boolean;
     function  SetInstructionPointer(VA: UInt64): Boolean;
     function  StepInstruction(Kind: TInstructionStepKind; ThreadId: DWORD;
@@ -245,7 +247,7 @@ type
     function  GetStepIsolationState: TStepIsolationState;
     procedure SetDelphiClassFilter(const ClassNames: string);
     procedure SetExceptionRules(const Rules: TArray<TExceptionRule>);
-    procedure Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean);
+    procedure Launch(const CommandLine, WorkingDir: string; StopAtEntry, CaptureStdio: Boolean);
     procedure Attach(ProcessId: Cardinal; KillOnDetach: Boolean);
     procedure SetKillOnDetach(Kill: Boolean);
     procedure Terminate;
@@ -384,6 +386,8 @@ begin
 end;
 function  TFakeMemTarget.EvaluateName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;
 function  TFakeMemTarget.EvaluateLocalName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;
+function TFakeMemTarget.EvaluateUnitGlobal(const UnitName, Name: string; MayAbbreviate: Boolean;
+  out Value: TLocalValue; out Refusal: string): Boolean; begin Value := Default(TLocalValue); Refusal := ''; Result := False; end;
 function  TFakeMemTarget.EvaluateGlobalName(const Name: string; out Value: TLocalValue): Boolean; begin Value := Default(TLocalValue); Result := False; end;
 function  TFakeMemTarget.SetRegisterByName(const Name: string; Value: UInt64): Boolean; begin Result := False; end;
 function  TFakeMemTarget.SetInstructionPointer(VA: UInt64): Boolean; begin Result := False; end;
@@ -460,7 +464,7 @@ procedure TFakeMemTarget.SetStepIsolationAutoRelease(Enabled: Boolean; ReleaseMs
 function  TFakeMemTarget.GetStepIsolationState: TStepIsolationState; begin Result := Default(TStepIsolationState); end;
 procedure TFakeMemTarget.SetDelphiClassFilter(const ClassNames: string); begin end;
 procedure TFakeMemTarget.SetExceptionRules(const Rules: TArray<TExceptionRule>); begin end;
-procedure TFakeMemTarget.Launch(const CommandLine: string; StopAtEntry, CaptureStdio: Boolean); begin end;
+procedure TFakeMemTarget.Launch(const CommandLine, WorkingDir: string; StopAtEntry, CaptureStdio: Boolean); begin end;
 procedure TFakeMemTarget.Attach(ProcessId: Cardinal; KillOnDetach: Boolean); begin end;
 procedure TFakeMemTarget.SetKillOnDetach(Kill: Boolean); begin end;
 procedure TFakeMemTarget.Terminate; begin end;
@@ -600,7 +604,7 @@ begin
   end;
 end;
 
-procedure TValueReaderTests.UnknownOrdinalSubrange_MasksHighDword;
+procedure TValueReaderTests.UndescribedType_IsRefusedNotGuessed;
 begin
   var DI := TDebugInfoSet.Create;
   var Reader := TDelphiValueReader.Create(DI, nil, nil);
@@ -611,8 +615,9 @@ begin
     V.RawValue   := UInt64($3DAADA6000000000);  // real value 0; high dword = neighbour
     V.ValueValid := True;
     var S := Reader.FormatLocalValue(V);
-    Assert.AreEqual('0  (0x0)', S,
-      'unknown ordinal subrange must mask to 4 bytes, not print the 8-byte bleed');
+    // Neither a table nor RTTI says what TBorderWidth is, so nothing says how
+    // wide it is: any number would be a guess.
+    Assert.AreEqual('<TBorderWidth: its type is not in the loaded debug information>', S);
   finally
     Reader.Free;
     DI.Free;
