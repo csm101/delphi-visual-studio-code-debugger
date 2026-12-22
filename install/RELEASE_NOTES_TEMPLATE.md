@@ -1,5 +1,6 @@
 Debug Delphi Win32 and Win64 applications from VS Code, or from an AI agent over
-MCP. No Delphi toolchain and no build step needed to install: the adapter, the
+MCP. The agent can also measure them: code coverage, line by line, and performance
+profiling, by sampling or by timing every routine. No Delphi toolchain and no build step needed to install: the adapter, the
 MCP server and the VS Code extension are all compiled and bundled.
 
 ## 📖 [Documentation, tutorial and feature tour → mcasoftware.dev](https://mcasoftware.dev/products/delphi-debugger/index.html)
@@ -91,7 +92,7 @@ symbols. To step into the RTL and VCL, also enable *Use debug .dcus*.
 | `Setup.exe` | Installer and updater |
 | `mca-software.delphi-debugger-{{VERSION}}.vsix` | The VS Code extension, packaged: the DAP adapter, the MCP server and the extension code. What `Setup.exe` installs; also attached to this release on its own |
 | `mca-software.delphi-debugger/` | The same, as a folder (`Setup.exe` packages it itself when no `.vsix` is next to it) |
-| `DelphiDebuggerMcp.exe` | MCP server — {{MCP_TOOL_COUNT}} tools that let an agent set breakpoints, step, and read locals; installed to `%LOCALAPPDATA%\DelphiWin64Debugger` and registered as `delphi-debugger` |
+| `DelphiDebuggerMcp.exe` | MCP server — {{MCP_TOOL_COUNT}} tools that let an agent set breakpoints, step, read locals, and measure code coverage and performance; installed to `%LOCALAPPDATA%\DelphiWin64Debugger` and registered as `delphi-debugger` |
 | `register-mcp.ps1` | Registers or unregisters the MCP server |
 
 SHA-256 of the zip:
