@@ -872,12 +872,9 @@ branch then: 1839 found / 1835 pass / 0 fail / 4 ignored. Two more wrong-value
 defects found on the way are fixed too: `Self` and the parameters of an x64
 leaf routine, and parameters passed by reference but recorded as values
 (`const` records above all, `ParameterPassing.pas`). Suite: 1851 found / 1847
-pass / 0 fail / 4 ignored (2026-12-22). Version 0.10.0 is prepared on the
-branch.
-Next: the 0.10.0 release once the owner has used the branch; then the
-roadmap's command-line tools, VS Code views and Claude Code plugin. The release with coverage and the debugger fixes (0.10.0) waits
-until the owner has used the branch on real projects; there is no deadline
-(owner, 2026-11-28).
+pass / 0 fail / 4 ignored (2026-12-22). Version 0.10.0, with all of this,
+was released on 2026-12-22 from `main`, where the branch is merged.
+Next: the roadmap's command-line tools, VS Code views and Claude Code plugin.
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every
