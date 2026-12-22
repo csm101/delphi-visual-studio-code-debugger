@@ -5007,6 +5007,57 @@ bracket is the negative control (the reader's rule off).
 Not proven here: the undecided verdict in a session (no fixture routine reaches
 it; the pure test does), and a binary with a `.rsm` and no TD32.
 
+## BB. A step into a module whose symbols are still being read
+
+The step asked the registered readers for a line while the background prefetcher
+was still reading the module, got none, and stepped over a routine that has
+source. Mechanism in `DAP_DEBUGGER_ARCHITECTURE.md`, "A step into a module whose
+symbols are on their way". `PendingStepTests.pas` on `PendingStepSample.exe`,
+which loads `PendingStepLib.dll` at run time (it imports
+`PendingStepInner.dll`), both bitnesses unless said otherwise.
+
+How the race is lost on purpose: in-process, `TPrefetchHold` keeps the worker in
+front of the named module (`TSymbolPrefetcher.HookForTests`) until the test lets
+go. Against the shipped executables, which have no seam in use, an
+opportunistic lock on the DLL's `.rsm` (`SymbolFileHold.pas`) keeps their worker
+inside `CreateFile`.
+
+- [x] **The callee is entered once it is read**
+      (`StepInto_AModuleStillBeingRead_EntersTheCalleeOnceItIsRead`): by a
+      procedure address and a virtual method, from a breakpoint on the line and
+      without one; the session says `running` and names the module meanwhile.
+      `StepInto_ThroughAnImportThunkIntoASecondPendingModule_EntersIt`: from one
+      such module into another.
+      `StepInto_ALineThatTestsACallsResult_WithTheDllStillBeingRead_LandsTheSame`
+      (`StepLandingTests.pas`): the scenario that found the defect.
+- [x] **Negative control**
+      (`StepInto_WithTheWaitTurnedOff_StepsOverTheCallee`): with
+      `SymbolWaitOffForTests` the step lands on the line after the call.
+- [x] **What must not wait**: a module without debug information that the
+      prefetcher has not finished with, the call that loads the module. A failed
+      load releases the step. With the prefetcher off the module is read at the
+      landing.
+- [x] **During the wait**: pause, terminate, detach (also with a breakpoint on
+      the call line, and with other threads suspended by step isolation: the
+      program ends with code 0), a continue is dropped, a breakpoint set
+      meanwhile stops.
+- [x] **The other steps**: step out and over returning into such a module, step
+      into and over asked for inside it, a step at an exception refused by name
+      (x64: the x86 handler chain does not contain the frame).
+- [x] **Through DAP** (`Dap_StepIntoAModuleStillBeingRead_WaitsAndEntersIt`: the
+      progress title, then the landing; `Dap_PauseAndDisconnectDuringTheWait`) and
+      **through MCP** (`StepInto_AModuleStillBeingRead_SaysSoAndEntersIt` in
+      `McpE2ETests.pas`: `waitingForSymbols`, pause, the landing).
+- [x] **The parts**: stages and priority of the queue, `Td32DataPresent` against
+      the reader, a cancelled TD32 load.
+
+`StepInto_ThroughAnInterface_LandsAsWithTheSymbolsRead` pins only that the wait
+changes nothing for an interface call, which is stepped over either way
+(`KNOWN_UNKNOWNS.md`).
+
+Not proven here: a module whose `.map` alone is still being indexed, and the
+length of a wait on a package of hundreds of MB.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

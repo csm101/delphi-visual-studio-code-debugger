@@ -37,6 +37,10 @@ unit ModuleSymbolLoader;
 //     reproduce the same intermittent request timeout that disabled the previous
 //     loader. See PrefetchBlocks.
 //
+//     A step that needs the lines of a claimed module does not wait here either:
+//     the engine keeps the debug event of the step's landing and asks again on
+//     every turn of the loop (LineSymbolsPendingFor; ISymbolWaitTarget).
+//
 //   * A dispatch-thread Ensure* that declines because of a claim returns WITHOUT
 //     setting the module's *Tried flag. A nameless frame must stay retryable;
 //     marking it tried would turn a transient gap into a permanent one.
@@ -96,8 +100,21 @@ type
     procedure FreeUnregistered;
   end;
 
+  /// <summary>Where a request handed to the prefetcher stands. <c>psUnknown</c>:
+  /// the prefetcher does not have it.</summary>
+  TPrefetchStage = (psUnknown, psQueued, psParsing, psDone);
+
+  /// <summary>Test seam, called on the worker thread before it parses a module.
+  /// It may block, as long as it returns once <c>Stopping</c> answers True, and
+  /// an exception it raises is a parse that failed.</summary>
+  TPrefetchHookForTests = reference to procedure(const ModuleName: string; const Stopping: TFunc<Boolean>);
+
   // One worker thread + two locked queues. Owns no debugger state whatsoever.
   TSymbolPrefetcher = class
+  public
+    /// <summary>Set by tests only, before a session starts; nil in every shipped
+    /// program.</summary>
+    class var HookForTests: TPrefetchHookForTests;
   private
     FThread:  TThread;
     FStop:    Integer;
@@ -105,9 +122,16 @@ type
     FWake:    TEvent;
     FPending: TList<TPrefetchRequest>;
     FDone:    TList<TPrefetchOutcome>;
+    // The request the worker has popped and not answered yet. Guarded by FLock.
+    FParsing:    Boolean;
+    FParsingReq: TPrefetchRequest;
     // Interlocked; 1 once the worker has ended on an exception (Execute). A
     // request pushed after that is answered at once, with nothing parsed.
     FWorkerGone: Integer;
+    function  Stopping: Boolean;
+    // Both under FLock.
+    function  PendingIndexOf(const AName: string; ABase: UInt64): Integer;
+    class function IsRequestFor(const Req: TPrefetchRequest; const AName: string; ABase: UInt64): Boolean; static;
     // The top of the worker thread: ServeRequests with nothing allowed to
     // leave it.
     procedure Execute;
@@ -129,6 +153,13 @@ type
     // (or it was never queued) -- pop and revoke share one lock, so there is no
     // window in which both threads believe they own the module.
     function  TryRevoke(const AName: string; ABase: UInt64): Boolean;
+    /// <summary>Dispatch thread. Where the request for a module stands. It takes
+    /// a lock the worker holds only to move an entry, never while it
+    /// parses.</summary>
+    function  StageOf(const AName: string; ABase: UInt64): TPrefetchStage;
+    /// <summary>Dispatch thread. Moves a request that is still queued to the head
+    /// of the queue; anything else is left as it is.</summary>
+    procedure Prioritize(const AName: string; ABase: UInt64);
     // Dispatch thread. False when nothing is ready.
     function  Pop(out Outcome: TPrefetchOutcome): Boolean;
     function  Running: Boolean;
@@ -161,6 +192,10 @@ type
     // True once a prefetch for this module has been enqueued, so a per-stop sweep
     // does not enqueue it again after it has already been published.
     PrefetchRequested: Boolean;
+    // Whether the module's files hold a source of LINES (LinesExpectedOf), looked
+    // up once, the first time a step lands in it with its symbols unread.
+    LineSourceProbed: Boolean;
+    LineSourceFound:  Boolean;
     constructor Create; virtual;
     function ContainsPC(PC: UInt64): Boolean;
     // True when at least one symbol provider (embedded TD32 / .map / .rsm / .dcp
@@ -310,6 +345,14 @@ type
     function  SnapshotForPrefetch(Module: TModuleSymbols;
                 out Req: TPrefetchRequest): Boolean;
     function  PrefetchBlocks(Module: TModuleSymbols): Boolean;
+    // Do the module's files hold line information at all? Read from the files'
+    // headers and directory entries, once per module.
+    function  LinesExpectedOf(Module: TModuleSymbols): Boolean;
+    // Nobody has looked for this module's symbols and nobody was asked to: the
+    // prefetcher is off.
+    function  IsUnread(Module: TModuleSymbols): Boolean;
+    function  ClaimBringsLinesTo(Module: TModuleSymbols): Boolean;
+    function  MainMapStillIndexing: Boolean;
     function  ShouldRetry(const AName: string): Boolean;
     function  RequiresOf(Module: TModuleSymbols): TArray<string>;
     procedure AddMainProvider(const Provider: IInterface; const Format: string;
@@ -441,6 +484,27 @@ type
     // that the stack is worth re-fetching. Must be called regularly from the
     // frontend loop -- TDebugSession.Pump does.
     function  DrainPrefetch: Boolean;
+
+    /// <summary>Dispatch thread. Is line information on its way for the module
+    /// that holds an address? True while the prefetcher has a module whose files
+    /// hold lines, while the only source of lines of a module (or of the main
+    /// executable) is a MAP that is still being indexed, and for such a module
+    /// nobody has read because the prefetcher is off. False for a system module,
+    /// a module without line information and one that is loaded. Never waits and
+    /// never parses; a module still in the prefetcher's queue is moved to its
+    /// head.</summary>
+    /// <param name="PC">A code address.</param>
+    /// <param name="ModuleName">The module's display name; '' when no module
+    /// holds the address.</param>
+    function  LineSymbolsPendingFor(PC: UInt64; out ModuleName: string): Boolean;
+    /// <summary>Dispatch thread. The prefetcher has finished with the module that
+    /// holds this address, and the result waits for <c>DrainPrefetch</c>.</summary>
+    function  PrefetchFinishedFor(PC: UInt64): Boolean;
+    /// <summary>Dispatch thread. Loads the module that holds this address in-line
+    /// when nobody has read it and nobody will (the prefetcher is off), as a stop
+    /// in it would.</summary>
+    /// <returns>True when the load ran.</returns>
+    function  LoadIfUnread(PC: UInt64): Boolean;
     // Stops the worker and discards uncollected results. Idempotent.
     procedure ShutdownPrefetch;
   end;
@@ -521,7 +585,11 @@ end;
 // objects that nothing else has ever seen and a list of log lines. The order of
 // the fields it fills mirrors LoadModuleSymbols, and PublishPrefetch registers
 // them in that same order -- provider order is load-bearing (first match wins).
-function ParsePrefetch(const Req: TPrefetchRequest): TPrefetchOutcome;
+//
+// Stopping is asked between the formats, and all through a TD32 parse, which is
+// where the time goes: whoever ends the session joins this thread. What was built
+// until then is in the outcome, which Shutdown frees.
+function ParsePrefetch(const Req: TPrefetchRequest; const Stopping: TFunc<Boolean>): TPrefetchOutcome;
 var
   Outcome: TPrefetchOutcome;
 
@@ -571,10 +639,15 @@ begin
     end;
   end;
 
+  if Stopping() then
+    Exit(Outcome);
+
   // --- TD32 (embedded `.debug`; always in sync with the binary) ---
   var TdObj := TTD32FileReader.Create;
   try
+    TdObj.CancelRequested := Stopping;
     TdObj.LoadFromFile(Req.FullPath, Shift);
+    TdObj.CancelRequested := nil;
     TdObj.ExposeLocals := True;
     Outcome.Td32 := TdObj;
     Note(Format('DLL TD32 loaded (prefetch): %s (shift=$%x)', [Req.Name, Shift]));
@@ -585,12 +658,17 @@ begin
     end;
   end;
 
+  if Stopping() then
+    Exit(Outcome);
+
   // --- TDS (external -VT debug info; only when there is no embedded TD32) ---
   if (Outcome.Td32 = nil) and (Req.TdsPath <> '') and FileExists(Req.TdsPath) and
      not SymbolFileIsStale(Req.TdsPath, Req.FullPath) then begin
     var TdsObj := TTD32FileReader.Create;
     try
+      TdsObj.CancelRequested := Stopping;
       TdsObj.LoadFromTdsFile(Req.TdsPath, Req.FullPath, Shift);
+      TdsObj.CancelRequested := nil;
       TdsObj.ExposeLocals := True;
       Outcome.Tds := TdsObj;
       Note(Format('DLL TDS loaded (prefetch): %s (shift=$%x)', [Req.Name, Shift]));
@@ -601,6 +679,9 @@ begin
       end;
     end;
   end;
+
+  if Stopping() then
+    Exit(Outcome);
 
   // --- JCL (linked JCLDEBUG section or `.jdbg` sidecar) ---
   try
@@ -639,6 +720,9 @@ begin
       end;
     end;
   end;
+
+  if Stopping() then
+    Exit(Outcome);
 
   // --- DCP (the package's rich unit debug info) ---
   var DcpPath := Req.DcpPath;
@@ -731,6 +815,10 @@ begin
   FLock.Acquire;
   try
     AtomicExchange(FWorkerGone, 1);
+    if FParsing then begin
+      FDone.Add(EmptyOutcome(FParsingReq, Why));
+      FParsing := False;
+    end;
     for var Req in FPending do
       FDone.Add(EmptyOutcome(Req, Why));
     FPending.Clear;
@@ -739,9 +827,14 @@ begin
   end;
 end;
 
+function TSymbolPrefetcher.Stopping: Boolean;
+begin
+  Result := AtomicCmpExchange(FStop, 0, 0) <> 0;
+end;
+
 procedure TSymbolPrefetcher.ServeRequests;
 begin
-  while AtomicCmpExchange(FStop, 0, 0) = 0 do begin
+  while not Stopping do begin
     var Req: TPrefetchRequest;
     var Got := False;
     FLock.Acquire;
@@ -750,6 +843,8 @@ begin
         Req := FPending[0];
         FPending.Delete(0);
         Got := True;
+        FParsing    := True;
+        FParsingReq := Req;
       end;
     finally
       FLock.Release;
@@ -760,7 +855,9 @@ begin
     end;
     var Outcome: TPrefetchOutcome;
     try
-      Outcome := ParsePrefetch(Req);
+      if Assigned(HookForTests) then
+        HookForTests(Req.Name, Stopping);
+      Outcome := ParsePrefetch(Req, Stopping);
     except
       on E: Exception do begin
         // An outcome MUST be produced for every popped request: publishing is
@@ -773,6 +870,7 @@ begin
     FLock.Acquire;
     try
       FDone.Add(Outcome);
+      FParsing := False;
     finally
       FLock.Release;
     end;
@@ -798,16 +896,57 @@ begin
   FWake.SetEvent;
 end;
 
+class function TSymbolPrefetcher.IsRequestFor(const Req: TPrefetchRequest; const AName: string;
+  ABase: UInt64): Boolean;
+begin
+  Result := (Req.Base = ABase) and SameText(Req.Name, AName);
+end;
+
+function TSymbolPrefetcher.PendingIndexOf(const AName: string; ABase: UInt64): Integer;
+begin
+  for var I := 0 to FPending.Count - 1 do
+    if IsRequestFor(FPending[I], AName, ABase) then
+      Exit(I);
+  Result := -1;
+end;
+
 function TSymbolPrefetcher.TryRevoke(const AName: string; ABase: UInt64): Boolean;
 begin
-  Result := False;
   FLock.Acquire;
   try
-    for var I := 0 to FPending.Count - 1 do
-      if (FPending[I].Base = ABase) and SameText(FPending[I].Name, AName) then begin
-        FPending.Delete(I);
-        Exit(True);
-      end;
+    var Index := PendingIndexOf(AName, ABase);
+    Result := Index >= 0;
+    if Result then
+      FPending.Delete(Index);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSymbolPrefetcher.StageOf(const AName: string; ABase: UInt64): TPrefetchStage;
+begin
+  Result := psUnknown;
+  FLock.Acquire;
+  try
+    if FParsing and IsRequestFor(FParsingReq, AName, ABase) then
+      Exit(psParsing);
+    if PendingIndexOf(AName, ABase) >= 0 then
+      Exit(psQueued);
+    for var Outcome in FDone do
+      if IsRequestFor(Outcome.Req, AName, ABase) then
+        Exit(psDone);
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TSymbolPrefetcher.Prioritize(const AName: string; ABase: UInt64);
+begin
+  FLock.Acquire;
+  try
+    var Index := PendingIndexOf(AName, ABase);
+    if Index > 0 then
+      FPending.Move(Index, 0);
   finally
     FLock.Release;
   end;
@@ -1947,6 +2086,114 @@ begin
   if PublishedCount > 0 then
     Log(Format('DLL prefetch drained %d module(s) in %d ms',
       [PublishedCount, GetTickCount64 - DrainStart]));
+end;
+
+{ Lines on their way }
+
+function TModuleSymbolLoader.LinesExpectedOf(Module: TModuleSymbols): Boolean;
+
+  function UsableSidecar(const Path: string): Boolean;
+  begin
+    Result := (Path <> '') and FileExists(Path) and not SymbolFileIsStale(Path, Module.FullPath);
+  end;
+
+  // The sources of lines ParsePrefetch and the Ensure* load, under the same
+  // conditions. A .rsm and a .dcp hold none.
+  function FindOne: Boolean;
+  begin
+    if Module.FullPath = '' then
+      Exit(False);
+    if Td32DataPresent(Module.FullPath) or UsableSidecar(Module.TdsPath) then
+      Exit(True);
+    if (Module.MapPath <> '') and FileExists(Module.MapPath) then
+      Exit(True);
+    var Linked: Boolean;
+    var JdbgPath: string;
+    if not JclDebugDataPresent(Module.FullPath, Linked, JdbgPath) then
+      Exit(False);
+    Result := Linked or UsableSidecar(JdbgPath);
+  end;
+
+begin
+  if not Module.LineSourceProbed then begin
+    Module.LineSourceProbed := True;
+    Module.LineSourceFound  := FindOne;
+  end;
+  Result := Module.LineSourceFound;
+end;
+
+function TModuleSymbolLoader.IsUnread(Module: TModuleSymbols): Boolean;
+begin
+  if Module.PrefetchRequested or Module.PrefetchInFlight or Module.Td32Tried then
+    Exit(False);
+  Result := (FWindowsDir = '') or not Module.FullPath.ToLower.StartsWith(FWindowsDir);
+end;
+
+function TModuleSymbolLoader.ClaimBringsLinesTo(Module: TModuleSymbols): Boolean;
+begin
+  if not LinesExpectedOf(Module) then
+    Exit(False);
+  var Stage := psUnknown;
+  if FPrefetch <> nil then
+    Stage := FPrefetch.StageOf(Module.Name, Module.Base);
+  if Stage = psQueued then
+    FPrefetch.Prioritize(Module.Name, Module.Base);
+  if Stage = psUnknown then begin
+    // Nobody will ever answer this claim: whoever waits for it goes on without.
+    Log('DLL prefetch claim of ' + Module.Name + ' has no request behind it -- released');
+    Module.PrefetchInFlight := False;
+  end;
+  Result := Stage <> psUnknown;
+end;
+
+function TModuleSymbolLoader.MainMapStillIndexing: Boolean;
+begin
+  if not FMainMapRegistered then
+    Exit(False);
+  // Loaded before the program starts: what they do not name has no line.
+  if (FMainTD32 <> nil) and FMainTD32.Loaded then
+    Exit(False);
+  if (FMainTds <> nil) and FMainTds.Loaded then
+    Exit(False);
+  Result := (FMainJcl = nil) and FMainMap.BackgroundIndexingPending;
+end;
+
+function TModuleSymbolLoader.LineSymbolsPendingFor(PC: UInt64; out ModuleName: string): Boolean;
+begin
+  ModuleName := '';
+  var Module := ModuleForPC(PC);
+  if Module = nil then begin
+    if not MainModuleContainsPC(PC) then
+      Exit(False);
+    ModuleName := ChangeFileExt(ExtractFileName(FExePath), '');
+    Exit(MainMapStillIndexing);
+  end;
+  ModuleName := Module.DisplayName;
+  if Module.PrefetchInFlight then
+    Exit(ClaimBringsLinesTo(Module));
+  if (Module.Td32Iface <> nil) or (Module.TdsIface <> nil) or (Module.JclIface <> nil) then
+    Exit(False);
+  if Module.MapIface <> nil then begin
+    var Indexed: IBackgroundIndexProvider;
+    Exit(Supports(Module.MapIface, IBackgroundIndexProvider, Indexed) and Indexed.BackgroundIndexingPending);
+  end;
+  Result := IsUnread(Module) and LinesExpectedOf(Module);
+end;
+
+function TModuleSymbolLoader.PrefetchFinishedFor(PC: UInt64): Boolean;
+begin
+  var Module := ModuleForPC(PC);
+  if (Module = nil) or (FPrefetch = nil) or not Module.PrefetchInFlight then
+    Exit(False);
+  Result := FPrefetch.StageOf(Module.Name, Module.Base) = psDone;
+end;
+
+function TModuleSymbolLoader.LoadIfUnread(PC: UInt64): Boolean;
+begin
+  var Module := ModuleForPC(PC);
+  Result := (Module <> nil) and IsUnread(Module) and LinesExpectedOf(Module);
+  if Result then
+    LoadModuleSymbols(Module);
 end;
 
 procedure TModuleSymbolLoader.ShutdownPrefetch;

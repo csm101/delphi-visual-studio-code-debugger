@@ -91,6 +91,8 @@ uses
   CountingProbeTests in 'CountingProbeTests.pas',
   CountingPatchTableTests in 'CountingPatchTableTests.pas',
   StepLandingTests in 'StepLandingTests.pas',
+  SymbolFileHold in 'SymbolFileHold.pas',
+  PendingStepTests in 'PendingStepTests.pas',
   BreakpointByteTests in 'BreakpointByteTests.pas',
   SqliteApi       in '..\DebuggerCore\SqliteApi.pas',
   ProfileStore    in '..\DebuggerCore\ProfileStore.pas',

@@ -196,6 +196,12 @@ type
     // NEXT stop that never came and answered only when the timeout ran out
     // (30 s for pause_execution), which an agent reads as one more hang.
     [Test] procedure PauseAndWait_WhenAlreadyStopped_AnswerAtOnce;
+    // A step_into that lands in a DLL whose symbols are still being read (the
+    // file system holds the server's worker at the DLL's .rsm): the status says
+    // `running` and waitingForSymbols, pause_execution stops it in the callee,
+    // and a step_into left to wait enters the callee once the file is let go
+    // (PendingStepTests.pas has the engine side). Both bitnesses.
+    [Test] procedure StepInto_AModuleStillBeingRead_SaysSoAndEntersIt;
     // A function the debugger calls for an evaluation writes 100 KB to a
     // captured stdout plus one OutputDebugString line (StdioSampleCore
     // .WriteBulkOutput, at the STDIO_EVAL marker). The call completes and all of it
@@ -541,7 +547,7 @@ uses
   Winapi.Windows, System.SysUtils, System.Classes, System.JSON, System.IOUtils,
   System.Generics.Collections, System.RegularExpressions, System.Diagnostics, System.Math,
   DebugSession, DebugSessionTypes, DebugTarget,
-  DapClient, TestTempDirs;
+  DapClient, TestTempDirs, SymbolFileHold, PendingStepTests;
 
 const
   EVAL_MARKER = 'EVAL_BODY';
@@ -4669,6 +4675,110 @@ begin
     end;
   finally
     C.Free;
+  end;
+end;
+
+// Polls the session's status until it says that a step waits for symbols; the
+// name of the module, '' when it never said so.
+function ModuleTheStepWaitsFor(C: TMcpTestClient): string;
+begin
+  Result := '';
+  var Deadline := GetTickCount64 + 10000;
+  while (Result = '') and (GetTickCount64 < Deadline) do begin
+    var Status := C.CallTool('get_debug_session_status', nil);
+    try
+      var Wait := (Status as TJSONObject).GetValue('waitingForSymbols');
+      if (Wait is TJSONObject) and ((Status as TJSONObject).GetValue<string>('state', '') = 'running') then
+        Result := TJSONObject(Wait).GetValue<string>('module', '');
+    finally
+      Status.Free;
+    end;
+    Sleep(20);
+  end;
+end;
+
+// The step_into's id is SendTool's: its answer comes when the step stops.
+function PlaceTheStepAnswers(C: TMcpTestClient; StepId: Integer): string;
+begin
+  var IsError: Boolean;
+  var Text := C.ReadToolText(StepId, IsError);
+  var Snapshot := TJSONObject.ParseJSONValue(Text);
+  try
+    if not (Snapshot is TJSONObject) then
+      Exit(Text);
+    var Stop := TJSONObject(Snapshot);
+    Result := Format('%s/%s %s:%d', [Stop.GetValue<string>('state', ''), Stop.GetValue<string>('stopReason', ''),
+      ExtractFileName(Stop.GetValue<string>('location.sourceFile', '')), Stop.GetValue<Integer>('location.line', 0)]);
+  finally
+    Snapshot.Free;
+  end;
+end;
+
+procedure RunStepIntoAModuleStillBeingRead(const McpExe: string; Is64: Boolean; const Dir: string);
+const
+  SAMPLE_SOURCE = 'PendingStepSample.dpr';
+  LIB_SOURCE    = 'PendingStepLib.dpr';
+
+  procedure RunTo(C: TMcpTestClient; const Marker: string);
+  begin
+    var Line := PendingStepLine(SAMPLE_SOURCE, Marker);
+    var Args := TJSONObject.Create;
+    Args.AddPair('sourceFile', SAMPLE_SOURCE);
+    Args.AddPair('line', TJSONNumber.Create(Line));
+    C.CallTool('set_breakpoint', Args).Free;
+    var Stop := ContinueToNextStop(C);
+    try
+      Assert.AreEqual(Line, Stop.GetValue<Integer>('location.line', -1), 'not stopped at ' + Marker + ': ' + Stop.ToJSON);
+    finally
+      Stop.Free;
+    end;
+    C.CallTool('remove_all_breakpoints', nil).Free;
+  end;
+
+begin
+  CopyPendingStepSample(Is64, Dir);
+  var Hold := TSymbolFileHold.Create(TPath.Combine(Dir, 'PendingStepLib.rsm'));
+  var C := TMcpTestClient.Start(McpExe);
+  try
+    C.Call('initialize', nil).Free;
+    LaunchStdioSample(C, TPath.Combine(Dir, 'PendingStepSample.exe'), ['unhandled']);
+    // No breakpoint is set while the DLL loads: this front end reads a module
+    // with symbol files at once when there is one.
+    RunTo(C, 'LIB_LOAD');
+    C.CallTool('step_over', nil).Free;
+    Assert.IsTrue(Hold.SomebodyWaits(10000), 'nobody opened the DLL''s .rsm');
+    RunTo(C, 'CALL_ADD');
+
+    var StepId := C.SendTool('step_into', nil);
+    Assert.AreEqual('PendingStepLib', ModuleTheStepWaitsFor(C), 'the module the first step waits for');
+    // The stop is the answer of the step_into, which is waiting for one.
+    var Started := GetTickCount64;
+    C.CallTool('pause_execution', nil).Free;
+    var Paused := PlaceTheStepAnswers(C, StepId);
+    Assert.IsTrue(Paused.StartsWith('stopped/pause'), 'the pause: ' + Paused);
+    Assert.IsTrue(GetTickCount64 - Started < 5000, 'the pause was not prompt');
+
+    StepId := C.SendTool('step_into', nil);
+    Assert.AreEqual('PendingStepLib', ModuleTheStepWaitsFor(C), 'the module the second step waits for');
+    Hold.Release;
+    Assert.AreEqual(Format('stopped/step %s:%d', [LIB_SOURCE, PendingStepLine(LIB_SOURCE, 'LIB_ADD_FIRST')]),
+      PlaceTheStepAnswers(C, StepId), 'where the step landed');
+    C.CallTool('terminate_debuggee', nil).Free;
+  finally
+    Hold.Free;
+    C.Free;
+  end;
+end;
+
+procedure TMcpE2ETests.StepInto_AModuleStillBeingRead_SaysSoAndEntersIt;
+begin
+  for var Is64 in [True, False] do begin
+    var Dir := MakeTestScratchDir('pendingstepmcp');
+    try
+      RunStepIntoAModuleStillBeingRead(McpExe, Is64, Dir);
+    finally
+      DeleteTempDirWithRetry(Dir);
+    end;
   end;
 end;
 

@@ -158,6 +158,16 @@ dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug StepLandingSample.dpr
 set STEPLAND64_ERR=%errorlevel%
 dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug StepLandingSample.dpr 2>&1
 set STEPLAND32_ERR=%errorlevel%
+rem Steps into a module whose symbols are still being read (PendingStepTests):
+rem a program that loads a DLL at run time and calls it at once, by a procedure
+rem address, an interface and a virtual method; the DLL calls a second one
+rem through its import table. Both bitnesses: the thunks and the adjustor stubs
+rem differ. Separate target, same reason as above.
+set PENDSTEP_ERR=0
+for %%P in (PendingStepInner PendingStepLib PendingStepSample) do (
+  dcc64 -$O- -V -VN -VR -GD -E.\Win64\Debug -NU.\Win64\Debug %%P.dpr 2>&1 || set PENDSTEP_ERR=1
+  dcc32 -$O- -V -VN -VR -GD -E.\Win32\Debug -NU.\Win32\Debug %%P.dpr 2>&1 || set PENDSTEP_ERR=1
+)
 rem Breakpoint-byte fixture: what happens to a breakpoint's byte while one thread
 rem runs the instruction under it (threads through one conditional breakpoint,
 rem a rep instruction, the cost of a pass with idle threads). Both bitnesses.
@@ -316,6 +326,7 @@ if not "%COUNTSAMPLE64_ERR%"=="0" exit /b %COUNTSAMPLE64_ERR%
 if not "%COUNTSAMPLE32_ERR%"=="0" exit /b %COUNTSAMPLE32_ERR%
 if not "%STEPLAND64_ERR%"=="0" exit /b %STEPLAND64_ERR%
 if not "%STEPLAND32_ERR%"=="0" exit /b %STEPLAND32_ERR%
+if not "%PENDSTEP_ERR%"=="0" exit /b %PENDSTEP_ERR%
 if not "%BPBYTE64_ERR%"=="0" exit /b %BPBYTE64_ERR%
 if not "%BPBYTE32_ERR%"=="0" exit /b %BPBYTE32_ERR%
 if not "%COVPKG64_ERR%"=="0" exit /b %COVPKG64_ERR%

@@ -321,7 +321,8 @@ begin
 
   Result.Add(MakeTool('get_debug_session_status',
     'Return the current session state (none/launching/attaching/running/stopped/exited/' +
-    'detached/terminated) and, when stopped, the stop reason and current location.', []));
+    'detached/terminated) and, when stopped, the stop reason and current location. ' +
+    '`waitingForSymbols` is there while a step waits for the symbols of the module it entered.', []));
 
   // ---- Breakpoints ----
   Result.Add(MakeTool('set_breakpoint',
@@ -445,7 +446,10 @@ begin
     'granularity="instruction" to step exactly ONE machine instruction instead of one source ' +
     'line -- lands wherever that instruction goes, including inside a callee. Useful in code ' +
     'with no line table (a runtime package built without debug info), where a source-level ' +
-    'step has no terminating condition. Returns a snapshot -- UNLESS the instruction step is ' +
+    'step has no terminating condition. A step into a module whose symbols are still being ' +
+    'read (a package just loaded) waits for them: past the call''s bound (30 s) the answer is state ' +
+    '`running` with `waitingForSymbols`; the step is still in flight, so call wait_until_stopped. ' +
+    'Returns a snapshot -- UNLESS the instruction step is ' +
     'refused: no fallback decoder exists in this project, so an unavailable disassembler ' +
     'backend or bytes that do not decode come back as isError:true with the reason, and ' +
     'nothing moves (not even a partial step).',

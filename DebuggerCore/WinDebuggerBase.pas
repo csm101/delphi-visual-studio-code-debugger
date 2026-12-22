@@ -161,6 +161,26 @@ type
     Handle: THandle;
   end;
 
+  // What is taken up again when the symbols a step waits for have arrived, or
+  // are known not to come.
+  TSymbolWaitKind = (
+    swkLanding,      // the judgement of a single step of a step into
+    swkStepTarget,   // the report at a step's own target (a return address)
+    swkCommand);     // a step into or over asked for at a stop in such a module
+
+  // A step that waits for the line information of the module it stands in. Its
+  // debug event is kept, exactly as at a reported stop.
+  TSymbolWait = record
+    Active:     Boolean;
+    Kind:       TSymbolWaitKind;
+    Event:      TDebugEvent;   // swkLanding
+    Command:    TCommand;      // swkCommand
+    VA:         UInt64;
+    Tid:        DWORD;
+    ModuleName: string;
+    SinceTick:  UInt64;
+  end;
+
   /// <summary>Test seams of the hold (TWinDebugger.RearmHoldSeamsForTests).</summary>
   TRearmHoldSeams = record
     /// <summary>The hold does not see that another party keeps an owner
@@ -251,7 +271,7 @@ type
 
   TWinDebugger = class(TInterfacedObject, IDebugTarget, IBreakpointPlacement, ICodePatchTarget,
     ICountingPatchTarget, IStackSampleTarget, IAttachStopTarget, IEventLoopStats, IBreakpointHoldTarget,
-    ISamplingSupport, ITimingPatchTarget)
+    ISamplingSupport, ITimingPatchTarget, ISymbolWaitTarget)
   private
     FProcess:      THandle;
     FProcessId:    DWORD;
@@ -441,6 +461,17 @@ type
     FPendingContinueStatus: DWORD; // DBG_CONTINUE or DBG_EXCEPTION_NOT_HANDLED for next resume
     FIsStopped:            Boolean; // True between ReportStopped and resume command
     FPauseRequested:       Boolean; // True after ckPause, until injected BP fires
+    // The step that waits for symbols (BeginSymbolWait). While it is active
+    // FIsStopped is True: the event is held, nothing runs, and everything that
+    // has to let go of a held event (detach, terminate, a handler that fails)
+    // does what it does at a stop. The session still says running: no stop has
+    // been reported.
+    FSymbolWait:           TSymbolWait;
+    FOnLineSymbolsPending: TOnLineSymbolsPending;
+    FOnSymbolWaitChanged:  TOnSymbolWaitChanged;
+    // The module that kept PlanExceptionStep from judging a frame because its
+    // symbols are still on their way; '' when there was none.
+    FPlanMetPendingModule: string;
     FMainTid:              DWORD;   // the target's primary thread (from CREATE_PROCESS)
     // Thread whose pending debug event must be released to resume. Equals
     // FStoppedTid for a normal stop, but for a pause it is the transient thread
@@ -971,6 +1002,28 @@ type
     // back on the line the step started from, the step into goes on
     // single-stepping (True); anywhere else it is the landing (False).
     function  StepIntoReturnLanding(BpVA: UInt64; Tid: DWORD): Boolean;
+    // The step in flight has reached its own target BpVA (a return address):
+    // reported, taken up again (StepIntoReturnLanding), or held until the lines
+    // of a module on their way are there.
+    procedure LandOnStepTarget(BpVA: UInt64; Tid: DWORD);
+    // True when VA has no line and its module's lines are still on their way.
+    // The reader is asked first, so a landing with source never gets further.
+    function  LinesArePendingAt(VA: UInt64; out ModuleName: string): Boolean;
+    function  LineSymbolsPendingFor(VA: UInt64; out ModuleName: string): Boolean;
+    procedure BeginSymbolWait(Kind: TSymbolWaitKind; VA: UInt64; Tid: DWORD; const ModuleName: string);
+    // The three places a step begins to wait. True: it does, and the caller
+    // must neither continue the event nor report a stop.
+    function  LandingWaitsForSymbols(const Ev: TDebugEvent; VA: UInt64): Boolean;
+    function  StepTargetWaitsForSymbols(VA: UInt64; Tid: DWORD): Boolean;
+    function  CommandWaitsForSymbols(const Cmd: TCommand): Boolean;
+    // Once per turn of the loop: are they there?
+    procedure CheckSymbolWait;
+    procedure EndSymbolWait(const Why: string);
+    procedure PauseTheSymbolWait;
+    procedure NotifySymbolWaitChanged;
+    // The step did not run while it waited, and the isolation's measure of how
+    // long its thread has been idle starts again.
+    procedure RestartStepIsolationClock;
     // True when the instruction at VA jumps through a memory operand
     // (`jmp [mem]`, FF /4 with ModRM $25): an import thunk.
     function  IsJumpThroughMemoryAt(VA: UInt64): Boolean;
@@ -1347,6 +1400,7 @@ type
       const ExcClass, ExcMessage: string; HasRaiseSite: Boolean;
       const RaiseUnit: string; RaiseLine: Integer);
     procedure ProcessCommandQueue;
+    function  ExecuteCommand(const Cmd: TCommand): Boolean;
     // Synthetic-call leftovers: the managed results RetainCallResult recorded
     // and the strings AllocateRemoteString built, all released together just
     // before the debuggee runs again (ReleaseSyntheticCallLeftovers), or simply
@@ -1459,6 +1513,11 @@ type
     /// the end of a run past a <c>rep</c> as any planted breakpoint, as it
     /// did before it finished such runs.</summary>
     class var RearmHoldSeamsForTests: TRearmHoldSeams;
+    /// <summary>Test seam, False in production: no step waits for symbols, and
+    /// a landing in a module whose symbols are on their way is judged with what
+    /// is there, as it was before steps waited. Process-wide; a test sets it and
+    /// clears it in a <c>finally</c>.</summary>
+    class var SymbolWaitOffForTests: Boolean;
     /// <summary>Test seam, nil in production: called by <c>ProcessOneEvent</c>
     /// and by the pump of a synthetic call with every debug event they read,
     /// inside the guarded dispatch and before the event's handling.
@@ -1645,6 +1704,9 @@ type
     procedure SetSourcePlantAdvice(const Judge: TOnJudgePlant; const Copies: TOnPlantCopies;
                 const Relocated: TOnModuleRelocated);
     function  SourceBreakpointAddresses(const SourceFile: string; Line: Integer): TArray<UInt64>;
+    // ISymbolWaitTarget.
+    procedure SetSymbolWaitAdvice(const Pending: TOnLineSymbolsPending; const Changed: TOnSymbolWaitChanged);
+    function  SymbolWait: TSymbolWaitState;
     // ICodePatchTarget (CodePatchMap.pas; see the interface for the contracts).
     // All of it runs on the thread that pumps the debug events.
     /// <summary>ICodePatchTarget: writes a one-shot probe on each address of a
@@ -3812,13 +3874,202 @@ begin
   end;
   if (FStepMode in [smOver, smOut]) and (FStepOverVA <> 0) and (BpVA = FStepOverVA) and
      not StepTargetHitByOtherThread(Tid) then begin
-    if StepIntoReturnLanding(BpVA, Tid) then
-      Exit(True);
-    FStepOverVA := 0;
-    ReportStopped(srStep, BpVA);
+    LandOnStepTarget(BpVA, Tid);
     Exit(True);
   end;
   Result := False;
+end;
+
+procedure TWinDebugger.LandOnStepTarget(BpVA: UInt64; Tid: DWORD);
+begin
+  if StepTargetWaitsForSymbols(BpVA, Tid) then
+    Exit;
+  if StepIntoReturnLanding(BpVA, Tid) then
+    Exit;
+  FStepOverVA := 0;
+  ReportStopped(srStep, BpVA);
+end;
+
+{ ---------------------------------------------------------------------------
+  A step in a module whose symbols are on their way
+  (docs/DAP_DEBUGGER_ARCHITECTURE.md, "A step into a module whose symbols are
+  on their way").
+
+  "No line at this address" decides a step: a step into takes the callee for
+  code without source and runs to its return address. While the module's
+  symbols are still being read the answer is not "no" but "not yet". The engine
+  then keeps the debug event of the landing. That is the state of a reported
+  stop in all but the report: the kernel holds every thread of the program, the
+  loop goes on turning (commands, the program's output, the front end's
+  requests), and the session can register what the prefetcher has finished with
+  nothing executing. Each turn asks again; once nothing is on its way any more
+  the landing is judged as if it had just been read, with whatever is known
+  then. A load that failed ends the wait like one that succeeded, and the
+  landing is then one without source.
+  --------------------------------------------------------------------------- }
+
+procedure TWinDebugger.SetSymbolWaitAdvice(const Pending: TOnLineSymbolsPending;
+  const Changed: TOnSymbolWaitChanged);
+begin
+  FOnLineSymbolsPending := Pending;
+  FOnSymbolWaitChanged  := Changed;
+end;
+
+function TWinDebugger.SymbolWait: TSymbolWaitState;
+begin
+  Result := Default(TSymbolWaitState);
+  if not FSymbolWait.Active then
+    Exit;
+  Result.Waiting    := True;
+  Result.VA         := FSymbolWait.VA;
+  Result.ModuleName := FSymbolWait.ModuleName;
+  Result.ElapsedMs  := GetTickCount64 - FSymbolWait.SinceTick;
+end;
+
+function TWinDebugger.LineSymbolsPendingFor(VA: UInt64; out ModuleName: string): Boolean;
+begin
+  ModuleName := '';
+  if SymbolWaitOffForTests or not Assigned(FOnLineSymbolsPending) then
+    Exit(False);
+  try
+    Result := FOnLineSymbolsPending(VA, ModuleName);
+  except
+    on E: Exception do begin
+      // Read as "nothing is coming": a step must not wait for an answer nobody
+      // can give.
+      DapLog(Format('Asking whether the symbols of $%x are on their way raised %s: %s', [VA, E.ClassName, E.Message]));
+      Result := False;
+    end;
+  end;
+end;
+
+function TWinDebugger.LinesArePendingAt(VA: UInt64; out ModuleName: string): Boolean;
+begin
+  ModuleName := '';
+  var Loc: TSourceLocation;
+  if (VA = 0) or FDebugInfo.RvaToSourceLine(VAToRva(VA), Loc) then
+    Exit(False);
+  Result := LineSymbolsPendingFor(VA, ModuleName);
+end;
+
+procedure TWinDebugger.BeginSymbolWait(Kind: TSymbolWaitKind; VA: UInt64; Tid: DWORD; const ModuleName: string);
+begin
+  FSymbolWait            := Default(TSymbolWait);
+  FSymbolWait.Active     := True;
+  FSymbolWait.Kind       := Kind;
+  FSymbolWait.VA         := VA;
+  FSymbolWait.Tid        := Tid;
+  FSymbolWait.ModuleName := ModuleName;
+  FSymbolWait.SinceTick  := GetTickCount64;
+  DapLog(Format('Step: $%x is in %s, whose symbols are still being read: waiting for them', [VA, ModuleName]));
+  // A command waits at the stop it was given at, which holds its event already.
+  if Kind <> swkCommand then begin
+    FStoppedTid            := Tid;
+    FStopEventTid          := 0;
+    FIsStopped             := True;
+    FPendingContinueStatus := DBG_CONTINUE;
+    ForgetCachedFrames;
+  end;
+  if FSamplingListener <> nil then
+    SyncSamplingBusy;
+end;
+
+function TWinDebugger.LandingWaitsForSymbols(const Ev: TDebugEvent; VA: UInt64): Boolean;
+begin
+  var ModuleName: string;
+  Result := LineSymbolsPendingFor(VA, ModuleName);
+  if not Result then
+    Exit;
+  BeginSymbolWait(swkLanding, VA, Ev.dwThreadId, ModuleName);
+  FSymbolWait.Event := Ev;
+  NotifySymbolWaitChanged;
+end;
+
+function TWinDebugger.StepTargetWaitsForSymbols(VA: UInt64; Tid: DWORD): Boolean;
+begin
+  var ModuleName: string;
+  Result := LinesArePendingAt(VA, ModuleName);
+  if not Result then
+    Exit;
+  BeginSymbolWait(swkStepTarget, VA, Tid, ModuleName);
+  NotifySymbolWaitChanged;
+end;
+
+function TWinDebugger.CommandWaitsForSymbols(const Cmd: TCommand): Boolean;
+begin
+  var Tid := Cmd.ThreadId;
+  if Tid = 0 then
+    Tid := FStoppedTid;
+  var VA := CurrentRIP(Tid);
+  var ModuleName: string;
+  Result := LinesArePendingAt(VA, ModuleName);
+  if not Result then
+    Exit;
+  BeginSymbolWait(swkCommand, VA, Tid, ModuleName);
+  FSymbolWait.Command := Cmd;
+  NotifySymbolWaitChanged;
+end;
+
+procedure TWinDebugger.CheckSymbolWait;
+begin
+  if not FSymbolWait.Active then
+    Exit;
+  var ModuleName: string;
+  if LineSymbolsPendingFor(FSymbolWait.VA, ModuleName) then
+    Exit;
+  var Wait := FSymbolWait;
+  EndSymbolWait('nothing more is on its way');
+  if Wait.Kind = swkCommand then begin
+    ExecuteCommand(Wait.Command);
+    Exit;
+  end;
+  FIsStopped := False;
+  RestartStepIsolationClock;
+  if Wait.Kind = swkLanding then
+    JudgeSingleStepLanding(Wait.Event, Wait.VA)
+  else
+    LandOnStepTarget(Wait.VA, Wait.Tid);
+end;
+
+procedure TWinDebugger.EndSymbolWait(const Why: string);
+begin
+  if not FSymbolWait.Active then
+    Exit;
+  DapLog(Format('Step: the wait for the symbols of %s ends after %d ms: %s',
+    [FSymbolWait.ModuleName, GetTickCount64 - FSymbolWait.SinceTick, Why]));
+  FSymbolWait := Default(TSymbolWait);
+  NotifySymbolWaitChanged;
+end;
+
+// The program stands still already, so there is no thread to break in with: the
+// stop is where the step waits.
+procedure TWinDebugger.PauseTheSymbolWait;
+begin
+  var VA := FSymbolWait.VA;
+  EndSymbolWait('pause requested');
+  FStepOverVA := 0;
+  ReportStopped(srPause, VA);
+end;
+
+procedure TWinDebugger.NotifySymbolWaitChanged;
+begin
+  if not Assigned(FOnSymbolWaitChanged) then
+    Exit;
+  try
+    FOnSymbolWaitChanged();
+  except
+    on E: Exception do
+      DapLog(Format('Telling that a step waits for symbols raised %s: %s', [E.ClassName, E.Message]));
+  end;
+end;
+
+procedure TWinDebugger.RestartStepIsolationClock;
+begin
+  if not FStepFreezeActive then
+    Exit;
+  FStepIsoQuietSince := GetTickCount64;
+  FStepIsoLastProbe  := FStepIsoQuietSince;
+  FStepIsoCpuAtQuiet := ThreadCpuTime100ns(FStepTid);
 end;
 
 function TWinDebugger.StepIntoReturnLanding(BpVA: UInt64; Tid: DWORD): Boolean;
@@ -5727,7 +5978,7 @@ begin
 
   // Returned to the caller (or no usable return address): stop here.
   FStepMode := smNone;
-  ReportStopped(srStep, PcVA);
+  LandOnStepTarget(PcVA, Tid);
 end;
 
 { ---------------- instruction granularity (docs/ASSEMBLY_LEVEL_DEBUGGING.md #1) --- }
@@ -5992,8 +6243,12 @@ begin
   if (VA = 0) or (FDebugInfo = nil) then
     Exit;
   var Rva := VAToRva(VA);
-  if not FDebugInfo.RvaToSourceLine(Rva, Loc) then
+  if not FDebugInfo.RvaToSourceLine(Rva, Loc) then begin
+    var ModuleName: string;
+    if (FPlanMetPendingModule = '') and LineSymbolsPendingFor(VA, ModuleName) then
+      FPlanMetPendingModule := ModuleName;
     Exit;
+  end;
   if Loc.Line <= 0 then
     Exit;
   var FuncName := '';
@@ -6348,7 +6603,18 @@ begin
   Tid := FStoppedTid;
 
   var Plan: TExceptionStepPlan;
-  if not PlanExceptionStep(Tid, Plan, RefusalReason) then begin
+  FPlanMetPendingModule := '';
+  var Planned := PlanExceptionStep(Tid, Plan, RefusalReason);
+  // A frame without a line is passed over as code that is not the user's. One
+  // whose lines are on their way may be, and may hold the handler: neither the
+  // plan nor a refusal made without it can be trusted.
+  if FPlanMetPendingModule <> '' then begin
+    RefusalReason := Format('the symbols of %s are still being read, and the handler this exception reaches ' +
+      'may be in it. Step again in a moment.', [FPlanMetPendingModule]);
+    DapLog('StepToExceptionHandler REFUSED: ' + RefusalReason);
+    Exit;
+  end;
+  if not Planned then begin
     DapLog('StepToExceptionHandler REFUSED: ' + RefusalReason);
     Exit;
   end;
@@ -7521,6 +7787,233 @@ begin
   Result := DrainDataBreakpointCommand(Slot, RefusalReason);
 end;
 
+// One command of the queue. False: the turn ends here, and what is still queued
+// is read on the next one.
+function TWinDebugger.ExecuteCommand(const Cmd: TCommand): Boolean;
+begin
+  Result := True;
+  case Cmd.Kind of
+    ckSetBreakpoints:
+      DoSetBreakpoints(Cmd.BpSpec);
+    ckSetAddressBreakpoints:
+      DoSetAddressBreakpoints(Cmd.AddrBpSpec);
+    ckSetDataBreakpoints:
+      // Reached only if a caller posts without draining immediately
+      // (ApplyDataBreakpointCommand always drains in the same call); kept so
+      // an un-drained command is still applied rather than silently dropped.
+      DoDataBreakpointCommand(Cmd.DataBpSpec);
+    ckContinue:
+      if (FProcess <> 0) and FIsStopped then begin
+        var ContStatus := FPendingContinueStatus;
+        FIsStopped             := False;
+        FPendingContinueStatus := DBG_CONTINUE;
+        FLastStepNote          := '';
+        UnpatchBpAtRip(0, ContStatus);
+        ReleasePendingEvent(ContStatus);
+      end;
+    ckStepToHandler:
+      if FIsStopped then
+        DoStepToHandler(Cmd);
+    ckStepInto: begin
+      if (not FIsStopped) or CommandWaitsForSymbols(Cmd) then
+        Exit(True);
+      // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
+      // the rest so only it advances.
+      var StepTid := Cmd.ThreadId;
+      if StepTid = 0 then
+        StepTid := FStoppedTid;
+      // CONSUMED, not overwritten. A stop on an undelivered exception has this
+      // set to DBG_EXCEPTION_NOT_HANDLED, and forcing DBG_CONTINUE here
+      // SWALLOWS the exception and re-executes the faulting instruction, which
+      // raises it again -- the reported "step at an exception stop loops
+      // forever". Such a stop is routed to ckStepToHandler before it ever gets
+      // here; this keeps the invariant true for any path that does not.
+      var ContStatus := FPendingContinueStatus;
+      FIsStopped             := False;
+      FPendingContinueStatus := DBG_CONTINUE;
+      FLastStepNote          := '';
+      UnpatchBpAtRip(StepTid, ContStatus);
+      FStepMode        := smInto;
+      FStepSafetyCount := 0;
+      FStepMinSP       := 0;
+      var FromRva      := VAToRva(CurrentRIP(StepTid));
+      FStepHasFromLoc  := FDebugInfo.RvaToSourceLine(FromRva, FStepFromLoc);
+      SetTrapFlag(StepTid, True);
+      FreezeThreadsForStep(StepTid);
+      ReleasePendingEvent(ContStatus);
+    end;
+    ckStepOver: begin
+      if (not FIsStopped) or CommandWaitsForSymbols(Cmd) then
+        Exit(True);
+      // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
+      // the rest so only it advances -- also makes the run-to-return / raise-arm
+      // machinery below race-free (no other thread can trip a transient step BP).
+      var StepTid := Cmd.ThreadId;
+      if StepTid = 0 then
+        StepTid := FStoppedTid;
+      // Consumed, not overwritten -- see ckStepInto.
+      var ContStatus := FPendingContinueStatus;
+      FIsStopped             := False;
+      FPendingContinueStatus := DBG_CONTINUE;
+      FLastStepNote          := '';
+      UnpatchBpAtRip(StepTid, ContStatus);
+      FreezeThreadsForStep(StepTid);
+      var RIP := CurrentRIP(StepTid);
+      var Rva := VAToRva(RIP);
+      var Loc: TSourceLocation;
+
+      // Detect import thunk: FF 25 xx xx xx xx = JMP QWORD PTR [RIP+off].
+      // Delphi emits this stub for every `external` declaration.
+      // Stepping over it must use the caller's return address (like step-out),
+      // not the "next line in same file" heuristic, which would plant the BP
+      // at an unrelated function in the same unit.
+      // Read as CODE: a breakpoint or a probe on the thunk's first byte must
+      // not make it look like something else.
+      var Thunk: array[0..1] of Byte;
+      var IsImportThunk := ReadCodeExact(RIP, @Thunk[0], SizeOf(Thunk)) and
+                           (Thunk[0] = $FF) and (Thunk[1] = $25);
+
+      if not IsImportThunk and FDebugInfo.RvaToSourceLine(Rva, Loc) then begin
+        // Range-based step-over: single-step within the current function's
+        // RVA range. When a CALL leaves the function (or recurses into it),
+        // run full-speed to the return address and resume single-stepping;
+        // otherwise stop at the first source line different from this one, or
+        // in the caller when the function returns. This follows whichever
+        // branch is actually taken (so a not-taken `if X = nil then raise`
+        // can no longer let execution run free) and -- unlike the old RSP
+        // recursion guard -- works when stepping from a function's `begin`,
+        // because membership is decided by RVA range, not RSP magnitude.
+        var FuncStart: UInt64;
+        if FDebugInfo.RvaToFunctionStart(Rva, FuncStart) then begin
+          ClearStepBps;
+          FStepMode        := smOver;
+          FStepOverVA      := 0;
+          FStepFuncStart   := FuncStart;
+          FStepFromLoc     := Loc;
+          FStepHasFromLoc  := True;
+          FStepResumeVA    := 0;
+          FStepResumeSP    := 0;
+          FStepRaiseArmed  := False;
+          FStepPrevSP      := CurrentRSP(StepTid);
+          FStepSafetyCount := 0;
+          FStepMinSP       := 0;
+          SetTrapFlag(StepTid, True);
+          ReleasePendingEvent(ContStatus);
+          Exit(False);
+        end;
+      end;
+
+      // Import thunk or no function range found: use return address (same as
+      // step-out) -- and validate it the same way. A non-zero test is not
+      // enough: an unwind that fails on a 32-bit host returns a wide or
+      // stack-resident value, and patching an INT3 there corrupts an unrelated
+      // byte and leaves the step with nothing to stop it.
+      var RetAddr := CallerReturnAddress(StepTid);
+      if IsPlausibleReturnAddress(RetAddr) then begin
+        FStepMode   := smOver;
+        FStepOverVA := RetAddr;
+        FStepMinSP  := 0;
+        if FindBreakpointByVA(RetAddr) < 0 then begin
+          var BP := Default(TBreakpointRec);
+          BP.VA        := RetAddr;
+          BP.IsOneShot := True;
+          PlantInt3(BP);
+          FBreakpoints.Add(BP);
+        end;
+        ReleasePendingEvent(ContStatus);
+        Exit(False);
+      end;
+
+      // Last resort: single-step
+      FStepMode  := smInto;
+      FStepMinSP := 0;
+      SetTrapFlag(StepTid, True);
+      ReleasePendingEvent(ContStatus);
+    end;
+    ckStepInstruction:
+      // Already decided (and already refused, if it had to be) on the
+      // requesting thread -- see TInstrStepPlan. Nothing here may decide
+      // anything: the resume has to happen on THIS thread, and the refusal
+      // had to happen on the other one.
+      if FIsStopped then
+        DoStepInstruction(Cmd);
+    ckStepOut: begin
+      // Find the caller's resume RIP via StackWalk64 (uses .pdata unwind
+      // info), then plant a one-shot INT3 there. Reading [RSP] directly
+      // only works at function entry, before the prologue moves RSP.
+      if not FIsStopped then
+        Exit(True);
+      // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
+      // the rest so only it advances.
+      var StepTid := Cmd.ThreadId;
+      if StepTid = 0 then
+        StepTid := FStoppedTid;
+      // Consumed, not overwritten -- see ckStepInto.
+      var ContStatus := FPendingContinueStatus;
+      FIsStopped             := False;
+      FPendingContinueStatus := DBG_CONTINUE;
+      FLastStepNote          := '';
+      UnpatchBpAtRip(StepTid, ContStatus);
+      FreezeThreadsForStep(StepTid);
+      var RetAddr := CallerReturnAddress(StepTid);
+      // Without unwind info StackWalk64 falls back to the AMD64 leaf convention
+      // and returns whatever [RSP] happened to hold -- an uninitialised local
+      // just past a Delphi prologue. Planting an INT3 on that would overwrite a
+      // byte of unrelated data, so only an address inside executable code of a
+      // known module is accepted as a caller.
+      if IsPlausibleReturnAddress(RetAddr) then begin
+        FStepMode   := smOut;
+        FStepOverVA := RetAddr;
+        FStepMinSP  := 0;
+        if FindBreakpointByVA(RetAddr) < 0 then begin
+          var BP := Default(TBreakpointRec);
+          BP.VA         := RetAddr;
+          BP.OrigByte   := 0;
+          BP.SourceFile := '';
+          BP.SourceLine := 0;
+          BP.IsOneShot  := True;
+          BP.IsPlanted  := False;
+          PlantInt3(BP);
+          FBreakpoints.Add(BP);
+        end;
+        ReleasePendingEvent(ContStatus);
+        Exit(False);
+      end;
+      // Fallback: single-step out of the frame. Better than nothing when unwind
+      // info is missing (e.g. JITted or hand-written code), but it must not
+      // masquerade as a completed step-out: seed the from-location (else the
+      // very first trap already satisfies the new-line test a few bytes into the
+      // SAME function) and require the stop to reach a strictly higher RSP,
+      // i.e. the frame really was left.
+      FStepMode        := smInto;
+      FStepSafetyCount := 0;
+      FStepMinSP       := CurrentRSP(StepTid);
+      var FromRva      := VAToRva(CurrentRIP(StepTid));
+      FStepHasFromLoc  := FDebugInfo.RvaToSourceLine(FromRva, FStepFromLoc);
+      SetTrapFlag(StepTid, True);
+      ReleasePendingEvent(ContStatus);
+    end;
+    ckPause:
+      if FSymbolWait.Active then
+        PauseTheSymbolWait
+      else if (FProcess <> 0) and not FIsStopped then begin
+        FPauseRequested := True;
+        // A pause gives up the step's isolation: the break-in has to run, and
+        // whatever the stepped thread is waiting for has to be allowed to
+        // happen. DebugBreakProcess raises the break on a thread it creates
+        // inside the target, which HandleCreateThread must not suspend either.
+        if FStepFreezeActive then
+          DapLog('ckPause: releasing the step isolation for the break-in');
+        ResumeStepFrozenThreads('pause requested');
+        // The same for a hold: the break-in runs, and an owner whose one
+        // instruction waits on a held thread is released by it.
+        ReleaseRearmHold('pause requested');
+        DebugBreakProcess(FProcess);
+        DapLog('ckPause: DebugBreakProcess called');
+      end;
+  end;
+end;
+
 procedure TWinDebugger.ProcessCommandQueue;
 const
   // The commands that end a stop: the debuggee runs again after each.
@@ -7539,229 +8032,20 @@ begin
       LeaveCriticalSection(FQueueLock);
     end;
 
+    // A step that waits for symbols is a step in flight, and a resume asked for
+    // during one is dropped, as it is while the program runs.
+    if FSymbolWait.Active and (Cmd.Kind in RESUMING_COMMANDS) then begin
+      DapLog('A resume command came while a step waits for symbols: ignored');
+      Continue;
+    end;
+
     // Released while the stop still holds, so the release calls can be made;
     // the values were displayed and expanded until now.
     if (Cmd.Kind in RESUMING_COMMANDS) and FIsStopped then
       ReleaseSyntheticCallLeftovers;
 
-    case Cmd.Kind of
-      ckSetBreakpoints:
-        DoSetBreakpoints(Cmd.BpSpec);
-      ckSetAddressBreakpoints:
-        DoSetAddressBreakpoints(Cmd.AddrBpSpec);
-      ckSetDataBreakpoints:
-        // Reached only if a caller posts without draining immediately
-        // (ApplyDataBreakpointCommand always drains in the same call); kept so
-        // an un-drained command is still applied rather than silently dropped.
-        DoDataBreakpointCommand(Cmd.DataBpSpec);
-      ckContinue:
-        if (FProcess <> 0) and FIsStopped then begin
-          var ContStatus := FPendingContinueStatus;
-          FIsStopped             := False;
-          FPendingContinueStatus := DBG_CONTINUE;
-          FLastStepNote          := '';
-          UnpatchBpAtRip(0, ContStatus);
-          ReleasePendingEvent(ContStatus);
-        end;
-      ckStepToHandler:
-        if FIsStopped then
-          DoStepToHandler(Cmd);
-      ckStepInto: begin
-        if not FIsStopped then
-          Continue;
-        // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
-        // the rest so only it advances.
-        var StepTid := Cmd.ThreadId;
-        if StepTid = 0 then
-          StepTid := FStoppedTid;
-        // CONSUMED, not overwritten. A stop on an undelivered exception has this
-        // set to DBG_EXCEPTION_NOT_HANDLED, and forcing DBG_CONTINUE here
-        // SWALLOWS the exception and re-executes the faulting instruction, which
-        // raises it again -- the reported "step at an exception stop loops
-        // forever". Such a stop is routed to ckStepToHandler before it ever gets
-        // here; this keeps the invariant true for any path that does not.
-        var ContStatus := FPendingContinueStatus;
-        FIsStopped             := False;
-        FPendingContinueStatus := DBG_CONTINUE;
-        FLastStepNote          := '';
-        UnpatchBpAtRip(StepTid, ContStatus);
-        FStepMode        := smInto;
-        FStepSafetyCount := 0;
-        FStepMinSP       := 0;
-        var FromRva      := VAToRva(CurrentRIP(StepTid));
-        FStepHasFromLoc  := FDebugInfo.RvaToSourceLine(FromRva, FStepFromLoc);
-        SetTrapFlag(StepTid, True);
-        FreezeThreadsForStep(StepTid);
-        ReleasePendingEvent(ContStatus);
-      end;
-      ckStepOver: begin
-        if not FIsStopped then
-          Continue;
-        // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
-        // the rest so only it advances -- also makes the run-to-return / raise-arm
-        // machinery below race-free (no other thread can trip a transient step BP).
-        var StepTid := Cmd.ThreadId;
-        if StepTid = 0 then
-          StepTid := FStoppedTid;
-        // Consumed, not overwritten -- see ckStepInto.
-        var ContStatus := FPendingContinueStatus;
-        FIsStopped             := False;
-        FPendingContinueStatus := DBG_CONTINUE;
-        FLastStepNote          := '';
-        UnpatchBpAtRip(StepTid, ContStatus);
-        FreezeThreadsForStep(StepTid);
-        var RIP := CurrentRIP(StepTid);
-        var Rva := VAToRva(RIP);
-        var Loc: TSourceLocation;
-
-        // Detect import thunk: FF 25 xx xx xx xx = JMP QWORD PTR [RIP+off].
-        // Delphi emits this stub for every `external` declaration.
-        // Stepping over it must use the caller's return address (like step-out),
-        // not the "next line in same file" heuristic, which would plant the BP
-        // at an unrelated function in the same unit.
-        // Read as CODE: a breakpoint or a probe on the thunk's first byte must
-        // not make it look like something else.
-        var Thunk: array[0..1] of Byte;
-        var IsImportThunk := ReadCodeExact(RIP, @Thunk[0], SizeOf(Thunk)) and
-                             (Thunk[0] = $FF) and (Thunk[1] = $25);
-
-        if not IsImportThunk and FDebugInfo.RvaToSourceLine(Rva, Loc) then begin
-          // Range-based step-over: single-step within the current function's
-          // RVA range. When a CALL leaves the function (or recurses into it),
-          // run full-speed to the return address and resume single-stepping;
-          // otherwise stop at the first source line different from this one, or
-          // in the caller when the function returns. This follows whichever
-          // branch is actually taken (so a not-taken `if X = nil then raise`
-          // can no longer let execution run free) and -- unlike the old RSP
-          // recursion guard -- works when stepping from a function's `begin`,
-          // because membership is decided by RVA range, not RSP magnitude.
-          var FuncStart: UInt64;
-          if FDebugInfo.RvaToFunctionStart(Rva, FuncStart) then begin
-            ClearStepBps;
-            FStepMode        := smOver;
-            FStepOverVA      := 0;
-            FStepFuncStart   := FuncStart;
-            FStepFromLoc     := Loc;
-            FStepHasFromLoc  := True;
-            FStepResumeVA    := 0;
-            FStepResumeSP    := 0;
-            FStepRaiseArmed  := False;
-            FStepPrevSP      := CurrentRSP(StepTid);
-            FStepSafetyCount := 0;
-            FStepMinSP       := 0;
-            SetTrapFlag(StepTid, True);
-            ReleasePendingEvent(ContStatus);
-            Exit;
-          end;
-        end;
-
-        // Import thunk or no function range found: use return address (same as
-        // step-out) -- and validate it the same way. A non-zero test is not
-        // enough: an unwind that fails on a 32-bit host returns a wide or
-        // stack-resident value, and patching an INT3 there corrupts an unrelated
-        // byte and leaves the step with nothing to stop it.
-        var RetAddr := CallerReturnAddress(StepTid);
-        if IsPlausibleReturnAddress(RetAddr) then begin
-          FStepMode   := smOver;
-          FStepOverVA := RetAddr;
-          FStepMinSP  := 0;
-          if FindBreakpointByVA(RetAddr) < 0 then begin
-            var BP := Default(TBreakpointRec);
-            BP.VA        := RetAddr;
-            BP.IsOneShot := True;
-            PlantInt3(BP);
-            FBreakpoints.Add(BP);
-          end;
-          ReleasePendingEvent(ContStatus);
-          Exit;
-        end;
-
-        // Last resort: single-step
-        FStepMode  := smInto;
-        FStepMinSP := 0;
-        SetTrapFlag(StepTid, True);
-        ReleasePendingEvent(ContStatus);
-      end;
-      ckStepInstruction:
-        // Already decided (and already refused, if it had to be) on the
-        // requesting thread -- see TInstrStepPlan. Nothing here may decide
-        // anything: the resume has to happen on THIS thread, and the refusal
-        // had to happen on the other one.
-        if FIsStopped then
-          DoStepInstruction(Cmd);
-      ckStepOut: begin
-        // Find the caller's resume RIP via StackWalk64 (uses .pdata unwind
-        // info), then plant a one-shot INT3 there. Reading [RSP] directly
-        // only works at function entry, before the prologue moves RSP.
-        if not FIsStopped then
-          Continue;
-        // Step the DAP-selected thread (0 = the currently-stopped one) and freeze
-        // the rest so only it advances.
-        var StepTid := Cmd.ThreadId;
-        if StepTid = 0 then
-          StepTid := FStoppedTid;
-        // Consumed, not overwritten -- see ckStepInto.
-        var ContStatus := FPendingContinueStatus;
-        FIsStopped             := False;
-        FPendingContinueStatus := DBG_CONTINUE;
-        FLastStepNote          := '';
-        UnpatchBpAtRip(StepTid, ContStatus);
-        FreezeThreadsForStep(StepTid);
-        var RetAddr := CallerReturnAddress(StepTid);
-        // Without unwind info StackWalk64 falls back to the AMD64 leaf convention
-        // and returns whatever [RSP] happened to hold -- an uninitialised local
-        // just past a Delphi prologue. Planting an INT3 on that would overwrite a
-        // byte of unrelated data, so only an address inside executable code of a
-        // known module is accepted as a caller.
-        if IsPlausibleReturnAddress(RetAddr) then begin
-          FStepMode   := smOut;
-          FStepOverVA := RetAddr;
-          FStepMinSP  := 0;
-          if FindBreakpointByVA(RetAddr) < 0 then begin
-            var BP := Default(TBreakpointRec);
-            BP.VA         := RetAddr;
-            BP.OrigByte   := 0;
-            BP.SourceFile := '';
-            BP.SourceLine := 0;
-            BP.IsOneShot  := True;
-            BP.IsPlanted  := False;
-            PlantInt3(BP);
-            FBreakpoints.Add(BP);
-          end;
-          ReleasePendingEvent(ContStatus);
-          Exit;
-        end;
-        // Fallback: single-step out of the frame. Better than nothing when unwind
-        // info is missing (e.g. JITted or hand-written code), but it must not
-        // masquerade as a completed step-out: seed the from-location (else the
-        // very first trap already satisfies the new-line test a few bytes into the
-        // SAME function) and require the stop to reach a strictly higher RSP,
-        // i.e. the frame really was left.
-        FStepMode        := smInto;
-        FStepSafetyCount := 0;
-        FStepMinSP       := CurrentRSP(StepTid);
-        var FromRva      := VAToRva(CurrentRIP(StepTid));
-        FStepHasFromLoc  := FDebugInfo.RvaToSourceLine(FromRva, FStepFromLoc);
-        SetTrapFlag(StepTid, True);
-        ReleasePendingEvent(ContStatus);
-      end;
-      ckPause:
-        if (FProcess <> 0) and not FIsStopped then begin
-          FPauseRequested := True;
-          // A pause gives up the step's isolation: the break-in has to run, and
-          // whatever the stepped thread is waiting for has to be allowed to
-          // happen. DebugBreakProcess raises the break on a thread it creates
-          // inside the target, which HandleCreateThread must not suspend either.
-          if FStepFreezeActive then
-            DapLog('ckPause: releasing the step isolation for the break-in');
-          ResumeStepFrozenThreads('pause requested');
-          // The same for a hold: the break-in runs, and an owner whose one
-          // instruction waits on a held thread is released by it.
-          ReleaseRearmHold('pause requested');
-          DebugBreakProcess(FProcess);
-          DapLog('ckPause: DebugBreakProcess called');
-        end;
-    end;
+    if not ExecuteCommand(Cmd) then
+      Exit;
   until False;
 end;
 
@@ -9156,11 +9440,16 @@ begin
     // thunk of an `external` declaration the line of that declaration, and the
     // step stopped there. Stepped through, the next landing is the routine it
     // jumps to: its first statement when it has source, else the sourceless
-    // pivot below.
-    if HasCurLoc and IsJumpThroughMemoryAt(ExcAddr) then begin
+    // pivot below. One without a line (a module's symbols are on their way, or
+    // it has none) is no landing either, and the routine may have source.
+    if IsJumpThroughMemoryAt(ExcAddr) then begin
       KeepSingleStepping(Ev.dwThreadId, ExcAddr);
       Exit;
     end;
+    // No line YET is not "no line": the pivot below would step over a routine
+    // that has source.
+    if (not HasCurLoc) and LandingWaitsForSymbols(Ev, ExcAddr) then
+      Exit;
     var AtNewLine := HasCurLoc and
       (not FStepHasFromLoc or
        not SameText(CurLoc.SourceFile, FStepFromLoc.SourceFile) or
@@ -9564,10 +9853,7 @@ begin
             ContinueEvent(Ev.dwProcessId, Ev.dwThreadId, DBG_CONTINUE);
             Exit;
           end;
-          if StepIntoReturnLanding(BpVA, Ev.dwThreadId) then
-            Exit;
-          FStepOverVA := 0;
-          ReportStopped(srStep, BpVA);
+          LandOnStepTarget(BpVA, Ev.dwThreadId);
           Exit;
         end;
         if FStopAtEntry then begin
@@ -9644,12 +9930,9 @@ begin
         end else if ExcStepLanded then begin
           EndExceptionStep;
           ReportStopped(srStep, BpVA);
-        end else if StepTargetLanded then begin
-          if StepIntoReturnLanding(BpVA, Ev.dwThreadId) then
-            Exit;
-          FStepOverVA := 0;
-          ReportStopped(srStep, BpVA);
-        end else begin
+        end else if StepTargetLanded then
+          LandOnStepTarget(BpVA, Ev.dwThreadId)
+        else begin
           // A user breakpoint interrupted an in-flight step-over (e.g. a BP
           // inside a stepped-over callee): drop the transient resume BP so it
           // never leaks into later execution.
@@ -10218,10 +10501,15 @@ begin
   if FModuleEventsSeenInCall.Count > 0 then
     DeliverModuleEventsSeenInCalls;
   ProcessCommandQueue;
+  CheckSymbolWait;
 
   if not WaitForDebugEvent(Ev, 10) then begin
     // A running console debuggee blocks in WriteFile once its pipe is full.
     DrainDebuggeeStdio;
+    // Nothing runs while a step waits for symbols: nobody can be blocked on a
+    // thread the step froze, and no owner of a re-arm is late.
+    if FSymbolWait.Active then
+      Exit;
     CheckStepIsolation;
     CheckRearmHoldWatchdog;
     Exit;
@@ -12675,6 +12963,8 @@ end;
 procedure TWinDebugger.Terminate;
 begin
   if FProcess = 0 then Exit;
+  // The event a waiting step holds is let go below as that of a stop.
+  EndSymbolWait('the session ends');
   // A sampler still listening takes no sample from here on: nothing it
   // suspended may be raising an exception while the detach drains events.
   if FSamplingListener <> nil then begin

@@ -199,6 +199,7 @@ type
     FInitialBindabilityChecked: Boolean;
     FOnDataBpRemoved:           TSessionDataBpRemovedEvent;
     FOnSymbolsArrived:          TNotifyEvent;
+    FOnSymbolWaitChanged:       TNotifyEvent;
 
     function  Readers: TDelphiValueReader;
     procedure SetMaxStringLength(Value: Integer);
@@ -472,6 +473,11 @@ type
     // Registers everything the symbol prefetcher finished, and reposts
     // breakpoints once if anything arrived. No-op unless stopped.
     procedure PublishPrefetchedSymbols;
+    // The part of it that serves a step waiting for symbols: registers what the
+    // prefetcher finished once the module the step stands in is among it. True
+    // when something was registered.
+    function  PublishForAWaitingStep: Boolean;
+    procedure HandleSymbolWaitChanged;
     // Guarded exception-filter/rule passthrough. No-op when FiltersSet=False and
     // Rules is empty, so a default config reproduces today's behaviour exactly.
     procedure ApplyExceptionConfig(FiltersSet: Boolean; Filters: TExceptionFilters;
@@ -877,6 +883,17 @@ type
     // frame-scoped watchpoints must subscribe.
     property OnDataBreakpointRemoved: TSessionDataBpRemovedEvent
       read FOnDataBpRemoved write FOnDataBpRemoved;
+    /// <summary>The step in flight stands in a module whose symbols are still
+    /// being read, and waits for them with the whole program held. The session's
+    /// state stays <c>dsRunning</c>: no stop has been reported. <c>Pause</c>
+    /// ends the wait and stops there.</summary>
+    /// <returns>Which module, and for how long; <c>Waiting</c> is False when no
+    /// step waits.</returns>
+    function  SymbolWait: TSymbolWaitState;
+    /// <summary>Fired when <c>SymbolWait</c> begins and when it ends, on the
+    /// thread that pumps. For a front end that says what the step is waiting
+    /// for.</summary>
+    property OnSymbolWaitChanged: TNotifyEvent read FOnSymbolWaitChanged write FOnSymbolWaitChanged;
     // Fired from Pump, on the dispatch thread, when the background prefetcher has
     // just registered a module's symbol providers WHILE THE TARGET IS STOPPED.
     // Anything the client already rendered from the old provider set (a stack with
@@ -1222,6 +1239,10 @@ begin
   var Placement: IBreakpointPlacement;
   if Supports(FDebugger, IBreakpointPlacement, Placement) then
     Placement.SetSourcePlantAdvice(HandleJudgePlant, HandlePlantCopies, HandleModuleRelocated);
+  // A step that lands in a module whose symbols are on their way waits for them.
+  var Waiting: ISymbolWaitTarget;
+  if Supports(FDebugger, ISymbolWaitTarget, Waiting) then
+    Waiting.SetSymbolWaitAdvice(FLoader.LineSymbolsPendingFor, HandleSymbolWaitChanged);
   FLoader.Debugger := FDebugger;  // now available for DLL RVA-shift math
   Result := True;
 end;
@@ -1436,12 +1457,14 @@ begin
   // CheckSynchronize but is never drained by the MCP loop, so modules would parse
   // forever and never register under MCP while every DAP test passed.
   //
-  // Only while STOPPED. Registering providers leads to reposting breakpoint
+  // Only while the program is HELD by a debug event: a reported stop, or a step
+  // that waits for the symbols of the module it landed in (the engine keeps the
+  // event of the landing). Registering providers leads to reposting breakpoint
   // specs, and reposting rewrites planted INT3s. Doing that from the pump while
   // the debuggee is genuinely executing opens an unplant/replant window the
   // target can run straight through -- an intermittently missed breakpoint,
   // which is a correctness regression far worse than a late frame name. Results
-  // simply queue until the next stop, which is exactly when they are needed.
+  // simply queue until then, which is exactly when they are needed.
   PublishPrefetchedSymbols;
   FDebugger.ProcessOneEvent;
   PublishPrefetchedSymbols;
@@ -1757,11 +1780,43 @@ begin
     FCodeAnalysis.ForgetModule(Module.Base);
 end;
 
+function TDebugSession.SymbolWait: TSymbolWaitState;
+begin
+  Result := Default(TSymbolWaitState);
+  var Waiting: ISymbolWaitTarget;
+  if Supports(FDebugger, ISymbolWaitTarget, Waiting) then
+    Result := Waiting.SymbolWait;
+end;
+
+procedure TDebugSession.HandleSymbolWaitChanged;
+begin
+  if Assigned(FOnSymbolWaitChanged) then
+    FOnSymbolWaitChanged(Self);
+end;
+
+function TDebugSession.PublishForAWaitingStep: Boolean;
+begin
+  var Wait := SymbolWait;
+  if not Wait.Waiting then
+    Exit(False);
+  // The prefetcher is off: read here, as a stop in the module would.
+  if FLoader.LoadIfUnread(Wait.VA) then
+    Exit(True);
+  // The step waits for ONE module. What the prefetcher finishes meanwhile stays
+  // queued, so the breakpoints are posted again once and not once per module.
+  if not FLoader.PrefetchFinishedFor(Wait.VA) then
+    Exit(False);
+  Result := FLoader.DrainPrefetch;
+end;
+
 procedure TDebugSession.PublishPrefetchedSymbols;
 begin
-  if FState <> dsStopped then
-    Exit;
-  if not FLoader.DrainPrefetch then
+  var Published := False;
+  if FState = dsStopped then
+    Published := FLoader.DrainPrefetch
+  else if FState = dsRunning then
+    Published := PublishForAWaitingStep;
+  if not Published then
     Exit;
   // ONE repost for the whole drain, not one per module: a drain can publish a
   // dozen modules at once and each repost rewrites every spec.
@@ -1770,7 +1825,8 @@ begin
   var RepostMs := GetTickCount64 - RepostStart;
   if (RepostMs >= 200) and Assigned(FLoader.OnLog) then
     FLoader.OnLog(Format('Repost after a prefetch drain took %d ms', [RepostMs]));
-  if Assigned(FOnSymbolsArrived) then
+  // Nobody shows a stack while a step is in flight.
+  if (FState = dsStopped) and Assigned(FOnSymbolsArrived) then
     FOnSymbolsArrived(Self);
 end;
 

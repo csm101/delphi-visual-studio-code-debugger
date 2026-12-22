@@ -33,6 +33,12 @@ function EvalResultToJson(const R: TSessionEvalResult): TJSONObject;
 function ExceptionToJson(const E: TSessionExceptionInfo): TJSONObject;
 function SnapshotToJson(const S: TCompactSnapshot): TJSONObject;
 function ModuleListToJson(const Modules: TArray<TSessionModule>): TJSONArray;
+/// <summary>Adds <c>waitingForSymbols</c> (module, address, elapsedMs, text) to
+/// an answer while the step in flight waits for the symbols of the module it
+/// landed in; nothing otherwise.</summary>
+/// <param name="Session">The session the answer is about.</param>
+/// <param name="Target">The answer.</param>
+procedure AddSymbolWait(Session: TDebugSession; Target: TJSONObject);
 function ModuleSourcesToJson(const Groups: TArray<TSessionModuleSources>): TJSONArray;
 function StringListToJson(const Items: TArray<string>): TJSONArray;
 function DataBreakpointToJson(const Bp: TSessionDataBreakpoint; const OwnId: string): TJSONObject;
@@ -161,10 +167,25 @@ begin
   Result.AddPair('line', TJSONNumber.Create(Line));
 end;
 
+procedure AddSymbolWait(Session: TDebugSession; Target: TJSONObject);
+begin
+  var Wait := Session.SymbolWait;
+  if not Wait.Waiting then
+    Exit;
+  var Item := TJSONObject.Create;
+  Item.AddPair('module', Wait.ModuleName);
+  Item.AddPair('address', '0x' + IntToHex(Wait.VA, 1));
+  Item.AddPair('elapsedMs', TJSONNumber.Create(Int64(Wait.ElapsedMs)));
+  Item.AddPair('text', Format('The step has entered %s, whose symbols are still being read. It goes on by ' +
+    'itself when they are there: wait_until_stopped. pause_execution stops it where it is.', [Wait.ModuleName]));
+  Target.AddPair('waitingForSymbols', Item);
+end;
+
 function StatusToJson(Session: TDebugSession): TJSONObject;
 begin
   Result := TJSONObject.Create;
   Result.AddPair('state', StateName(Session.State));
+  AddSymbolWait(Session, Result);
   Result.AddPair('hasExited', TJSONBool.Create(Session.HasExited));
   if Session.State = dsStopped then begin
     var Fn, Src: string; var Ln: Integer;

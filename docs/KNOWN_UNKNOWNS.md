@@ -2145,22 +2145,19 @@ the type of the value"). None of these shows a wrong value for a record.
   pointers show as numbers; a `Variant` local expands to fields that mean
   nothing.
 
-## A step into a module whose symbols are still being parsed steps over it — OPEN
+## A step into an interface call steps over it — OPEN
 
-Found 2026-12-22, from one failure of
-`StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee` under 8
-workers. A race in the engine, not test timing. The step asks the registered
-readers whether the callee has source. While the symbol prefetcher is still
-parsing that module, or has finished and not published yet (it publishes only at
-a stop), the answer is no: the callee is taken for sourceless code and the step
-lands after the call. Holding the worker back three seconds for that one DLL
-reproduces the failure in all four variants, same text. A user can meet it on
-the first step into a package that has just been loaded; the next one enters it.
-
-Not fixed: the step would have to hold the process at the callee's first
-instruction until the module is published, without blocking the pump, and the
-prefetcher's design forbids both waiting for the worker and publishing outside a
-stop (`DAP_DEBUGGER_ARCHITECTURE.md`, "Symbol prefetcher").
+Seen 2026-12-22 while testing steps into modules whose symbols are still being
+read (`StepInto_ThroughAnInterface_LandsAsWithTheSymbolsRead`), and independent
+of that: with everything read, on both bitnesses, a step into
+`Worker.AddThroughInterface(2)` lands on the next line. The call goes through
+the adjustor stub of the interface method table (it corrects `Self` and jumps to
+the method). The stub has no line, so `JudgeSingleStepLanding` takes it for
+sourceless code and runs to the return address. An import thunk
+(`jmp [memory]`) is stepped through; a stub of this kind would have to be
+recognised the same way, on x64 (an adjustment of `rcx` and a `jmp rel32`) and
+for each x86 calling convention (`Self` in `eax` or on the stack).
+`TDelphiRtti.ObjectFromInterfaceThunk` decodes them already for another purpose.
 
 ## Profiler and code coverage — what the plan still assumes
 

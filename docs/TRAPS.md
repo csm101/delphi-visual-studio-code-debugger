@@ -429,6 +429,14 @@ absurdly.
   `%TEMP%\dap_adapter.log`, interleaved and rotating each other out. Set
   `DAP_LOG_PATH` per process -- the test client does it automatically when the
   runner has `DAP_LOG=1`, and names the file in its timeout messages.
+- **A test about a module the prefetcher is still reading must not have a source
+  breakpoint set while the module loads.** `TDebugSession` alone, and the MCP
+  server, take any module with a `.map`, `.rsm` or `.dcp` for the possible owner
+  of any breakpoint (`TModuleSymbols.ContainsSourceFile`) and read it in-line in
+  its load event, so the worker never sees it and the hold in the test does
+  nothing. The adapter knows the sources (`TDllModule`). In-process, give the
+  loader a `ModuleClass` that answers exactly (`PendingStepTests.pas`); through
+  MCP, remove the breakpoints and step over the load.
 - **When symbol behaviour looks timing-dependent, try `SYMBOL_PREFETCH=0`
   first.** It disables the background prefetcher (on by default), which is the
   one thing in the loader that parses off the dispatch thread. If the symptom

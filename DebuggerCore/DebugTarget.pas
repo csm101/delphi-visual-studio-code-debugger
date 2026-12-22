@@ -523,6 +523,47 @@ type
     function SourceBreakpointAddresses(const SourceFile: string; Line: Integer): TArray<UInt64>;
   end;
 
+  /// <summary>Asks whether line information is on its way for the module that
+  /// holds an address: being read, or read and not published yet.</summary>
+  /// <param name="VA">A code address of the program.</param>
+  /// <param name="ModuleName">The module's display name.</param>
+  /// <returns>False when nothing is coming: what the readers say now is all
+  /// there is to know.</returns>
+  TOnLineSymbolsPending = function(VA: UInt64; out ModuleName: string): Boolean of object;
+
+  /// <summary>Told when a step begins or stops waiting for symbols.</summary>
+  TOnSymbolWaitChanged = procedure of object;
+
+  /// <summary>A step that waits for the line information of the module it
+  /// landed in. Default(TSymbolWaitState): no step waits.</summary>
+  TSymbolWaitState = record
+    Waiting:    Boolean;
+    /// <summary>Where the step stands.</summary>
+    VA:         UInt64;
+    ModuleName: string;
+    ElapsedMs:  UInt64;
+  end;
+
+  /// <summary>Steps that land in a module whose symbols are not there yet
+  /// (docs/DAP_DEBUGGER_ARCHITECTURE.md, "A step into a module whose symbols are
+  /// on their way"). The engine keeps the debug event of the landing, so the
+  /// whole program stands still, and puts the question again on every turn of
+  /// its loop; when nothing is coming any more the landing is judged as if it
+  /// had just happened. An interface of its own because <c>IDebugTarget</c> has
+  /// a second implementer in the tests; obtained with <c>Supports</c>.</summary>
+  ISymbolWaitTarget = interface
+    ['{C9F2A1B0-4D3E-44F8-8A22-9F5D8E0C7320}']
+    /// <summary>Installs the question. Without it no step waits.</summary>
+    /// <param name="Pending">Runs on the engine's thread, and only when a step
+    /// has met code without a line; it must not wait and must not
+    /// parse.</param>
+    /// <param name="Changed">Called when a wait begins and when it ends, with
+    /// <c>SymbolWait</c> already saying so; may be nil.</param>
+    procedure SetSymbolWaitAdvice(const Pending: TOnLineSymbolsPending; const Changed: TOnSymbolWaitChanged);
+    /// <summary>The wait in progress, if any.</summary>
+    function SymbolWait: TSymbolWaitState;
+  end;
+
   /// <summary>What the break that ends an attach does. Windows raises a
   /// breakpoint on a thread of its own inside the target once every thread and
   /// module of the process has been reported; the engine consumes it and lets

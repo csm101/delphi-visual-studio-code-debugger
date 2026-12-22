@@ -1264,13 +1264,30 @@ Rules, each of which is load-bearing:
   in the BPL fixture, invisible in isolation and invisible in the mono fixture.
   A bound is not sufficient, because publication, breakpoint reposting and
   further module loads all run on the same thread and compound. Do not put a
-  wait back.
-- **Publish only while stopped** (`TDebugSession.PublishPrefetchedSymbols`,
-  called from `Pump` on both sides of `ProcessOneEvent`). Registering providers
-  leads to re-posting breakpoint specs, and re-posting rewrites planted INT3s.
-  Doing that while the debuggee is actually executing opens an unplant/replant
-  window it can run straight through — an intermittently missed breakpoint.
-  Results simply queue until the next stop.
+  wait back. What this protects is the DISPATCH THREAD. A step that needs an
+  answer waits without blocking it ("Stepping", "A step into a module whose
+  symbols are on their way"): the program is held, the pump turns.
+- **Publish only while the program is held by a debug event**
+  (`TDebugSession.PublishPrefetchedSymbols`, called from `Pump` on both sides
+  of `ProcessOneEvent`): at a reported stop, or while a step waits for the
+  symbols of the module it landed in, once THAT module's outcome is there.
+  Registering providers leads to re-posting breakpoint specs, and re-posting
+  rewrites planted INT3s. Doing that while the debuggee is actually executing
+  opens an unplant/replant window it can run straight through — an
+  intermittently missed breakpoint. With a debug event outstanding the kernel
+  lets no thread of the program run, so the window does not exist, reported
+  stop or not. Results otherwise queue until the next stop.
+- **Every popped request gets an outcome**, whatever happens to its parse: a
+  failure, a cancellation or the death of the worker gives an empty one. A claim
+  without an outcome would leave the module unread for the session, and a step
+  that waits for it would wait forever. `ClaimBringsLinesTo` releases a claim
+  that no request stands behind.
+- **A shutdown cancels the parse in progress.** Terminate and detach join the
+  worker, and the TD32 of a large binary takes seconds (5.4 s for a 591 MB
+  executable, 3.4 s for a 172 MB one). `TTD32FileReader.CancelRequested` is
+  asked for each module of the directory and every 4096 records; the worker also
+  asks between formats. What cannot be interrupted is one sort of the line
+  tables (0.9 s on the 591 MB file) and one read of a `.rsm`.
 - **One repost per drain, not per module.** A drain can publish a dozen modules
   at once; reposting every spec a dozen times is pure churn on the very thread
   this feature exists to unload.
@@ -4713,6 +4730,17 @@ Three modes plus a none state:
   BreakpointSampleLib.dll with line info; stepped onto each line and from a
   breakpoint on it).
 
+  A thunk without a line (its module's symbols are not there yet, or it has
+  none) is stepped through like one with a line: it used to pivot, and a call
+  from a package without line info into one that has it was stepped over.
+
+  **"No line" is not taken for an answer while the line may be on its way**: see
+  "A step into a module whose symbols are on their way" below.
+
+  **An interface call is stepped over.** It goes through an adjustor stub that
+  has no line of its own, which pivots like any sourceless code
+  (`KNOWN_UNKNOWNS.md`, "A step into an interface call steps over it").
+
   **Entry-preamble skip.** A callee's ENTRY address already maps to a source
   line, so the "new source line" test is satisfied by the callee's very first
   instruction — before its prologue has established the frame and before the
@@ -4756,6 +4784,85 @@ Three modes plus a none state:
   the frame really was left. Without both, the first trap satisfied the
   new-line test a few bytes into the same function and a failed step-out
   reported success.
+
+### A step into a module whose symbols are on their way
+
+A step is decided by asking whether an address has a source line. While the
+background prefetcher is still reading the module (or has finished and not
+published), nothing registered knows the line, and "not yet" was read as "no":
+a step into the first routine of a package just loaded stepped over it.
+
+**The step is parked.** When a landing has no line and the module it is in has
+lines on their way, the engine keeps the debug event of the landing
+(`FSymbolWait`, `BeginSymbolWait`) instead of continuing it. For the program
+that is an ordinary stop: the kernel lets none of its threads run, so nothing
+can pass a breakpoint, deadlock or change. For the engine it is an ordinary turn
+of the loop: `ProcessCommandsAndOneEvent` takes commands and
+`WaitForDebugEvent` times out after 10 ms. The session's state stays `running`,
+since no stop was reported. Each turn (`CheckSymbolWait`) asks again; when
+nothing is on its way any more, the session has published what there was, and
+the landing is judged from the start, as if it had just been read. A failed or
+cancelled load ends the wait like a successful one, and the address is then
+sourceless code.
+
+**Who is asked.** The engine knows nothing of modules' symbol files: the session
+gives it `TModuleSymbolLoader.LineSymbolsPendingFor` (`ISymbolWaitTarget
+.SetSymbolWaitAdvice`, `DebugTarget.pas`). True only when
+
+- the address is in a module claimed by the prefetcher, or in one whose `.map`
+  is still being indexed in the background, or in one nobody has read (the
+  prefetcher is off: `LoadIfUnread` then reads it on the spot), AND
+- a source of LINES exists for it: TD32 in the binary (`Td32DataPresent`: the
+  headers and the trailer, nothing mapped), a usable `.tds`, a `.map`, JCL data.
+  A `.rsm` and a `.dcp` hold no lines. Answered once per module.
+
+A module the OS owns is never claimed, and one without debug information fails
+the second condition: neither waits, whatever the worker is doing. An address
+that has a line is never asked about, so a step that meets no such module pays
+nothing. A request still in the queue moves to its head (`Prioritize`).
+
+**Where it applies.** Every place that ends or directs a source-level step:
+
+| place | what is parked |
+|---|---|
+| step into, a landing without a line (a call, an import thunk's target, a virtual method, a `ret`), also from the re-arm of a breakpoint on the line | the single-step landing (`LandingWaitsForSymbols`) |
+| step over / out returning into such a module, and the return from sourceless code of a step into | the landing (`LandOnStepTarget` → `StepTargetWaitsForSymbols`): the address was right before too, but it was reported without a line, and a step into could not tell "still on the from-line" |
+| step into / over asked for at a stop inside such a module | the command (`CommandWaitsForSymbols`): it needs the line it starts from and the routine's line range |
+| step at an exception stop | nothing: it is REFUSED, naming the module, when a frame that may hold the handler is in one (`DescribeUserCodeAt`). The stop is reported already, and the user can step again |
+| instruction steps | nothing: they need no line |
+
+A step into the call that LOADS a module does not wait: `LoadLibrary` is the
+system's code, the step runs to the return address, and the module's
+initialization runs free, as with its symbols read.
+
+**During the wait**
+
+- *Pause* reports a stop (`srPause`) where the step stands, at once: there is no
+  thread to break in with, and none is needed.
+- *Terminate, disconnect, detach* go through `Terminate` / `Detach` as at a
+  stop, and cancel the parse in progress.
+- *Breakpoints* are planted and removed as at a stop. Continue and further steps
+  are dropped, as during any step.
+- *Other debug events* cannot arrive: Windows delivers the next one after the
+  event held is continued. They are handled then, in order.
+- *Step isolation* keeps the other threads suspended; its deadlock check is
+  skipped (nothing runs, so nothing is stuck) and its clock starts again at the
+  end. The same for the watchdog of `holdThreadsAtBreakpoints`.
+- The front ends are told (`TDebugSession.OnSymbolWaitChanged`, `SymbolWait`):
+  the adapter puts "the step waits for the symbols of X (Pause stops here)" in
+  its progress title, the MCP server adds `waitingForSymbols` to the status and
+  to the snapshot a timed-out `step_into` answers with.
+
+**No upper limit.** Every request gets an outcome, so the wait ends when the
+worker does; the module is at the head of the queue, so it waits for at most the
+one being parsed and its own (each at most some seconds, see "Symbol
+prefetcher"). A limit would bring the defect back for exactly the packages large
+enough to reach it, and Pause is always there.
+
+Tests: `PendingStepTests.pas`, `TEST_CATALOG.md` section BB.
+`TSymbolPrefetcher.HookForTests` holds the worker; `TWinDebugger
+.SymbolWaitOffForTests` is the negative control. Neither is assigned by a
+shipped program.
 
 ### Stepping at an exception stop
 

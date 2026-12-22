@@ -90,6 +90,10 @@ const
   SST_NAMES          = $130;
 
 type
+  /// <summary>Raised out of a load that <c>TTD32FileReader.CancelRequested</c>
+  /// ended.</summary>
+  ETD32LoadCancelled = class(Exception);
+
   TTD32DirectoryEntry = record
     SubType:  Word;
     ModIndex: Word;
@@ -385,6 +389,7 @@ type
     // so by default GetLocalsForFunction is a no-op. Enable when RSM is
     // unavailable for the target.
     FExposeLocals:  Boolean;
+    FCancelRequested: TFunc<Boolean>;
 
     // Type table built from SST_TYPES / SST_GLOBAL_TYPES.
     FTypes:           TArray<TTD32TypeRecord>; // indexed by record index
@@ -526,6 +531,7 @@ type
     function  FindLineRow(Rva: UInt64): Integer;
     function  LineRowModules: TArray<Integer>;
     procedure NotePhase(const Name: string; var Clock: TStopwatch);
+    procedure RaiseIfCancelled;
     class function LineKey(FileId, Line: Integer): UInt64; static;
     function  InternSourceFile(const BaseName: string): Integer;
     function  SourceFileName(FileId: Integer): string;
@@ -601,6 +607,12 @@ type
                   out Locals: TArray<TLocalSymbol>): Boolean;
     function    AllProcedureNames: TArray<string>;
     property    ExposeLocals: Boolean read FExposeLocals write FExposeLocals;
+    /// <summary>Asked again and again while a file is parsed; True ends the
+    /// load with ETD32LoadCancelled and leaves the reader unloaded. Nil (the
+    /// default): the load cannot be cancelled. A 590 MB executable parses for
+    /// 5.4 s, and whoever ends a session joins the thread that is doing
+    /// it.</summary>
+    property    CancelRequested: TFunc<Boolean> read FCancelRequested write FCancelRequested;
 
     // IClassMemberProvider -- backed by FTypes / FNameToTypeIdx.
     function    GetClassMembers(const TypeName: string;
@@ -744,12 +756,21 @@ type
     function    IsNestedTypeName(const TypeName: string): Boolean;
   end;
 
+/// <summary>Whether a binary carries CodeView information a
+/// <c>TTD32FileReader</c> would load: in a <c>.debug</c> section or appended
+/// past its image. Reads a few hundred bytes; nothing is parsed.</summary>
+/// <param name="BinaryPath">An executable, a DLL or a package.</param>
+/// <returns>False also when the file cannot be read.</returns>
+function Td32DataPresent(const BinaryPath: string): Boolean;
+
 implementation
 
 uses
   System.Math, System.StrUtils, System.Generics.Defaults;
 
 const
+  // Type records read between two looks at CancelRequested.
+  CANCEL_CHECK_RECORDS = 4096;
   // Field-list leaves of a method: overloaded or not.
   LF_METHOD    = $0408;
   LF_ONEMETHOD = $040B;
@@ -1139,6 +1160,78 @@ begin
   Result := (Value = TD32_SIGNATURE) or (Value = TD32_SIGNATURE_BCB);
 end;
 
+function Td32DataPresent(const BinaryPath: string): Boolean;
+// The header and the section table of the file, then the two places a signature
+// can be: the same anchors FindDebugSection, FindTD32Header and
+// FindAppendedDebugBlob use, without mapping the file.
+const
+  HEAD_SCAN = 260;
+var
+  Image: TFileStream;
+
+  function ReadAt(Offset: Int64; Buffer: PByte; Count: Integer): Boolean;
+  begin
+    if (Offset < 0) or (Offset + Count > Image.Size) then
+      Exit(False);
+    Image.Position := Offset;
+    Result := Image.Read(Buffer^, Count) = Count;
+  end;
+
+  function SignatureAt(Offset: Int64): Boolean;
+  begin
+    var Value: Cardinal := 0;
+    Result := ReadAt(Offset, @Value, SizeOf(Value)) and IsTD32Signature(Value);
+  end;
+
+  function SignatureInTheHead(Offset, Size: Int64): Boolean;
+  begin
+    var Head: array[0..HEAD_SCAN - 1] of Byte;
+    var Count := Integer(Min(Int64(HEAD_SCAN), Size));
+    if (Count < SizeOf(Cardinal)) or not ReadAt(Offset, @Head[0], Count) then
+      Exit(False);
+    for var I := 0 to Count - SizeOf(Cardinal) do
+      if IsTD32Signature(PCardinal(@Head[I])^) then
+        Exit(True);
+    Result := False;
+  end;
+
+  function DebugSectionHoldsIt: Boolean;
+  begin
+    Result := False;
+    var PeOffset: Cardinal := 0;
+    var FileHeader: array[0..23] of Byte;
+    if not ReadAt($3C, @PeOffset, SizeOf(PeOffset)) or not ReadAt(PeOffset, @FileHeader[0], SizeOf(FileHeader)) then
+      Exit;
+    if PCardinal(@FileHeader[0])^ <> $4550 then   // 'PE'#0#0
+      Exit;
+    var SectionTable := Int64(PeOffset) + SizeOf(FileHeader) + PWord(@FileHeader[20])^;
+    for var I := 0 to PWord(@FileHeader[6])^ - 1 do begin
+      var Section: array[0..39] of Byte;
+      if not ReadAt(SectionTable + I * SizeOf(Section), @Section[0], SizeOf(Section)) then
+        Exit;
+      if PUInt64(@Section[0])^ <> $67756265642E then   // '.debug'#0#0
+        Continue;
+      var RawSize: Int64 := PCardinal(@Section[16])^;
+      var RawOffset: Int64 := PCardinal(@Section[20])^;
+      Exit(SignatureAt(RawOffset + RawSize - 8) or SignatureInTheHead(RawOffset, RawSize));
+    end;
+  end;
+
+begin
+  Result := False;
+  try
+    Image := TFileStream.Create(BinaryPath, fmOpenRead or fmShareDenyNone);
+  except
+    on EFOpenError do
+      Exit;
+  end;
+  try
+    Result := DebugSectionHoldsIt or SignatureAt(Image.Size - 8);
+  finally
+    Image.Free;
+  end;
+end;
+
 function TTD32FileReader.FindDebugSection: Boolean;
 begin
   Result := False;
@@ -1491,9 +1584,16 @@ begin
   end;
 end;
 
+procedure TTD32FileReader.RaiseIfCancelled;
+begin
+  if Assigned(FCancelRequested) and FCancelRequested() then
+    raise ETD32LoadCancelled.Create('the load of ' + FExePath + ' was cancelled');
+end;
+
 procedure TTD32FileReader.ParseAllSourceModules;
 begin
   for var I := 0 to Integer(FDirCount) - 1 do begin
+    RaiseIfCancelled;
     var E: TTD32DirectoryEntry;
     if not ReadDirectoryEntry(I, E) then Continue;
     if E.SubType = SST_SOURCE_MODULE then
@@ -2581,6 +2681,7 @@ end;
 procedure TTD32FileReader.ParseAllAlignSymbols;
 begin
   for var I := 0 to Integer(FDirCount) - 1 do begin
+    RaiseIfCancelled;
     var E: TTD32DirectoryEntry;
     if not ReadDirectoryEntry(I, E) then Continue;
     case E.SubType of
@@ -2681,6 +2782,7 @@ begin
   NotePhase('import table', Clock);
   SortAndIndexProcs;
   NotePhase('sort procs', Clock);
+  RaiseIfCancelled;
   RebuildSortedRvas;
   NotePhase('freeze line tables', Clock);
   FLoaded := True;
@@ -4064,6 +4166,8 @@ var
   Len: Integer;
 begin
   for var I := 0 to High(FTypes) do begin
+    if I mod CANCEL_CHECK_RECORDS = 0 then
+      RaiseIfCancelled;
     if FTypes[I].Kind in [tkClass, tkStructure, tkEnum] then
       if FTypes[I].FieldListId >= $1000 then
         if GetTypeRecordPayload(FTypes[I].FieldListId, P, Len) then
@@ -4556,6 +4660,8 @@ begin
   var IndexOffset := Length(FTypes);
   SetLength(FTypes, IndexOffset + Integer(NumRecs));
   for var I := 0 to Integer(NumRecs) - 1 do begin
+    if I mod CANCEL_CHECK_RECORDS = 0 then
+      RaiseIfCancelled;
     var OffWithinSection := PCardinal(OffTbl + I * 4)^;
     if OffWithinSection + 4 > Entry.Size then Continue;
     var Rec := Base + OffWithinSection;

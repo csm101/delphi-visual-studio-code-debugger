@@ -366,6 +366,7 @@ end;
 function TMcpServer.SnapshotJson: TJSONObject;
 begin
   Result := McpJson.SnapshotToJson(FSession.Snapshot);
+  McpJson.AddSymbolWait(FSession, Result);
   var Collection := McpProfilerTools.CollectionToJson(FSession);
   if Collection <> nil then
     Result.AddPair('profile', Collection);
@@ -847,6 +848,7 @@ begin
   if FSession.State = dsStopped then
     Stop := McpJson.SnapshotToJson(FSession.Snapshot);
   var Reply := McpProfilerTools.RunStateToJson(FSession, Stop);
+  McpJson.AddSymbolWait(FSession, Reply);
   if FWait.Extra <> nil then begin
     for var Pair in FWait.Extra do
       Reply.AddPair(Pair.JsonString.Value, Pair.JsonValue.Clone as TJSONValue);

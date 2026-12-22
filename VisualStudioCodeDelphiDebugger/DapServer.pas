@@ -543,6 +543,9 @@ type
     // an event for exactly this -- ask the client to re-fetch instead of leaving
     // stale nameless frames on screen until the user steps.
     procedure SessionSymbolsArrived(Sender: TObject);
+    // A step waits for a module's symbols, or has them: says so in the title of
+    // the step's own busy period.
+    procedure SessionSymbolWaitChanged(Sender: TObject);
     // FLoader hooks: config-retry predicate + PACKAGEINFO requires supplier + logs.
     function  LoaderShouldRetry(const AName: string): Boolean;
     function  LoaderRequiresFor(Module: TModuleSymbols): TArray<string>;
@@ -646,6 +649,7 @@ begin
   FSession.OnBreakpointChanged       := SessionBreakpointChanged;
   FSession.OnDataBreakpointRemoved   := SessionDataBreakpointRemoved;
   FSession.OnSymbolsArrivedWhileStopped := SessionSymbolsArrived;
+  FSession.OnSymbolWaitChanged       := SessionSymbolWaitChanged;
   FBpIds        := TDictionary<string, Integer>.Create;
   FBpSourcePath := TDictionary<string, string>.Create;
   FNextBpId     := 1;
@@ -1222,6 +1226,15 @@ begin
   if not Verified then
     SendConsoleLog(Format('[BP] %s:%d is no longer bound -- the module that ' +
       'owns this source is not loaded', [ExtractFileName(SourceFile), Line]));
+end;
+
+procedure TDapServer.SessionSymbolWaitChanged(Sender: TObject);
+begin
+  var Wait := FSession.SymbolWait;
+  if Wait.Waiting then
+    UpdateBusyTitle('Delphi debugger: the step waits for the symbols of ' + Wait.ModuleName + ' (Pause stops here)')
+  else
+    UpdateBusyTitle('Delphi debugger: stepping...');
 end;
 
 procedure TDapServer.SessionSymbolsArrived(Sender: TObject);

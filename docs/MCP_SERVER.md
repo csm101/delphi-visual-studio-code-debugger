@@ -257,7 +257,11 @@ tool descriptions do not repeat it.
 - `get_debug_session_status` — state + current location when stopped, plus
   `stepIsolation` (`frozenPerStep`, `autoRelease`, `releaseMs`, `text`) and,
   when a coverage collection was started in the session, `profile`
-  (`sessionId`, `mode`, `state`).
+  (`sessionId`, `mode`, `state`). While a step waits for the symbols of the
+  module it has entered (a package just loaded), the state is `running` and
+  `waitingForSymbols` (`module`, `address`, `elapsedMs`, `text`) is there; a
+  `step_into` whose own wait ran out carries it too. The step is still in
+  flight: `wait_until_stopped`, or `pause_execution` to stop where it is.
 - `set_step_isolation_release` — `enabled` (required), `releaseMs` (optional):
   the step-isolation deadlock detector for the rest of the session. A step
   keeps every other thread frozen; with auto-release ON (the default) they are

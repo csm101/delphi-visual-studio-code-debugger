@@ -39,7 +39,8 @@ interface
 
 uses
   DUnitX.TestFramework,
-  System.SysUtils, System.Classes, System.Generics.Collections;
+  System.SysUtils, System.Classes, System.Generics.Collections,
+  PendingStepTests;
 
 type
   /// <summary>Where a step lands when it starts on a breakpoint: plain, and
@@ -48,6 +49,8 @@ type
   TStepLandingTests = class
   private
     FProblems: TList<string>;
+    FHold:     TPrefetchHold;
+    procedure HandleSymbolWait(Sender: TObject);
     procedure Check(Condition: Boolean; const Problem: string);
     procedure AssertNoProblems;
     procedure CheckLineShape(Is64: Boolean; const Marker: string; OneInstruction: Boolean);
@@ -118,6 +121,10 @@ type
     /// Both bitnesses, from a step that reached the line (no breakpoint on it)
     /// and from a breakpoint on the line (the re-arm path).</summary>
     [Test] procedure StepInto_ALineThatTestsACallsResult_LandsOnTheNextLineOrInTheCallee;
+    /// <summary>The same scenario with the symbols of the DLL held back until the
+    /// step waits for them (docs/TEST_CATALOG.md, "BB"): the race this test lost
+    /// once in the field, lost here on purpose.</summary>
+    [Test] procedure StepInto_ALineThatTestsACallsResult_WithTheDllStillBeingRead_LandsTheSame;
   end;
 
 implementation
@@ -170,6 +177,8 @@ type
   public
     Exited: Boolean;
     Code:   Integer;
+    // Given to every session Launch makes.
+    OnSymbolWait: TNotifyEvent;
     procedure Reset;
     procedure HandleExit(ExitCode: Integer);
   end;
@@ -414,6 +423,7 @@ begin
   try
     GWatch.Reset;
     Result.OnSessionExited := GWatch.HandleExit;
+    Result.OnSymbolWaitChanged := GWatch.OnSymbolWait;
     var Opts := Default(TLaunchOptions);
     Opts.ExePath     := Binary.Exe;
     Opts.MapPath     := Binary.Map;
@@ -1412,6 +1422,31 @@ begin
   for var Is64 in [False, True] do
     for var FromBreakpoints in [False, True] do
       RunCallResultScenario(Is64, FromBreakpoints);
+  AssertNoProblems;
+end;
+
+procedure TStepLandingTests.HandleSymbolWait(Sender: TObject);
+begin
+  FHold.Release('BreakpointSampleLib.dll');
+end;
+
+procedure TStepLandingTests.StepInto_ALineThatTestsACallsResult_WithTheDllStillBeingRead_LandsTheSame;
+begin
+  GWatch.OnSymbolWait := HandleSymbolWait;
+  try
+    for var Is64 in [False, True] do
+      for var FromBreakpoints in [False, True] do begin
+        FHold := TPrefetchHold.Create(['BreakpointSampleLib.dll']);
+        try
+          RunCallResultScenario(Is64, FromBreakpoints);
+          Check(not FHold.Holds('BreakpointSampleLib.dll'), 'no step waited for the DLL');
+        finally
+          FreeAndNil(FHold);
+        end;
+      end;
+  finally
+    GWatch.OnSymbolWait := nil;
+  end;
   AssertNoProblems;
 end;
 
