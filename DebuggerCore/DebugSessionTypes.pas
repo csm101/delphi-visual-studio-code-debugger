@@ -265,6 +265,9 @@ type
     // stop would read "$7ff6...: $1 -> $2a" instead of naming the variable.
     DisplayName: string;
     Frame:       TDataBpFrameScope;
+    // Not '': known not to be armable when the spec was made; the reason is the
+    // answer.
+    Refusal:     string;
   end;
 
   TSessionDataBreakpoint = record

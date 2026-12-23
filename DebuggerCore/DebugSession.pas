@@ -58,6 +58,13 @@ type
   TSessionDataBpRemovedEvent  = procedure(const Bp: TSessionDataBreakpoint;
                                   const Reason: string) of object;
 
+  // Whose stack frame an address lies in, if it lies in one.
+  TStackOwnership = (
+    soNotOnStack,   // a global, the heap
+    soFrame,
+    soUnknown       // on a stack, below it or in a frame that was not found
+  );
+
   TDebugSession = class
   private
     // Engine + symbols.
@@ -232,6 +239,10 @@ type
     // stack? Answerable only AT A STOP, which is why staleness is detected at a
     // stop and nowhere else.
     function  FrameStillLive(const Frame: TDataBpFrameScope): Boolean;
+    // Whose frame Addr lies in.
+    function  FindStackOwner(Addr: UInt64; FirstTid: Cardinal; out Owner: TStackFrame;
+                out Tid: Cardinal): TStackOwnership;
+    function  ParameterOfFrameHolds(const Frame: TStackFrame; Addr: UInt64): Boolean;
     // Called at every stop, before the stop is reported. Removes (and clears the
     // hardware slot of) every frame-scoped watchpoint whose frame is gone, and
     // fires OnDataBreakpointRemoved for each. Runs only when a frame-scoped
@@ -257,11 +268,7 @@ type
     // Refuses (0) anything that is not a plausible, readable target address, so
     // a frontend never opens a memory view on a nil or a small ordinal that
     // happens to sit in a pointer-typed slot.
-    // ForceReference says "this slot holds a pointer to the value whatever its
-    // type spells" -- true for a var/out parameter, where the pointee is the
-    // caller's variable and the slot is plumbing.
-    function  PayloadAddress(TypeKind: Byte; const TypeHint: string;
-                RawValue: UInt64; ForceReference: Boolean = False): UInt64;
+    function  PayloadAddress(TypeKind: Byte; const TypeHint: string; RawValue: UInt64): UInt64;
     // How many bytes the value occupies, measured where it can be measured and
     // 0 where it cannot. Fills TSessionVariable.ValueSize, which a memory view
     // draws as the variable's formal extent -- so an unjustified number here
@@ -660,6 +667,17 @@ type
     function  GetDataBreakpointInfo(const Name: string; FrameIndex: Integer;
                 ThreadId: Cardinal = 0; AsAddress: Boolean = False;
                 RequestedBytes: Integer = 0): TDataBpTargetInfo;
+    /// <summary>The spec for a data breakpoint named by the user, resolved now, in
+    /// the frame the target is stopped in.</summary>
+    /// <remarks>SetDataBreakpoints resolves Expression again whenever the set
+    /// changes, by then in another frame: only a literal and a global mean the same
+    /// there. Any other expression is replaced by the address it has now, and a
+    /// local named bare is refused.</remarks>
+    /// <param name="Expression">What the user wrote.</param>
+    /// <param name="SizeBytes">The width to watch: 1, 2, 4 or 8.</param>
+    /// <param name="WriteOnly">False: read or write.</param>
+    /// <returns>The spec; Refusal is set when it cannot be armed.</returns>
+    function  DataBreakpointSpecFor(const Expression: string; SizeBytes: Integer; WriteOnly: Boolean): TDataBpSpec;
 
     // Introspection (valid only when State = dsStopped).
     function  GetCallStack: TArray<TSessionFrame>; overload;
@@ -768,8 +786,8 @@ type
     // On success return True with NewValue/NewType set to the refreshed render;
     // on failure return False with NewValue carrying the human-readable error
     // text (NewType then empty) so a frontend can surface it verbatim.
-    //   SetLocalVariable  -- a top-frame local resolved via EvaluateName; writes
-    //     through the pointer for var/reference parameters (lkVarParam).
+    //   SetLocalVariable  -- a top-frame local resolved via EvaluateName; for a
+    //     parameter passed by reference that is the caller's variable.
     //   SetFieldVariable  -- a writable backing field of an exRsmMembers class /
     //     record expansion handle (only those handles expose writable fields).
     function  SetLocalVariable(const Name, ValueStr: string;
@@ -2103,6 +2121,33 @@ begin
   Result := FBreakpoints.ToArray;
 end;
 
+const
+  LOCAL_REFUSED = 'local variables are not supported yet -- their lifetime is ' +
+    'tied to the stack frame (dataBreakpointInfo, increment 6); watch the ' +
+    'containing global, or pass a literal address, instead';
+
+function TDebugSession.DataBreakpointSpecFor(const Expression: string; SizeBytes: Integer; WriteOnly: Boolean): TDataBpSpec;
+begin
+  Result := Default(TDataBpSpec);
+  Result.Expression := Expression;
+  Result.SizeBytes  := SizeBytes;
+  Result.WriteOnly  := WriteOnly;
+  if (FDebugger = nil) or (FState <> dsStopped) then
+    Exit;
+  var Info := GetDataBreakpointInfo(Expression, DEFAULT_FRAME_INDEX, 0, False, SizeBytes);
+  if IsBareIdentifier(Expression) then begin
+    // The local hides a global of the same name.
+    if Info.Kind = dbsLocal then
+      Result.Refusal := LOCAL_REFUSED;
+    Exit;
+  end;
+  if not Info.CanWatch then
+    Exit;
+  Result.Expression  := Format('$%x', [Info.Address]);
+  Result.DisplayName := Trim(Expression);
+  Result.Frame       := Info.Frame;
+end;
+
 function TDebugSession.ResolveDataBpAddress(const Expression: string; out Addr: UInt64;
   out ModuleName: string; out Rva: UInt64; out KnownLocal: Boolean;
   out RejectReason: string): Boolean;
@@ -2149,9 +2194,7 @@ begin
     // the frame that owns it -- refuse explicitly rather than arm a watchpoint
     // that will silently start watching reused stack once the frame is gone.
     KnownLocal   := True;
-    RejectReason := 'local variables are not supported yet -- their lifetime is ' +
-      'tied to the stack frame (dataBreakpointInfo, increment 6); watch the ' +
-      'containing global, or pass a literal address, instead';
+    RejectReason := LOCAL_REFUSED;
     Exit(False);
   end else if not IsBareIdentifier(Expr) then begin
     // An expression, resolved by the same rule GetDataBreakpointInfo uses:
@@ -2190,6 +2233,11 @@ begin
   Result.Slot        := -1;
   Result.DisplayName := Spec.DisplayName;
   Result.Frame       := Spec.Frame;
+
+  if Spec.Refusal <> '' then begin
+    Result.Message := Spec.Refusal;
+    Exit;
+  end;
 
   // A frame-scoped spec carries an address that was resolved against ONE live
   // frame. Re-arming it after that frame has exited would watch reused stack,
@@ -2341,6 +2389,77 @@ begin
       Exit(True);
 end;
 
+// A parameter the routine of Frame has in its CALLER's part of the stack.
+function TDebugSession.ParameterOfFrameHolds(const Frame: TStackFrame; Addr: UInt64): Boolean;
+begin
+  Result := False;
+  FDebugger.SetActiveFrame(Frame.FrameRBP, Frame.FuncEntryVA, Frame.FunctionName, Frame.IP);
+  try
+    for var LV in FDebugger.GetLocalValues do begin
+      if (LV.RegId <> 0) or (LV.RbpOffset <= 0) or (LV.SlotAddress <> 0) or (LV.Address = 0) then
+        Continue;
+      var Extent := ValueByteSize(LV.TypeKind, LV.TypeHint, LV.Address, 0, 0);
+      if Extent < UInt64(FDebugger.TargetLayout.PointerSize) then
+        Extent := FDebugger.TargetLayout.PointerSize;
+      if (Addr >= LV.Address) and (Addr - LV.Address < Extent) then
+        Exit(True);
+    end;
+  finally
+    FDebugger.ClearActiveFrame;
+  end;
+end;
+
+// A frame reaches from its stack pointer to its caller's. The caller's is the
+// one it has once the callee has returned, and just above it are the callee's
+// parameters: they live as long as the CALLEE does.
+function TDebugSession.FindStackOwner(Addr: UInt64; FirstTid: Cardinal; out Owner: TStackFrame;
+  out Tid: Cardinal): TStackOwnership;
+const
+  X64_HOME_BYTES = 32;
+
+  function AllocationHolding(VA: UInt64): UInt64;
+  begin
+    var Mbi: TMemoryBasicInformation;
+    Result := 0;
+    if VirtualQueryEx(FDebugger.ProcessHandle, Pointer(VA), Mbi, SizeOf(Mbi)) = SizeOf(Mbi) then
+      if (Mbi.State = MEM_COMMIT) and (Mbi.Type_9 = MEM_PRIVATE) then
+        Result := UInt64(Mbi.AllocationBase);
+  end;
+
+  function OwnerAmong(const Frames: TArray<TStackFrame>): TStackOwnership;
+  begin
+    var Index := High(Frames);
+    while (Index >= 0) and (Frames[Index].FrameRSP > Addr) do
+      Dec(Index);
+    if (Index < 0) or (Frames[Index].FrameRSP = 0) then
+      Exit(soUnknown);
+    if (Index > 0) and
+       ((FDebugger.TargetLayout.Is64Bit and (Addr - Frames[Index].FrameRSP < X64_HOME_BYTES)) or
+        ParameterOfFrameHolds(Frames[Index - 1], Addr)) then
+      Dec(Index);
+    Owner := Frames[Index];
+    if Owner.FrameRBP = 0 then
+      Exit(soUnknown);
+    Result := soFrame;
+  end;
+
+begin
+  Owner := Default(TStackFrame);
+  Tid   := FirstTid;
+  var Allocation := AllocationHolding(Addr);
+  if Allocation = 0 then
+    Exit(soNotOnStack);
+  for var Candidate in [FirstTid] + TArray<Cardinal>(FDebugger.GetThreadIds) do begin
+    // The raw walk, as in FrameStillLive.
+    var Frames := FDebugger.GetStackFrames(Candidate);
+    if (Length(Frames) = 0) or (AllocationHolding(Frames[0].FrameRSP) <> Allocation) then
+      Continue;
+    Tid := Candidate;
+    Exit(OwnerAmong(Frames));
+  end;
+  Result := soNotOnStack;
+end;
+
 procedure TDebugSession.PruneStaleDataBreakpoints;
 begin
   FStaleDataBpNote := '';
@@ -2455,11 +2574,10 @@ end;
 // mean two implementations of "where are this value's bytes", and the two would
 // drift. These are the session's face on them; SyncExpander has already pointed
 // the expander at the current debugger and providers.
-function TDebugSession.PayloadAddress(TypeKind: Byte; const TypeHint: string;
-  RawValue: UInt64; ForceReference: Boolean = False): UInt64;
+function TDebugSession.PayloadAddress(TypeKind: Byte; const TypeHint: string; RawValue: UInt64): UInt64;
 begin
   SyncExpander;
-  Result := FExpander.PayloadAddress(TypeKind, TypeHint, RawValue, ForceReference);
+  Result := FExpander.PayloadAddress(TypeKind, TypeHint, RawValue);
 end;
 
 function TDebugSession.NamedTypeByteSize(const TypeName: string; PtrSize: Integer): Integer;
@@ -2499,14 +2617,18 @@ begin
   // back as 10 on Win32 from there and is refused below, which is the correct
   // outcome: no hardware watchpoint width fits it.
   Result := NamedTypeByteSize(TypeHint, PtrSize);
+  // Before the size of the type: for a class that is the size of the OBJECT.
+  var Kind := TypeKind;
+  if (Kind = 0) and (FDebugInfo <> nil) and (TypeHint <> '') then
+    Kind := FDebugInfo.LookupTypeKind(TypeHint);
+  if (Result = 0) and (Kind in [TK_CLASS_, TK_LSTRING, TK_WSTRING, TK_INTERFACE_,
+                                TK_DYNARRAY, TK_USTRING, TK_CLASSREF, TK_POINTER]) then
+    Result := PtrSize;
   if Result = 0 then begin
     var Sz: Integer;
     if (FDebugInfo <> nil) and FDebugInfo.GetTypeSize(TypeHint, Sz) and (Sz > 0) then
       Result := Sz;
   end;
-  if (Result = 0) and (TypeKind in [TK_CLASS_, TK_LSTRING, TK_WSTRING, TK_INTERFACE_,
-                                    TK_DYNARRAY, TK_USTRING, TK_CLASSREF, TK_POINTER]) then
-    Result := PtrSize;
   // Anything the hardware cannot express is NOT rounded down to a slot that
   // would watch part of the variable and part of its neighbour.
   if not (Result in [1, 2, 4, 8]) then
@@ -2515,6 +2637,8 @@ end;
 
 function TDebugSession.GetDataBreakpointInfo(const Name: string; FrameIndex: Integer;
   ThreadId: Cardinal; AsAddress: Boolean; RequestedBytes: Integer): TDataBpTargetInfo;
+const
+  LITERAL_ADDRESS = 'literal address';
 var
   Tid: Cardinal;
 
@@ -2547,6 +2671,15 @@ var
       end;
   end;
 
+  procedure ScopeToFrame(const Frame: TStackFrame; OwnerTid: Cardinal);
+  begin
+    Result.Kind              := dbsLocal;
+    Result.Frame.Scoped      := True;
+    Result.Frame.ThreadId    := OwnerTid;
+    Result.Frame.FrameBase   := Frame.FrameRBP;
+    Result.Frame.FuncEntryVA := Frame.FuncEntryVA;
+  end;
+
   // Shared tail for every target that resolved to a plain address: the caller's
   // width if it named one (refusing a misalignment rather than narrowing behind
   // its back), otherwise the widest one that fits the address.
@@ -2574,6 +2707,11 @@ var
     Result.DisplayName := Shown;
     FillModule(Addr);
     Result.Description := Format('%s: %d bytes at $%x (%s)', [Shown, Width, Addr, How]);
+    // An expression can name a cell of the stack as well as a variable can.
+    var Owner:    TStackFrame;
+    var OwnerTid: Cardinal;
+    if (How <> LITERAL_ADDRESS) and (FindStackOwner(Addr, Tid, Owner, OwnerTid) = soFrame) then
+      ScopeToFrame(Owner, OwnerTid);
   end;
 
 begin
@@ -2603,7 +2741,7 @@ begin
   // A literal address is unambiguous and needs no frame at all.
   var LitAddr: UInt64;
   if TryParseLiteral(Expr, LitAddr) then begin
-    AcceptAddress(LitAddr, 0, Format('$%x', [LitAddr]), 'literal address');
+    AcceptAddress(LitAddr, 0, Format('$%x', [LitAddr]), LITERAL_ADDRESS);
     Exit;
   end;
 
@@ -2629,6 +2767,11 @@ begin
   try
     var LV: TLocalValue;
     if FDebugger.EvaluateLocalName(Expr, LV) then begin
+      Result.Kind := dbsLocal;
+      if LV.Unavailable <> '' then begin
+        Refuse(Format('%s has no address here: %s', [Expr, LV.Unavailable]));
+        Exit;
+      end;
       if LV.RegId > 0 then begin
         Refuse(Format('%s is held in a register in this frame, so it has no address ' +
           'a hardware watchpoint could watch', [Expr]));
@@ -2638,27 +2781,35 @@ begin
         Refuse('no such stack frame');
         Exit;
       end;
-      var Frm := FLastFrames[FrameIndex];
-      if Frm.FrameRBP = 0 then begin
+      var ViaRef   := LV.SlotAddress <> 0;
+      var OwnerTid := Tid;
+      var OnStack  := True;
+      var Frm      := Default(TStackFrame);
+      if ViaRef then begin
+        // The variable outlives the routine it was passed to: what counts is
+        // the frame it is in, if it is in one.
+        case FindStackOwner(LV.Address, Tid, Frm, OwnerTid) of
+          soNotOnStack: OnStack := False;
+          soUnknown:
+            begin
+              Refuse(Format('%s refers to $%x, on a stack but in no frame that could be found, so the ' +
+                'watchpoint could not be retired when that frame exits', [Expr, LV.Address]));
+              Exit;
+            end;
+        end;
+      end
+      else begin
+        Frm.FrameRBP     := FLastFrames[FrameIndex].FrameRBP;
+        Frm.FuncEntryVA  := FLastFrames[FrameIndex].FuncEntryVA;
+        Frm.FunctionName := FLastFrames[FrameIndex].FunctionName;
+      end;
+      if OnStack and (Frm.FrameRBP = 0) then begin
         Refuse(Format('the frame holding %s has no frame pointer, so the watchpoint ' +
           'could not be retired when the frame exits', [Expr]));
         Exit;
       end;
 
-      // A var/reference parameter's own slot holds a POINTER; the storage the
-      // user means is the pointee. Watching the slot would only report the
-      // reference being rebound, which never happens.
       var Addr := LV.Address;
-      var ViaRef := False;
-      if LV.Kind = lkVarParam then begin
-        if not (LV.DerefValid and (LV.DerefValue <> 0)) then begin
-          Refuse(Format('%s is a var parameter whose target address could not be read',
-            [Expr]));
-          Exit;
-        end;
-        Addr   := LV.DerefValue;
-        ViaRef := True;
-      end;
       if Addr = 0 then begin
         Refuse(Format('%s has no address in this frame', [Expr]));
         Exit;
@@ -2676,24 +2827,25 @@ begin
         Exit;
       end;
 
-      Result.CanWatch          := True;
-      Result.Kind              := dbsLocal;
-      Result.Address           := Addr;
-      Result.SizeBytes         := Width;
-      Result.DisplayName       := Expr;
-      Result.Frame.Scoped      := True;
-      Result.Frame.ThreadId    := Tid;
-      Result.Frame.FrameBase   := Frm.FrameRBP;
-      Result.Frame.FuncEntryVA := Frm.FuncEntryVA;
+      Result.CanWatch    := True;
+      Result.Kind        := dbsAddress;
+      Result.Address     := Addr;
+      Result.SizeBytes   := Width;
+      Result.DisplayName := Expr;
       FillModule(Addr);
+      if not OnStack then begin
+        Result.Description := Format('%s: %s, %d bytes at $%x (the variable passed by reference)',
+          [Expr, LV.TypeHint, Width, Addr]);
+        Exit;
+      end;
+      ScopeToFrame(Frm, OwnerTid);
       var Where := Frm.FunctionName;
       if Where = '' then
         Where := Format('frame %d', [FrameIndex]);
       Result.Description := Format('%s: %s, %d bytes at $%x (local of %s on thread %d)',
-        [Expr, LV.TypeHint, Width, Addr, Where, Tid]);
+        [Expr, LV.TypeHint, Width, Addr, Where, OwnerTid]);
       if ViaRef then
-        Result.Description := Result.Description + ' [var parameter: watching the ' +
-          'storage it references]';
+        Result.Description := Result.Description + ' [the variable passed by reference]';
       Exit;
     end;
 
@@ -4344,17 +4496,16 @@ begin
     Exit;
   end;
   // Look up the target variable to discover its type and address.
-  if not FDebugger.EvaluateName(Name, V) or (V.Address = 0) then begin
+  var Found := FDebugger.EvaluateName(Name, V);
+  if Found and (V.Unavailable <> '') then begin
+    NewValue := Format('Cannot assign "%s": %s', [Name, V.Unavailable]);
+    Exit;
+  end;
+  if not Found or (V.Address = 0) then begin
     NewValue := Format('Cannot find variable "%s"', [Name]);
     Exit;
   end;
-  // For var/reference parameters the stack slot holds a pointer to the real
-  // storage; write through the pointer so we modify the caller's value instead
-  // of clobbering the parameter slot.
-  var TargetAddr := V.Address;
-  if (V.Kind = lkVarParam) and (V.RawValue <> 0) then
-    TargetAddr := V.RawValue;
-  if not EncodeAndWriteValue(TargetAddr, V.TypeHint, ValueStr, ErrMsg) then begin
+  if not EncodeAndWriteValue(V.Address, V.TypeHint, ValueStr, ErrMsg) then begin
     NewValue := ErrMsg;
     Exit;
   end;
@@ -4545,8 +4696,7 @@ begin
   // A `string` local's own eight bytes are a pointer; someone opening a memory
   // view on it wants the characters (increment: "View Binary Data" on anything
   // with a derivable address).
-  Result.DataAddress  := PayloadAddress(LV.TypeKind, LV.TypeHint, LV.RawValue,
-                           {ForceReference=}LV.Kind = lkVarParam);
+  Result.DataAddress  := PayloadAddress(LV.TypeKind, LV.TypeHint, LV.RawValue);
   // Attach an expansion handle when the value is a class/record/array/Variant.
   SyncExpander;
   FExpander.ClassifyLocal(LV, Result);
@@ -5094,12 +5244,8 @@ begin
     // A watch row is addressable exactly when the expression named storage --
     // an lvalue. `Sum + 1` and a method's return value are rvalues and stay at
     // 0, which is what stops a frontend offering a memory view on a number that
-    // exists nowhere in the debuggee. DerefPtr marks a var/reference parameter,
-    // whose Address is the pointer and whose RawValue is the storage it names.
-    if Val.DerefPtr then
-      Result.Address := Val.RawValue
-    else
-      Result.Address := Val.Address;
+    // exists nowhere in the debuggee.
+    Result.Address := Val.Address;
     // Kind here is the DECLARED type's kind, already resolved above for the
     // decoration block; ValueKind is what the expression YIELDS and answers for
     // the cases a name cannot (TD32 spells a dynamic array like a pointer).

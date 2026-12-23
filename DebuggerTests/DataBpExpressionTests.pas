@@ -76,6 +76,12 @@ type
     // An unknown bare NAME must stay "unresolved symbol". It must never be
     // reinterpreted as arithmetic that happens to evaluate to something.
     [Test] procedure UnknownBareName_StillRefusedAsASymbol;
+
+    /// <summary>A var parameter, on both bitnesses: `memoryReference` of the
+    /// Variables row and of an evaluation and the address to watch are those of
+    /// the caller's variable, and its write stops, in the routine and in the
+    /// caller.</summary>
+    [Test] procedure VarParameter_EveryAddressIsTheCallersVariable;
   end;
 
 implementation
@@ -358,6 +364,67 @@ begin
       'reinterpreted as an expression: ' + Info.GetValue<string>('description', ''));
   finally
     Info.Free;
+  end;
+end;
+
+function MemoryReference(Answer: TJSONObject): string;
+begin
+  try
+    Result := Answer.GetValue<string>('memoryReference', '').ToLower;
+  finally
+    Answer.Free;
+  end;
+end;
+
+procedure TDataBpExpressionTests.VarParameter_EveryAddressIsTheCallersVariable;
+const
+  VAR_SOURCE = 'ParameterSample.dpr';
+begin
+  for var Bitness in ['Win32', 'Win64'] do begin
+    var Exe := TargetDir + Bitness + '\Debug\ParameterSample.exe';
+    FClient := TDapClient.Create;
+    FClient.Start(AdapterExe);
+    FClient.Initialize.Free;
+    Assert.IsTrue(FClient.WaitForInitialized, Bitness + ': no initialized event');
+    FClient.SetBreakpoints(TargetDir + VAR_SOURCE, [FindBpLine(TargetDir + VAR_SOURCE, 'VAR_ARM')]).Free;
+    FClient.SetExceptionBreakpoints([]).Free;
+    FClient.Launch(Exe, ChangeFileExt(Exe, '.map'), ChangeFileExt(Exe, '.rsm'), TargetDir, False, ['-var']).Free;
+    FClient.ConfigDone.Free;
+    FClient.WaitForStopped.Free;
+
+    var FrameId := FClient.GetFrameId;
+    var Locals  := FClient.GetLocalsRef(FrameId);
+    var Wanted  := MemoryReference(FClient.Evaluate('GInteger', FrameId));
+    Assert.IsTrue(Wanted.StartsWith('0x'), Bitness + ': no address of GInteger: ' + Wanted);
+    Assert.AreEqual(Wanted, MemoryReference(FClient.Evaluate('Counter', FrameId)), Bitness + ': Counter, evaluated');
+    Assert.AreEqual(Wanted, MemoryReference(FClient.FindVar(Locals, 'Counter')), Bitness + ': Counter, listed');
+
+    var DataId := '';
+    var Info := FClient.DataBreakpointInfo('Counter', Locals, FrameId);
+    try
+      Assert.IsFalse(NoDataId(Info), Bitness + ': refused: ' + Info.GetValue<string>('description', ''));
+      DataId := Info.GetValue<string>('dataId', '');
+      Assert.IsTrue(Info.GetValue<string>('description', '').Contains('4 bytes at $' + Wanted.Substring(2).ToUpper),
+        Format('%s: %s, the variable is at %s', [Bitness, Info.GetValue<string>('description', ''), Wanted]));
+    finally
+      Info.Free;
+    end;
+    var First := ArmAndContinue(DataId);
+    try
+      Assert.AreEqual('data breakpoint', First.GetValue<string>('reason', ''), Bitness + ': the write in the routine');
+      Assert.IsTrue(First.GetValue<string>('description', '').Contains('$29 -> $2A'), First.GetValue<string>('description', ''));
+    finally
+      First.Free;
+    end;
+    FClient.Continue_.Free;
+    var Second := FClient.WaitForStopped(20000);
+    try
+      Assert.AreEqual('data breakpoint', Second.GetValue<string>('reason', ''), Bitness + ': the write in the caller');
+      Assert.IsTrue(Second.GetValue<string>('description', '').Contains('$2A -> $32'), Second.GetValue<string>('description', ''));
+    finally
+      Second.Free;
+    end;
+    TearDown;
   end;
 end;
 

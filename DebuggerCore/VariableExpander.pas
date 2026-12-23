@@ -210,10 +210,8 @@ type
     // returns where the value really is for those, and 0 for a value type, whose
     // own storage already IS its bytes. A plain typed pointer is deliberately
     // NOT among them: there the pointer is the value, and `P^` is how Pascal
-    // asks for the pointee. ForceReference says "this slot holds a pointer to
-    // the value whatever its type spells" -- true of a var/out parameter.
-    function  PayloadAddress(TypeKind: Byte; const TypeHint: string;
-                RawValue: UInt64; ForceReference: Boolean = False): UInt64;
+    // asks for the pointee.
+    function  PayloadAddress(TypeKind: Byte; const TypeHint: string; RawValue: UInt64): UInt64;
     // Byte width of a type whose size the LANGUAGE fixes (0 = not one of them).
     // Consulted before the type table, which resolves ids per unit: a
     // mis-resolved id gives a size that is wrong without looking wrong.
@@ -228,8 +226,7 @@ type
     // pointer-sized word AT that address, which is what a reference type stores.
     // One call, so every producer of a row answers "where are its bytes" the
     // same way.
-    procedure DescribeStorage(var V: TSessionVariable; TypeKind: Byte;
-                RawValue: UInt64; ForceReference: Boolean = False);
+    procedure DescribeStorage(var V: TSessionVariable; TypeKind: Byte; RawValue: UInt64);
     // Attach an expansion handle to an already-formatted local, if it is a
     // class / Variant-array / dyn-array / record value. The caller fills V's
     // Name/Value/TypeName/EvaluateName first.
@@ -454,22 +451,18 @@ function TVariableExpander.TryFormatExprValue(const E: TExprValue; out Text: str
 var
   LV: TLocalValue;
 begin
+  if E.NoValue <> '' then begin
+    Text := Format('<%s>', [E.NoValue]);
+    Exit(True);
+  end;
   LV            := Default(TLocalValue);
   LV.TypeHint   := E.TypeHint;
   // ONLY the dynamic-array fact is carried, deliberately not the kind wholesale.
   // It is what separates a flattened dynamic array from a genuine typed
   // pointer, both of which read `^T`; without it `MRec.Tags` evaluated to a bare
   // address while EXPANDING the same field showed `[4, 5, 6]`.
-  //
-  // Copying the kind wholesale is wrong here and was measured wrong: a `var`
-  // parameter's kind describes its DECLARED type (`^Integer`) while RawValue
-  // already holds the value the caller passed, so the formatter rendered the
-  // correct number in pointer style -- `0x5E` instead of `94`.
   if E.ValueKind = TK_DYNARRAY then
     LV.TypeKind := TK_DYNARRAY;
-  // The `^` of a var parameter's type is the reference already followed.
-  if E.DerefPtr and E.TypeHint.StartsWith('^') then
-    LV.TypeHint := E.TypeHint.Substring(1);
   LV.Address    := E.Address;
   LV.RawValue   := E.RawValue;
   LV.ValueValid := E.IsValid;
@@ -570,8 +563,6 @@ procedure TVariableExpander.ClassifyLocal(const LV: TLocalValue;
   var V: TSessionVariable);
 begin
   var EffVal := LV.RawValue;
-  if LV.Kind = lkVarParam then
-    EffVal := LV.DerefValue;
 
   // Class instance: mint an expansion on the object pointer.
   var DeclaredKind := LV.TypeKind;
@@ -613,14 +604,12 @@ begin
   end;
 
   // Variant array local: a Variant whose VType has the varArray bit set. The
-  // TVarData lives at the slot address (lkLocal) or is pointed to (lkVarParam).
+  // TVarData lives at the local's address.
   // TryMakeVariantArray self-gates on the varArray bit, so a plain scalar local
   // harmlessly fails it.
   if LV.ValueValid then begin
-    var VarAddr: UInt64;
-    if LV.Kind = lkVarParam then VarAddr := LV.RawValue else VarAddr := LV.Address;
     var VExp: TSessionExpansion;
-    if TryMakeVariantArray(VarAddr, LV.Name, VExp) then begin
+    if TryMakeVariantArray(LV.Address, LV.Name, VExp) then begin
       V.Kind := vkArray; V.Expandable := True; V.Handle := MintHandle(VExp);
       Exit;
     end;
@@ -628,9 +617,11 @@ begin
 
   // Dynamic array local. TD32 renders one as `^Element`, but a provider with a
   // real name gives `TArray<Element>` -- both mean the slot holds the array's
-  // data pointer, so both must reach here (see TryDynArrayElementType).
+  // data pointer, so both must reach here (see TryDynArrayElementType). A typed
+  // pointer reads `^T` as well, and only the kind tells it from the array.
   var LocalElemType: string;
-  if LV.ValueValid and TryDynArrayElementType(LV.TypeHint, LocalElemType) then begin
+  var MayBeAnArray := not LV.TypeHint.StartsWith('^') or (LV.TypeKind = TK_DYNARRAY);
+  if LV.ValueValid and MayBeAnArray and TryDynArrayElementType(LV.TypeHint, LocalElemType) then begin
     var Exp: TSessionExpansion;
     if TryMakeDynArray(EffVal, LocalElemType, LV.Name, Exp) then begin
       V.Kind := vkArray; V.Expandable := True; V.Handle := MintHandle(Exp);
@@ -639,7 +630,7 @@ begin
   end;
 
   // Record local: expand its member table in place.
-  if (LV.Kind = lkLocal) and (LV.Address <> 0) and (LV.TypeHint <> '') and HasMembers(LV.TypeHint) then begin
+  if (LV.Address <> 0) and (LV.TypeHint <> '') and HasMembers(LV.TypeHint) then begin
     var K := 0;
     if DebugInfo <> nil then
       K := DebugInfo.LookupTypeKind(LV.TypeHint);
@@ -1682,8 +1673,7 @@ begin
   Result := FByHandle.TryGetValue(Handle, Exp);
 end;
 
-function TVariableExpander.PayloadAddress(TypeKind: Byte; const TypeHint: string;
-  RawValue: UInt64; ForceReference: Boolean): UInt64;
+function TVariableExpander.PayloadAddress(TypeKind: Byte; const TypeHint: string; RawValue: UInt64): UInt64;
 const
   // Below this, an address is not a user-space allocation on either bitness --
   // it is a nil reference, or a small ordinal sharing the slot's spelling.
@@ -1705,8 +1695,7 @@ begin
   Result := 0;
   if (RawValue < MIN_PLAUSIBLE_ADDR) or (Debugger = nil) then
     Exit;
-  if not (ForceReference or
-          (TypeKind in [TK_LSTRING, TK_WSTRING, TK_CLASS, TK_INTERFACE,
+  if not ((TypeKind in [TK_LSTRING, TK_WSTRING, TK_CLASS, TK_INTERFACE,
                         TK_DYNARRAY, TK_USTRING]) or
           ((TypeKind = TK_UNKNOWN) and TypeNameIsReference)) then
     Exit;
@@ -1850,9 +1839,9 @@ begin
 end;
 
 procedure TVariableExpander.DescribeStorage(var V: TSessionVariable;
-  TypeKind: Byte; RawValue: UInt64; ForceReference: Boolean);
+  TypeKind: Byte; RawValue: UInt64);
 begin
-  V.DataAddress := PayloadAddress(TypeKind, V.TypeName, RawValue, ForceReference);
+  V.DataAddress := PayloadAddress(TypeKind, V.TypeName, RawValue);
   V.ValueSize   := ValueByteSize(TypeKind, V.TypeName, V.Address, V.DataAddress, V.Handle);
 end;
 

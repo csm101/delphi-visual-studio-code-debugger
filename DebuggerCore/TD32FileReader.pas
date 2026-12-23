@@ -157,6 +157,7 @@ type
 
   // What an LF_PROCEDURE / LF_MFUNCTION record says about a routine.
   TTD32Signature = record
+    ResultTypeId: Cardinal;   // what the routine returns; VOID_TYPE for a procedure
     ParamCount: Integer;   // declared parameters, without Self
     HasSelf:    Boolean;
     CallConv:   Byte;      // raw; see ConventionFamilyOf
@@ -180,6 +181,14 @@ type
   // The compiler-assigned TypeId in BPREL32 / GDATA32 records is the
   // record's offset within the section's record area (not the index --
   // see FTypeIdToRecord below for the lookup).
+  /// <summary>Whether a value of a type has something to release.</summary>
+  TFinalization = (
+    /// <summary>The records do not settle it.</summary>
+    fnUnknown,
+    /// <summary>It has not.</summary>
+    fnNone,
+    /// <summary>It is, or holds, a string, an interface, a Variant or a dynamic array.</summary>
+    fnNeeded);
   TTD32TypeKind = (tkUnknown, tkPointer, tkArray, tkClass, tkStructure,
                    tkUnion, tkEnum, tkProcedure, tkMFunction, tkVtShape,
                    tkArgList, tkFieldList, tkMethodList, tkModifier,
@@ -493,6 +502,13 @@ type
     // it (ParameterPassing). After MarkParametersByDeclaredCount.
     // What the home or stack slot of an x64 parameter of this type holds.
     function  HomeSlotContentX64(TypeId: Cardinal; CallConv: Byte): TSlotContent;
+    function  IsConstructorName(const Name: string): Boolean;
+    function  ResultKindById(TypeId: Cardinal): Byte;
+    function  IsInterfaceType(const Pointee: TTD32TypeRecord): Boolean;
+    function  TypeRecordOf(TypeId: Cardinal; out Rec: TTD32TypeRecord): Boolean;
+    function  FinalizationOf(TypeId: Cardinal; Depth: Integer = 0): TFinalization;
+    function  ResultPassingOf(TypeId: Cardinal): TResultPassing;
+    function  ResultPassingOfLocal(Rva: UInt64; ResultTypeId: Cardinal): TResultPassing;
     procedure StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
     // The shape and size the passing rule asks for, through type aliases.
     function  PassedShapeOf(TypeId: Cardinal; out Size: Cardinal): TPassedShape;
@@ -680,6 +696,11 @@ type
     // names.
     function    TryGetProcSignatureByRva(Rva: UInt64;
                   out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
+    /// <summary>What the routine returns and how, from its signature record.</summary>
+    /// <param name="Rva">An address inside the routine.</param>
+    /// <param name="Info">The result; Passing is rpUnknown when the type does not settle it.</param>
+    /// <returns>True when the routine has a signature record.</returns>
+    function    TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
     // ITypePointeeKindProvider -- what a pointer type id leads to, which is the
     // only way to tell a dynamic array from a plain pointer (both read `^T`).
     function    PointeeKindById(TypeId: Cardinal): Byte;
@@ -825,6 +846,13 @@ const
   // Field-list leaves of a method: overloaded or not.
   LF_METHOD    = $0408;
   LF_ONEMETHOD = $040B;
+  LF_MODIFIER  = $0001;
+  VOID_TYPE    = $0003;            // a predefined type id
+  // Type leaves of Delphi's own.
+  LF_DELPHI_SHORTSTRING = $0033;
+  LF_DELPHI_METHOD      = $0034;   // a method pointer
+  LF_DELPHI_VARIANT     = $0037;
+  LF_DELPHI_CLASSREF    = $0038;
 
 // The convention byte of a signature record (docs/TD32_FORMAT_NOTES.md).
 function ConventionFamilyOf(CallConv: Byte): TConventionFamily;
@@ -3532,6 +3560,7 @@ begin
   if (FProcs[ProcIdx].TypeId < $1000) or not GetTypeRecord(FProcs[ProcIdx].TypeId, Rec) or
      (Rec.PayloadPtr = nil) then
     Exit;
+  Signature.ResultTypeId := PCardinal(Rec.PayloadPtr)^;
   case Rec.Kind of
     tkProcedure:
       begin
@@ -3676,7 +3705,6 @@ end;
 
 function TTD32FileReader.PassedShapeOf(TypeId: Cardinal; out Size: Cardinal): TPassedShape;
 const
-  LF_MODIFIER     = $0001;
   LF_STATIC_ARRAY = $0032;
   LF_NAMED_ARRAY  = $0033;   // ShortString and string[N]
   LF_VARIANT      = $0037;
@@ -3766,10 +3794,16 @@ begin
 end;
 
 procedure TTD32FileReader.StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
+const
+  BOOLEAN_TYPE        = $0030;
+  DYNAMIC_ARRAY_KIND  = 17;              // TTypeKind: tkDynArray
+  POINTER_KIND        = 20;              // tkPointer
+  UNTYPED_POINTER_X86 = $0403;
+  UNTYPED_POINTER_X64 = $0603;
 var
   Signature: TTD32Signature;
   Declared:  TArray<Cardinal>;           // the declared parameters' type ids
-  Mangled:   TArray<TMangledPassing>;    // x86: the same parameters in the name
+  Mangled:   TArray<TMangledPassing>;    // the same parameters in the name
   SymbolsFollowTheDeclaration: Boolean;
   Code: TBytes;                          // the routine's (x64: its preamble), read when needed
   ProcIdx: Integer;
@@ -3896,13 +3930,91 @@ var
     end;
   end;
 
+  // What a record of pointer type points at; False for any other type.
+  function TryGetTarget(TypeId: Cardinal; out Target: Cardinal): Boolean;
+  begin
+    var Rec: TTD32TypeRecord;
+    // `var Buffer` without a type, and `var X: Currency`: neither says to what.
+    Target := VOID_TYPE;
+    if (TypeId = UNTYPED_POINTER_X86) or (TypeId = UNTYPED_POINTER_X64) then
+      Exit(True);
+    Result := GetTypeRecord(TypeId, Rec) and (Rec.Kind = tkPointer) and (Rec.BaseTypeId <> 0);
+    if Result then
+      Target := Rec.BaseTypeId;
+  end;
+
+  // A parameter that is not a pointer variable of the routine's own, for one
+  // whose position does not say so.
+  function IsSpilledArgument(const Local: TLocalSymbol; out StoredAt: Integer): Boolean;
+  begin
+    StoredAt := 0;
+    if Local.RbpOffset > 0 then
+      Exit(True);
+    if FPe32Plus then begin
+      if Code = nil then
+        Code := RoutinePreamble(ProcIdx);
+      Exit(X64PointerSpill(Code, Local.RbpOffset, StoredAt));
+    end;
+    if Code = nil then
+      Code := RoutineCode(ProcIdx);
+    Result := X86SlotUse(Code, Local.RbpOffset, False, SymbolsFollowTheDeclaration, StoredAt) = suPointer;
+  end;
+
+  // `var X: Integer` is recorded as `^Integer`, as `X: PInteger` is; the mangled
+  // name tells them apart. The first is given the type of the variable, so that
+  // it is read like any other parameter passed by reference.
+  procedure StateDeclaredPassing;
+  begin
+    // The types are compared by the loop above and by MangledPassingOf: they
+    // change only once every answer is in.
+    var Targets: TArray<Cardinal>;
+    SetLength(Targets, Length(Locals));
+    for var I := 0 to High(Locals) do begin
+      if (Locals[I].RegId <> 0) or (StatusOf(I) = spsLocal) then
+        Continue;
+      var Target: Cardinal;
+      if not TryGetTarget(Cardinal(Locals[I].TypeId), Target) then
+        Continue;
+      if (not SymbolsFollowTheDeclaration) and SameText(Locals[I].Name, 'Result') then
+        Continue;
+      var Stated := MangledPassingOf(I);
+      if Stated in [mpByValue, mpPointer] then
+        Locals[I].DeclaredPassing := dpByValue;
+      // An open array has the type of a dynamic array and not its header.
+      if (Stated = mpPointer) and (Locals[I].TypeKind = DYNAMIC_ARRAY_KIND) then
+        Locals[I].TypeKind := POINTER_KIND;
+      var StoredAt: Integer;
+      if (Stated <> mpByReference) or not (IsSpilledArgument(Locals[I], StoredAt) or SymbolsFollowTheDeclaration) then
+        Continue;
+      Locals[I].DeclaredPassing := dpByReference;
+      Locals[I].SlotContent     := spPointer;
+      if StoredAt > 0 then
+        Locals[I].SlotStoredRva := FProcs[ProcIdx].StartRva + UInt64(StoredAt);
+      Targets[I] := Target;
+    end;
+    for var I := 0 to High(Locals) do begin
+      if Targets[I] = 0 then
+        Continue;
+      Locals[I].TypeId      := Integer(Targets[I]);
+      Locals[I].TypeHint    := GetTypeName(Targets[I]);
+      Locals[I].TypeKind    := TypeKindById(Targets[I]);
+      Locals[I].PointeeKind := PointeeKindById(Targets[I]);
+    end;
+  end;
+
 begin
   ProcIdx := FindProcIndex(ProcRva);
   var HasSignature := TryGetSignature(ProcIdx, Signature);
   if HasSignature then begin
     ReadDeclaredTypes;
-    if not FPe32Plus then
-      Mangled := MangledParametersX86(ResolveNameByIndex(FProcs[ProcIdx].NameIdx));
+    var Name := ResolveNameByIndex(FProcs[ProcIdx].NameIdx);
+    if FPe32Plus then
+      Mangled := MangledParametersX64(Name)
+    else
+      Mangled := MangledParametersX86(Name);
+    // The flag that tells a constructor to allocate is in the signature alone.
+    if (Length(Declared) > 0) and (Declared[0] = BOOLEAN_TYPE) and IsConstructorName(Name) then
+      Mangled := [mpByValue] + Mangled;
   end;
   Code := nil;
   SymbolsFollowTheDeclaration := HasSignature and FirstSymbolsAreTheParameters;
@@ -3939,6 +4051,7 @@ begin
     if StoredAt > 0 then
       Locals[I].SlotStoredRva := FProcs[ProcIdx].StartRva + UInt64(StoredAt);
   end;
+  StateDeclaredPassing;
 end;
 
 function TTD32FileReader.GetLocalsForFunction(const FunctionName: string;
@@ -5259,11 +5372,11 @@ begin
   Result := False;
   if TypeName = '' then Exit;
   // Pointer-sized families: class instance, interface, string handle,
-  // dyn-array handle, raw pointer. All 8 bytes on Win64.
+  // dyn-array handle, raw pointer.
   if (TypeName[1] = '^') or SameText(TypeName, 'Pointer') or
      ((Length(TypeName) >= 2) and (TypeName[1] = 'I') and
       CharInSet(TypeName[2], ['A'..'Z'])) then begin
-    Size := 8;
+    Size := Integer(PointerBytes);
     Exit(True);
   end;
   // Named record / structure / class: exact byte size from the TYPES
@@ -5653,6 +5766,180 @@ begin
     Prm.SlotContent := HomeSlotContentX64(Prm.TypeId, Signature.CallConv);
     Params := Params + [Prm];
   end;
+  Result := True;
+end;
+
+function PrimitiveTypeKindOrdinal(const Name: string): Byte; forward;
+
+function TTD32FileReader.IsConstructorName(const Name: string): Boolean;
+begin
+  if FPe32Plus then
+    Exit(Name.Contains('C1E') or Name.Contains('C3E'));
+  Result := Name.Contains('$bctr$');
+end;
+
+function TTD32FileReader.TypeRecordOf(TypeId: Cardinal; out Rec: TTD32TypeRecord): Boolean;
+begin
+  var Idx: Integer;
+  if not FTypeIdToRecord.TryGetValue(TypeId, Idx) or (Idx < 0) or (Idx >= Length(FTypes)) then
+    Exit(False);
+  Rec := FTypes[Idx];
+  if (Rec.LeafCode = LF_MODIFIER) and (Rec.BaseTypeId >= $1000) then
+    Exit(TypeRecordOf(Rec.BaseTypeId, Rec));
+  Result := True;
+end;
+
+function TTD32FileReader.IsInterfaceType(const Pointee: TTD32TypeRecord): Boolean;
+// Classes and interfaces have the same leaf. An interface is one pointer long and
+// its ancestors do not lead to TObject.
+begin
+  var PointerSize := 4;
+  if FPe32Plus then
+    PointerSize := 8;
+  if (Pointee.Kind <> tkClass) or (Integer(Pointee.Size) <> PointerSize) then
+    Exit(False);
+  var Root := Pointee;
+  for var Depth := 0 to 64 do begin
+    if SameText(Root.Name, 'TObject') then
+      Exit(False);
+    if (Root.BaseClassId = 0) or not TypeRecordOf(Root.BaseClassId, Root) then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+function TTD32FileReader.ResultKindById(TypeId: Cardinal): Byte;
+begin
+  Result := PrimitiveTypeKindOrdinal(GetTypeName(TypeId));
+  if Result <> 0 then
+    Exit;
+  var Rec: TTD32TypeRecord;
+  if (TypeId < $1000) or not TypeRecordOf(TypeId, Rec) then
+    Exit;
+  case Rec.LeafCode of
+    LF_DELPHI_VARIANT:     Exit(12);  // tkVariant
+    LF_DELPHI_SHORTSTRING: Exit(5);   // tkString
+    LF_DELPHI_CLASSREF:    Exit(19);  // tkClassRef
+    LF_DELPHI_METHOD:      Exit(8);   // tkMethod
+  end;
+  if Rec.Kind = tkArray then
+    Exit(13);                         // tkArray
+  Result := TypeKindById(TypeId);
+  var Pointee: TTD32TypeRecord;
+  if (Result = 7) and TypeRecordOf(Rec.BaseTypeId, Pointee) and IsInterfaceType(Pointee) then
+    Result := 15;                     // tkInterface
+end;
+
+function TTD32FileReader.FinalizationOf(TypeId: Cardinal; Depth: Integer): TFinalization;
+begin
+  if Depth > 16 then
+    Exit(fnUnknown);
+  var Kind := ResultKindById(TypeId);
+  case Kind of
+    10, 11, 12, 15, 17, 18: Exit(fnNeeded);     // strings, Variant, interface, dynamic array
+    13, 14: ;                                   // static array, record: what they hold
+  else
+    if (Kind = 0) and (TypeId >= $1000) then
+      Exit(fnUnknown);
+    Exit(fnNone);
+  end;
+  var Rec: TTD32TypeRecord;
+  if not TypeRecordOf(TypeId, Rec) then
+    Exit(fnUnknown);
+  if Kind = 13 then
+    Exit(FinalizationOf(Rec.BaseTypeId, Depth + 1));
+  // A record with its own Initialize, Finalize or Assign is managed whatever it holds.
+  var Leaf: Word;
+  var EntryId: Cardinal;
+  if (Rec.Members = nil) or FindMethodEntry(Rec.FieldListId,
+       function(Name: string): Boolean
+       begin
+         Result := Name.Contains('op_Initialize') or Name.Contains('op_Finalize') or Name.Contains('op_Assign');
+       end, Leaf, EntryId) then
+    Exit(fnUnknown);
+  Result := fnNone;
+  for var Member in Rec.Members do begin
+    if Member.IsProperty then
+      Continue;
+    var OfMember := FinalizationOf(Member.TypeId, Depth + 1);
+    if OfMember = fnNeeded then
+      Exit(fnNeeded);
+    if OfMember = fnUnknown then
+      Result := fnUnknown;
+  end;
+end;
+
+function TTD32FileReader.ResultPassingOf(TypeId: Cardinal): TResultPassing;
+begin
+  if TypeId = VOID_TYPE then
+    Exit(rpNone);
+  if TypeId = 0 then
+    Exit(rpUnknown);
+  if TypeId < $1000 then
+    Exit(rpRegister);
+  var Kind := ResultKindById(TypeId);
+  case Kind of
+    5, 8, 10, 11, 12, 15, 17, 18: Exit(rpHiddenPointer);
+    6, 13, 14: ;
+    0: begin
+      var Procedural: TTD32TypeRecord;
+      if TypeRecordOf(TypeId, Procedural) and (Procedural.Kind = tkProcedure) then
+        Exit(rpRegister);
+      Exit(rpUnknown);
+    end;
+  else
+    Exit(rpRegister);
+  end;
+  var Size := TypeSizeById(TypeId);
+  if Size <= 0 then
+    Exit(rpUnknown);
+  if not FitsAResultRegister(Size, FPe32Plus) then
+    Exit(rpHiddenPointer);
+  case FinalizationOf(TypeId) of
+    fnNone:   Result := rpRegister;
+    fnNeeded: Result := rpHiddenPointer;
+  else
+    Result := rpUnknown;
+  end;
+end;
+
+function TTD32FileReader.ResultPassingOfLocal(Rva: UInt64; ResultTypeId: Cardinal): TResultPassing;
+// The routine's own `Result` settles it: a pointer to the declared type is the
+// address the caller handed over, the declared type itself is a value that goes
+// back in a register.
+begin
+  var Locals: TArray<TLocalSymbol>;
+  if not GetLocalsForFunctionByRva(Rva, Locals) then
+    Exit(rpUnknown);
+  for var Local in Locals do begin
+    if not SameText(Local.Name, 'Result') then
+      Continue;
+    if Cardinal(Local.TypeId) = ResultTypeId then
+      Exit(rpRegister);
+    var Rec: TTD32TypeRecord;
+    if TypeRecordOf(Cardinal(Local.TypeId), Rec) and (Rec.Kind = tkPointer) and (Rec.BaseTypeId = ResultTypeId) then
+      Exit(rpHiddenPointer);
+  end;
+  Result := rpUnknown;
+end;
+
+function TTD32FileReader.TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
+begin
+  Info := Default(TRoutineResult);
+  var ProcIdx := FindProcIndex(Rva);
+  var Signature: TTD32Signature;
+  if not TryGetSignature(ProcIdx, Signature) then
+    Exit(False);
+  Info.IsConstructor := IsConstructorName(ResolveNameByIndex(FProcs[ProcIdx].NameIdx));
+  Info.TypeId   := Signature.ResultTypeId;
+  Info.TypeName := GetTypeName(Info.TypeId);
+  Info.Kind     := ResultKindById(Info.TypeId);
+  Info.Size     := TypeSizeById(Info.TypeId);
+  if (Info.TypeName = '') and (Info.Kind = 20) then
+    Info.TypeName := 'Pointer';
+  Info.Passing := ResultPassingOfLocal(Rva, Info.TypeId);
+  if Info.Passing = rpUnknown then
+    Info.Passing := ResultPassingOf(Info.TypeId);
   Result := True;
 end;
 

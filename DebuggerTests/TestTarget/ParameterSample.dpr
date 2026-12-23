@@ -23,6 +23,12 @@
 // [ref] const, a record result, a routine compiled with {$O+}, the parameters a
 // nested routine and an anonymous method use.
 //
+// The third part (-var) has the variables themselves: parameters passed by
+// reference of every kind, over global variables of the same values so that a
+// test has an address to compare with, a reference to nothing, and a variable
+// written while its routine runs and after it has returned. Its stops are marked
+// {BP:VAR_...}, apart from those of the first two parts.
+//
 // GUI subsystem, like every fixture.
 
 uses
@@ -119,6 +125,15 @@ type
   TNotify    = procedure(Value: Integer) of object;
   TTwice     = reference to function(const V: TR16; const Small: TR4; Copied: TR16; Tail: Integer): Integer;
 
+  TLevel     = (lvLow, lvMiddle, lvHigh);
+  TLevels    = set of TLevel;
+  TNumbers   = TArray<Integer>;
+  PCounter   = ^Integer;
+  PText      = ^string;
+  PNumbers   = ^TNumbers;
+  PPair      = ^TR8;
+  PReceiver  = ^TReceiver;
+
   TReceiver = class
     FLast: Integer;
     procedure Notify(Value: Integer);
@@ -128,6 +143,28 @@ type
 var
   GSum:     Integer;
   GTouched: Integer;
+
+  // What the -var part passes by reference.
+  GInteger:  Integer;
+  GByte:     Byte;
+  GInt64:    Int64;
+  GBoolean:  Boolean;
+  GChar:     Char;
+  GSingle:   Single;
+  GDouble:   Double;
+  GCurrency: Currency;
+  GNative:   NativeInt;
+  GLevel:    TLevel;
+  GLevels:   TLevels;
+  GText:     string;
+  GAnsi:     AnsiString;
+  GPointer:  PCounter;
+  GPair:     TR8;
+  GFive:     TIntegers5;
+  GNumbers:  TNumbers;
+  GObject:   TReceiver;
+  GIntf:     IInterface;
+  GVariant:  Variant;
 
 class operator TOwn4.Initialize(out Dest: TOwn4);
 begin
@@ -854,9 +891,212 @@ begin
   end;
 end;
 
+{ The variables themselves }
+
+procedure FillManaged(out Text: string; out Ansi: AnsiString; out Numbers: TNumbers; out Intf: IInterface; out Any: Variant);
+begin
+  Text    := 'caller';
+  UniqueString(Text);
+  Ansi    := 'ansi';
+  UniqueString(Ansi);
+  Numbers := [7, 8, 9];
+  Intf    := TInterfacedObject.Create;
+  Any     := 1234;
+end;
+
+procedure Var_Simple(var XInteger: Integer; var XByte: Byte; var XInt64: Int64; var XBoolean: Boolean;
+  var XChar: Char; var XSingle: Single; var XDouble: Double; var XCurrency: Currency; var XNative: NativeInt;
+  var XLevel: TLevel; var XLevels: TLevels);
+begin
+  Touch(XByte);
+  GSum := XInteger + XByte + XInt64 + Ord(XBoolean) + Ord(XChar) + Trunc(XSingle + XDouble + XCurrency) + XNative +
+    Ord(XLevel) + Ord(lvHigh in XLevels);
+  Touch(1); // {BP:VAR_SIMPLE}
+end;
+
+procedure Var_Larger(var XText: string; var XAnsi: AnsiString; var XPointer: PCounter; var XPair: TR8;
+  var XFive: TIntegers5; var XNumbers: TNumbers; var XObject: TReceiver; var XIntf: IInterface; var XVariant: Variant);
+begin
+  Touch(1);
+  GSum := Length(XText) + Length(XAnsi) + XPointer^ + XPair.Z + XFive[4] + XNumbers[0] + XObject.FLast +
+    Ord(XIntf <> nil) + Integer(XVariant);
+  Touch(1); // {BP:VAR_LARGER}
+end;
+
+procedure Out_Simple(out XInteger: Integer; out XByte: Byte; out XInt64: Int64; out XBoolean: Boolean;
+  out XChar: Char; out XSingle: Single; out XDouble: Double; out XCurrency: Currency; out XNative: NativeInt;
+  out XLevel: TLevel; out XLevels: TLevels);
+begin
+  Touch(XByte);
+  GSum := XInteger + XByte + XInt64 + Ord(XBoolean) + Ord(XChar) + Trunc(XSingle + XDouble + XCurrency) + XNative +
+    Ord(XLevel) + Ord(lvHigh in XLevels);
+  Touch(1); // {BP:VAR_SIMPLE}
+end;
+
+procedure Out_Larger(out XText: string; out XAnsi: AnsiString; out XPointer: PCounter; out XPair: TR8;
+  out XFive: TIntegers5; out XNumbers: TNumbers; out XObject: TReceiver; out XIntf: IInterface; out XVariant: Variant);
+begin
+  FillManaged(XText, XAnsi, XNumbers, XIntf, XVariant);
+  GSum := Length(XText) + Length(XAnsi) + XPointer^ + XPair.Z + XFive[4] + XNumbers[0] + XObject.FLast +
+    Ord(XIntf <> nil) + Integer(XVariant);
+  Touch(1); // {BP:VAR_LARGER}
+end;
+
+procedure Ref_Simple(const [ref] XInteger: Integer; const [ref] XByte: Byte; const [ref] XInt64: Int64; const [ref] XBoolean: Boolean;
+  const [ref] XChar: Char; const [ref] XSingle: Single; const [ref] XDouble: Double; const [ref] XCurrency: Currency; const [ref] XNative: NativeInt;
+  const [ref] XLevel: TLevel; const [ref] XLevels: TLevels);
+begin
+  Touch(XByte);
+  GSum := XInteger + XByte + XInt64 + Ord(XBoolean) + Ord(XChar) + Trunc(XSingle + XDouble + XCurrency) + XNative +
+    Ord(XLevel) + Ord(lvHigh in XLevels);
+  Touch(1); // {BP:VAR_SIMPLE}
+end;
+
+procedure Ref_Larger(const [ref] XText: string; const [ref] XAnsi: AnsiString; const [ref] XPointer: PCounter; const [ref] XPair: TR8;
+  const [ref] XFive: TIntegers5; const [ref] XNumbers: TNumbers; const [ref] XObject: TReceiver; const [ref] XIntf: IInterface; const [ref] XVariant: Variant);
+begin
+  Touch(1);
+  GSum := Length(XText) + Length(XAnsi) + XPointer^ + XPair.Z + XFive[4] + XNumbers[0] + XObject.FLast +
+    Ord(XIntf <> nil) + Integer(XVariant);
+  Touch(1); // {BP:VAR_LARGER}
+end;
+
+// const without [ref]: the slot is the parameter itself.
+procedure Constants(const ZText: string; const ZAnsi: AnsiString; const ZPointer: PCounter; const ZNumbers: TNumbers;
+  const ZObject: TReceiver; const ZIntf: IInterface; const ZOpen: array of Integer);
+begin
+  Touch(1);
+  GSum := Length(ZText) + Length(ZAnsi) + ZPointer^ + ZNumbers[0] + ZObject.FLast + Ord(ZIntf <> nil) + ZOpen[1]; // {BP:VAR_CONSTANTS}
+end;
+
+// Pointers by value: recorded with the types the parameters above are recorded
+// with, and each is its own variable.
+procedure Pointers(YInteger: PCounter; YByte: PByte; YText: PText; YPair: PPair; YObject: PReceiver; const YNumbers: PNumbers);
+begin
+  Touch(1);
+  GSum := YInteger^ + YByte^ + Length(YText^) + YPair.Z + YObject^.FLast + YNumbers^[0]; // {BP:VAR_POINTERS}
+end;
+
+procedure RunEveryKind;
+begin
+  GInteger  := 41;
+  GByte     := 42;
+  GInt64    := 43;
+  GBoolean  := True;
+  GChar     := 'k';
+  GSingle   := 1.5;
+  GDouble   := 2.5;
+  GCurrency := 3.5;
+  GNative   := 44;
+  GLevel    := lvMiddle;
+  GLevels   := [lvLow, lvHigh];
+  GPointer  := @GInteger;
+  GPair.X   := 11;
+  GPair.Z   := 13;
+  for var I := 0 to 4 do
+    GFive[I] := 10 * (I + 1);
+  GObject := TReceiver.Create;
+  try
+    GObject.FLast := 45;
+    FillManaged(GText, GAnsi, GNumbers, GIntf, GVariant);
+    Var_Simple(GInteger, GByte, GInt64, GBoolean, GChar, GSingle, GDouble, GCurrency, GNative, GLevel, GLevels);
+    Var_Larger(GText, GAnsi, GPointer, GPair, GFive, GNumbers, GObject, GIntf, GVariant);
+    Out_Simple(GInteger, GByte, GInt64, GBoolean, GChar, GSingle, GDouble, GCurrency, GNative, GLevel, GLevels);
+    Out_Larger(GText, GAnsi, GPointer, GPair, GFive, GNumbers, GObject, GIntf, GVariant);
+    Ref_Simple(GInteger, GByte, GInt64, GBoolean, GChar, GSingle, GDouble, GCurrency, GNative, GLevel, GLevels);
+    Ref_Larger(GText, GAnsi, GPointer, GPair, GFive, GNumbers, GObject, GIntf, GVariant);
+    Pointers(@GInteger, @GByte, @GText, @GPair, @GObject, @GNumbers);
+    Constants(GText, GAnsi, GPointer, GNumbers, GObject, GIntf, [21, 22, 23]);
+  finally
+    GObject.Free;
+  end;
+end;
+
+// A var parameter over nothing, and over an address no memory is at.
+procedure NoVariable(var Counter: Integer; var Text: string; var Numbers: TNumbers);
+begin
+  if @Counter <> nil then
+    Touch(1);
+  if @Text <> nil then
+    Touch(1);
+  if @Numbers <> nil then
+    Touch(1);
+  GSum := 0; // {BP:VAR_NOTHING}
+end;
+
+// Counter is written here, and by the caller once this has returned.
+procedure Bump(var Counter: Integer; const [ref] Pair: TR8);
+begin
+  Touch(1); // {BP:VAR_ARM}
+  Counter := Counter + 1;
+  Touch(Pair.X);
+end;
+
+// The variable is two routines up.
+procedure BumpThrough(var Counter: Integer; const [ref] Pair: TR8);
+begin
+  Bump(Counter, Pair);
+  Touch(1);
+end;
+
+// The variable is this routine's own parameter: it ends with this routine.
+procedure BumpACopy(Counter: Integer);
+begin
+  Bump(Counter, GPair);
+  Counter := Counter + 10;
+  Touch(Counter);
+end;
+
+procedure BumpACallersVariable;
+var
+  Mine: Integer;
+begin
+  Mine := 100;
+  Bump(Mine, GPair);
+  Mine := 200;
+  Touch(Mine);
+  BumpThrough(Mine, GPair);
+  Mine := 300;
+  Touch(Mine);
+end;
+
+// Writes the stack the routines before it used.
+procedure ReuseTheStack;
+var
+  Filler: array[0..255] of Integer;
+begin
+  for var I := 0 to 255 do
+    Filler[I] := I;
+  Touch(Filler[7]); // {BP:VAR_GONE}
+end;
+
+procedure RunLifetimes;
+begin
+  GInteger := 41;
+  Bump(GInteger, GPair);
+  GInteger := 50;
+  GObject  := TReceiver.Create;
+  try
+    GObject.FLast := 60;
+    Bump(GObject.FLast, GPair);
+    GObject.FLast := 70;
+    BumpACallersVariable;
+    ReuseTheStack;
+    BumpACopy(80);
+    ReuseTheStack;
+  finally
+    GObject.Free;
+  end;
+end;
+
 begin
   if ParamStr(1) = '-shapes' then
     RunShapes
+  else if ParamStr(1) = '-var' then begin
+    RunEveryKind;
+    NoVariable(PCounter(nil)^, PText(nil)^, PNumbers(16)^);
+    RunLifetimes;
+  end
   else
     RunRecords;
 end.

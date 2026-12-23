@@ -306,6 +306,52 @@ On a large application (files only): x86 17,524 pointers, 42,981 values, 12 not
 settled; x64 19,195 pointers, 44,737 values, none unsettled. The 12 are optimized
 stdcall methods that implement an interface, such as `QueryInterface(IID: TGUID)`.
 
+### `var X: T` and `X: ^T` have the same record — measured
+
+Measured 2026-12-23 (`ParameterSample -var`, `DevTools\ParamPassingProbe`). A
+`var`, `out` or `[ref] const` parameter is typed `^T`, and so is a pointer passed by
+value: neither the record nor the declared list of the signature tells them
+apart. The mangled name does.
+
+- **dcc32**: `r` before the type is a reference (`rx` for `[ref] const`), `p` a
+  pointer, `tN` repeats parameter N. **A name longer than 255 characters is cut**
+  and ends in a hash, so the last parameters of a long list are not stated.
+- **dcc64**: the Itanium encoding, `R` a reference, `P` a pointer
+  (`_ZN4Unit4ProcERiPi`). A repeated type is a number in the list of the types met
+  so far, templates included, so the whole name has to be read.
+- A nested routine has a bare name, and a method that implements an interface has
+  no parameter list: nothing states it there.
+- `^void` (`$0403` on x86, `$0603` on x64) is an untyped `var X`, and `var X:
+  Currency` too. The type of such a parameter is not recorded.
+- An open array is a pointer to its element, like `^T`; its mangled form is a
+  pointer, and a dynamic array's never is.
+- The declared list of a constructor starts with a Boolean the source does not
+  show.
+- For a `[ref] const` of an enumeration dcc32 passes the address of a COPY made by
+  the caller (`mov al,[X]; mov [ebp-8],al; lea eax,[ebp-8]; push eax`).
+
+### What a routine returns — measured
+
+Measured 2026-12-23 on every routine of `TestTarget` (22,554 on x64, 20,678 on
+x86) and on a program with one function per type. The first dword of
+`LF_PROCEDURE` and `LF_MFUNCTION` is the id of the result type; 3 (void) is a
+procedure or a constructor. The `Result` local settles how it comes back: typed as
+the signature says, in a register; typed as a pointer to that, through a hidden
+pointer. A function that never mentions its result has no `Result` local when that
+goes through the hidden pointer (x64), and the type decides:
+
+| type | comes back |
+|---|---|
+| string, dynamic array, interface, `Variant`, method pointer, `ShortString` | hidden pointer |
+| record, static array, set of 1, 2, 4 bytes (8 too on x64), holding nothing managed | register, `RAX` even for a record of a float |
+| the same of any other size, or holding something managed | hidden pointer |
+| ordinal, pointer, class, class reference, procedural pointer | register |
+
+The two agree in every routine measured but one kind: a record with operators
+(`TPtrWrapper`) is not decided by its type, only by the local. A class and an
+interface share leaf 4: an interface is one pointer long and its ancestry does not
+lead to `TObject`. Implemented by `TTD32FileReader.TryGetRoutineResult`.
+
 ### How the line tables are stored — and what they used to cost
 
 Two tables come out of `SST_SOURCE_MODULE`: RVA → (file, line), and

@@ -1459,11 +1459,7 @@ begin
         SendToolError(IdJson, AccessErr);
         Exit;
       end;
-      var Spec: TDataBpSpec;
-      Spec             := Default(TDataBpSpec);
-      Spec.Expression  := Expr;
-      Spec.SizeBytes   := ArgInt('size', 0);
-      Spec.WriteOnly   := WriteOnly;
+      var Spec := FSession.DataBreakpointSpecFor(Expr, ArgInt('size', 0), WriteOnly);
       Inc(FNextDataBpOwnId);
       FDataBpSpecs  := FDataBpSpecs  + [Spec];
       FDataBpOwnIds := FDataBpOwnIds + ['wp' + IntToStr(FNextDataBpOwnId)];

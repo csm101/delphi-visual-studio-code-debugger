@@ -495,7 +495,11 @@ function DataBreakpointToJson(const Bp: TSessionDataBreakpoint; const OwnId: str
 begin
   Result := TJSONObject.Create;
   Result.AddPair('id', OwnId);
-  Result.AddPair('expression', Bp.Expression);
+  // What the user wrote; Expression may be the address it was resolved to.
+  if Bp.DisplayName <> '' then
+    Result.AddPair('expression', Bp.DisplayName)
+  else
+    Result.AddPair('expression', Bp.Expression);
   Result.AddPair('size', TJSONNumber.Create(Bp.SizeBytes));
   Result.AddPair('access', DataBpAccessName(Bp.WriteOnly));
   Result.AddPair('verified', TJSONBool.Create(Bp.Verified));

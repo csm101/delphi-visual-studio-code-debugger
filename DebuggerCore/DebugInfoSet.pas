@@ -211,6 +211,11 @@ type
     // answers; TD32). Types only -- an ARGLIST carries no names.
     function  TryGetProcSignatureByRva(Rva: UInt64;
                 out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
+    /// <summary>What the routine owning an address returns, from the first format that says.</summary>
+    /// <param name="Rva">An address inside the routine.</param>
+    /// <param name="Info">Its result.</param>
+    /// <returns>False when no loaded format has its signature.</returns>
+    function  TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
     function  GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
     // Delphi TTypeKind of what a POINTER type id leads to; 0 when unknown or
     // not a pointer. The only way to separate a dynamic array from a plain
@@ -1351,13 +1356,19 @@ begin
             // Without merging it, whichever provider happened to be the base
             // decided -- and it differs by bitness, so `var AResult: Integer`
             // was dereferenced on x64 and displayed as its POINTER on x86.
-            if A.Kind = lkVarParam then
-              Locals[Idx].Kind := lkVarParam;
+            // A provider that states it for the routine at this address is not
+            // overruled by one that was asked by name.
+            var Stated := Locals[Idx].DeclaredPassing <> dpUnstated;
+            if not Stated then begin
+              Locals[Idx].DeclaredPassing := A.DeclaredPassing;
+              if A.Kind = lkVarParam then
+                Locals[Idx].Kind := lkVarParam;
+            end;
             // Resolved type kinds, same rule: 0 means the provider could not
             // tell, not that there is nothing to tell.
-            if A.TypeKind <> 0 then
+            if (A.TypeKind <> 0) and not (Stated and (Locals[Idx].TypeKind <> 0)) then
               Locals[Idx].TypeKind := A.TypeKind;
-            if A.PointeeKind <> 0 then
+            if (A.PointeeKind <> 0) and not Stated then
               Locals[Idx].PointeeKind := A.PointeeKind;
             var Cur := Locals[Idx].TypeHint;
             var DupCount: Integer;
@@ -1712,6 +1723,15 @@ begin
   for var P in FSigProviders do
     if P.TryGetProcSignatureByRva(Rva, Params, HasSelf) then
       Exit(True);
+end;
+
+function TDebugInfoSet.TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
+begin
+  Info := Default(TRoutineResult);
+  for var P in FSigProviders do
+    if P.TryGetRoutineResult(Rva, Info) then
+      Exit(True);
+  Result := False;
 end;
 
 function TDebugInfoSet.GetParentClassName(const ClassName: string;

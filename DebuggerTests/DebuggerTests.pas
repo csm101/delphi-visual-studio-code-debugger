@@ -5374,21 +5374,25 @@ end;
 procedure TDebuggerTests.Test_Eval_SmallRecordReturn_NotZero;
 var
   FrameId, LocalsRef: Integer;
-  Resp: TJSONObject;
-  Display: string;
+
+  function ResultOf(const Expr: string): string;
+  begin
+    var Resp := FClient.Evaluate(Expr, FrameId);
+    try
+      Result := Resp.GetValue<string>('result', '');
+    finally
+      Resp.Free;
+    end;
+  end;
+
 begin
   StartSession('EVAL_BODY', FrameId, LocalsRef);
   // TSmallPt = record X, Y: Integer end -> 8 bytes -> returned packed in RAX as
-  // (Y shl 32) or X. MakeSmallPt(3,4) = $0000000400000003 = 17179869187.
-  Resp := FClient.Evaluate('MakeSmallPt(3,4)', FrameId);
-  try
-    Display := Resp.GetValue<string>('result', '');
-    Assert.IsTrue(Display.Contains('17179869187'),
-      'a small POD record result must come from RAX (packed X=3,Y=4), not the ' +
-      'zeroed var-out slot; got: ' + Display);
-  finally
-    Resp.Free;
-  end;
+  // (Y shl 32) or X: its fields are read from there, not from the zeroed var-out
+  // slot.
+  Assert.IsTrue(ResultOf('MakeSmallPt(3,4)').Contains('TSmallPt'), 'shown as ' + ResultOf('MakeSmallPt(3,4)'));
+  Assert.IsTrue(ResultOf('MakeSmallPt(3,4).X').StartsWith('3'), 'X reads ' + ResultOf('MakeSmallPt(3,4).X'));
+  Assert.IsTrue(ResultOf('MakeSmallPt(3,4).Y').StartsWith('4'), 'Y reads ' + ResultOf('MakeSmallPt(3,4).Y'));
 end;
 
 procedure TDebuggerTests.Test_Eval_Method_Double;

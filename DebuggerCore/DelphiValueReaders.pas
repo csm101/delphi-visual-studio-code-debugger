@@ -1297,17 +1297,12 @@ end;
 function TDelphiValueReader.FormatLocalType(const V: TLocalValue): string;
 var
   Sign: string;
-  KindStr: string;
 begin
   if V.RbpOffset >= 0 then Sign := '+' else Sign := '-';
-  case V.Kind of
-    lkVarParam: KindStr := 'var ';
-  else          KindStr := '';
-  end;
   if V.TypeHint <> '' then
-    Result := KindStr + V.TypeHint
+    Result := V.TypeHint
   else
-    Result := KindStr + Format('@[rbp%s%d]', [Sign, Abs(V.RbpOffset)]);
+    Result := Format('@[rbp%s%d]', [Sign, Abs(V.RbpOffset)]);
 end;
 
 function UntypedBytesNote(const V: TLocalValue): string;
@@ -1844,22 +1839,16 @@ begin
   // Variant is a 24-byte TVarData record. On Win64 the ABI passes
   // every variant parameter by reference (the slot holds a pointer to
   // the caller's TVarData); in-body Variant locals live inline at the
-  // negative RBP offset. CollectLocalsForFrame promotes Variant
-  // parameters to lkVarParam so the dispatch here stays simple:
-  //   lkVarParam  -> indirect (slot is a pointer to TVarData).
-  //   lkLocal     -> direct (slot IS the 24-byte TVarData).
+  // negative RBP offset. CollectLocalsForFrame follows the reference, so
+  // Address is the TVarData in both cases.
   // Variant, OleVariant, TVarData, AND any distinct alias (`type NX = type
   // Variant`). Resolve the KIND so an alias is decoded, not rendered as the raw
   // TVarData VType word (258 for a varUString). TVarData is matched by name
   // because it is a record, not a variant kind.
   if (V.TypeHint = 'TVarData') or
      ((DebugInfo <> nil) and (DebugInfo.LookupTypeKind(V.TypeHint) = TK_VARIANT)) or
-     SameText(V.TypeHint, 'Variant') or SameText(V.TypeHint, 'OleVariant') then begin
-    if V.Kind = lkVarParam then
-      Exit(FormatVariantAt(V.RawValue))
-    else
-      Exit(FormatVariantAt(V.Address));
-  end;
+     SameText(V.TypeHint, 'Variant') or SameText(V.TypeHint, 'OleVariant') then
+    Exit(FormatVariantAt(V.Address));
   // Auto-recovery for Variant locals mis-typed by the RSM compiler as a
   // primitive. Two complementary signals are used:
   //
@@ -1878,7 +1867,8 @@ begin
   //       locals list) or smaller than 24. Whitelists only the base
   //       types whose payload is strong enough to distinguish from a
   //       same-named integer field.
-  if (V.Address <> 0) and (V.Kind = lkLocal) and
+  // Neither says anything about a variable reached by reference.
+  if (V.Address <> 0) and (V.SlotAddress = 0) and
      ((V.TypeHint = '') or
       SameText(V.TypeHint, 'Byte')     or SameText(V.TypeHint, 'ShortInt') or
       SameText(V.TypeHint, 'Word')     or SameText(V.TypeHint, 'SmallInt') or
@@ -1945,34 +1935,13 @@ begin
   // Strings in Delphi are pointer-sized handles to their character buffer.
   // The stack slot holds the pointer directly (not a pointer-to-pointer).
   var StrFmt := FormatStringByPointer(V.RawValue, V.TypeHint);
-  if (V.Kind = lkLocal) and (StrFmt <> '') then
+  if StrFmt <> '' then
     Exit(StrFmt);
-
-  if V.Kind = lkVarParam then begin
-    if V.DerefValid then begin
-      // The stack slot is a pointer to the real value. Format the deref'd value.
-      var Inner := FormatStringByPointer(V.DerefValue, V.TypeHint);
-      if Inner <> '' then
-        Exit(Format('%s  (param via 0x%x)', [Inner, V.RawValue]));
-      // `out X: T` / `var X: T` parameters arrive tagged `^T` by TD32.
-      // Strip the leading `^` so FormatTyped sees the inner primitive
-      // (Integer, Boolean, ...) and renders the deref'd value with the
-      // right width / sign instead of falling through to the generic
-      // Int64 fallback.
-      var InnerType := V.TypeHint;
-      if (Length(InnerType) >= 2) and (InnerType[1] = '^') then
-        InnerType := Copy(InnerType, 2, MaxInt);
-      Exit(Format('%s  (param via 0x%x)',
-        [FormatTyped(V.DerefValue, InnerType), V.RawValue]));
-    end;
-    Exit(Format('@0x%x (deref failed)', [V.RawValue]));
-  end;
 
   // Dynamic-array local: render in Pascal `[...]` notation. An empty (nil)
   // array shows `[]` instead of `0  (0x0)`; a live one previews its elements
-  // instead of surfacing the raw data pointer as a giant integer. Restricted
-  // to body locals (lkLocal): var/out `^T` parameters were handled above.
-  if V.Kind = lkLocal then begin
+  // instead of surfacing the raw data pointer as a giant integer.
+  begin
     var ElemType := DynArrayElemType(V.TypeHint);
     // `TArray<E>` and `array of E` say what they are. `^E` does NOT -- TD32
     // flattens a dynamic array to exactly the spelling of a genuine typed
@@ -1994,7 +1963,7 @@ begin
     end;
   end;
 
-  if (V.Kind = lkLocal) and IsStaticArrayName(V.TypeHint) then
+  if IsStaticArrayName(V.TypeHint) then
     Exit(FormatStaticArray(V.TypeHint));
 
   // Enum / set display via RSM TypeInfo metadata.

@@ -328,7 +328,10 @@ already holds the slots), never silently dropped. The session must be
   one rule: a bare identifier is watched at its own storage, `@X` is already an
   address, anything else is watched where IT lives. So `Arr[High(Arr)]` watches
   the last element and `@Rec.Buf[0]` the first byte of a buffer: the targets a
-  "who writes past my array" hunt needs, which belong to no variable at all),
+  "who writes past my array" hunt needs, which belong to no variable at all.
+  `@Counter` watches a local, or for a parameter passed by reference the caller's
+  variable; if that lies on a stack, the watchpoint is removed when its frame
+  exits. An expression is resolved once, in the frame of the stop),
   `size` (1/2/4/8, address must
   already be aligned), `access` (`"write"`, or `"readWrite"` to also catch
   reads — it ALSO fires on writes, it does not filter them out; `"read"`
@@ -427,7 +430,10 @@ the session to be stopped.
   with **Delphi's own operator precedence**: `and` binds with `*`, `or`/`xor`
   with `+`, both tighter than any comparison, so `(a > 1) and (b < 2)` needs its
   parentheses here exactly as in source. String comparison compares characters,
-  not heap pointers),
+  not heap pointers. Operands Delphi refuses are refused, `SomeString + 1` for one.
+  For a parameter passed by reference `address` and `sizeBytes` are those of the
+  caller's variable. A call whose result type is not recorded answers with the raw
+  register, labelled, and no `type`; with arguments it is not made),
   `get_exception_details`,
   `get_debuggee_output` (the program's output: its `OutputDebugString` text and,
   for a console program, what it wrote to stdout and stderr; a console program's

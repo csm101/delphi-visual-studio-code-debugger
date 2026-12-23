@@ -234,8 +234,6 @@ type
     Kind:       TLocalKind;
     RawValue:   UInt64;
     ValueValid: Boolean;
-    DerefValue: UInt64;
-    DerefValid: Boolean;
     ParamStatus: TSymbolParamStatus;
                              // Parameter, body local, or not stated by any
                              // provider. Decides a question the TYPE cannot: an
@@ -275,9 +273,9 @@ type
     TypeInfoAddr: UInt64;    // The type's RTTI in the debuggee, 0 = none known.
     SlotAddress: UInt64;     // 0 = the value is in its own slot, at Address.
                              // Otherwise the parameter was passed by reference
-                             // under the type of the value (a const record, for
-                             // one): the slot at SlotAddress holds the pointer
-                             // and Address is where the value is.
+                             // (a var parameter, a const record): the slot at
+                             // SlotAddress holds the pointer, and Address,
+                             // TypeHint and RawValue are the variable's.
   end;
 
   // WHICH mechanism produced a frame. Diagnostic only -- nothing branches on it

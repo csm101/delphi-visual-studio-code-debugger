@@ -41,6 +41,18 @@ type
     spUndecided
   );
 
+  /// <summary>How a parameter was declared, for a type both forms are recorded
+  /// with: <c>^Integer</c> is a <c>var Integer</c> and a <c>PInteger</c> alike.</summary>
+  TDeclaredPassing = (
+    /// <summary>No format says.</summary>
+    dpUnstated,
+    /// <summary>By value: a <c>^Integer</c> is a pointer variable.</summary>
+    dpByValue,
+    /// <summary><c>var</c>, <c>out</c> or <c>[ref] const</c>: the slot holds the
+    /// address of the caller's variable.</summary>
+    dpByReference
+  );
+
   TLocalSymbol = record
     Name:            string;
     RbpOffset:       Integer;    // signed offset from RBP; may be negative (locals) or positive (parameters)
@@ -70,6 +82,10 @@ type
     // pointer: the address of the first instruction after the store. 0 when it
     // is not that case.
     SlotStoredRva:   UInt64;
+    // Whether a parameter is the caller's variable. When TD32 says it is, Type*
+    // describe the variable, not the pointer the record has, and SlotContent is
+    // spPointer.
+    DeclaredPassing: TDeclaredPassing;
     Kind:            TLocalKind;
     TypeHint:        string;     // optional type name, empty if unknown
     UseDirectOffset: Boolean;    // True for TYPEREF_MARKER_MAIN ($46) locals: RbpOffset is the direct RBP slot, not RSM-encoded (no div-2/FrameSize)
@@ -677,6 +693,33 @@ type
     SlotContent: TSlotContent;
   end;
 
+  /// <summary>How a routine hands its result back.</summary>
+  TResultPassing = (
+    /// <summary>The debug information does not settle it.</summary>
+    rpUnknown,
+    /// <summary>It has none: a procedure.</summary>
+    rpNone,
+    /// <summary>In a register, or on the FPU stack for a float on x86.</summary>
+    rpRegister,
+    /// <summary>Written where a hidden argument points: the caller must pass one.</summary>
+    rpHiddenPointer);
+
+  /// <summary>What a routine returns, from its own signature.</summary>
+  TRoutineResult = record
+    /// <summary>How it comes back.</summary>
+    Passing:  TResultPassing;
+    /// <summary>The id of its type in the format that answered.</summary>
+    TypeId:   Cardinal;
+    /// <summary>The name of its type, '' when the type has none.</summary>
+    TypeName: string;
+    /// <summary>The TTypeKind of its type, 0 when not known.</summary>
+    Kind:     Byte;
+    /// <summary>The size of its type in bytes, 0 when not known.</summary>
+    Size:     Integer;
+    /// <summary>True for a constructor, which takes a flag its declaration does not show.</summary>
+    IsConstructor: Boolean;
+  end;
+
   // Decode a class method's DECLARED parameters from the type tables (TD32:
   // LF_METHOD -> LF_METHODLIST -> LF_MFUNCTION -> LF_ARGLIST). The implicit Self
   // is NOT included in Params; HasSelf reports whether the method takes one (so
@@ -706,7 +749,16 @@ type
     // of type ids. Self is excluded from Params and reported by HasSelf.
     function TryGetProcSignatureByRva(Rva: UInt64;
       out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
+    // What the routine owning this RVA returns, and how.
+    function TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
   end;
+
+/// <summary>Whether a set, a record or a static array of this size comes back in a register.
+/// One that holds something to finalize never does.</summary>
+/// <param name="Size">Its size in bytes.</param>
+/// <param name="Is64Bit">True for a 64-bit target.</param>
+/// <returns>True for 1, 2 and 4 bytes, and for 8 in a 64-bit target.</returns>
+function FitsAResultRegister(Size: Integer; Is64Bit: Boolean): Boolean;
 
 /// <summary>A class name reduced to what the RTTI and every symbol format agree on: lower
 /// case, without unit or enclosing class, and with a generic's arity in place of its arguments
@@ -720,6 +772,11 @@ function ClassNameKey(const Name: string): string;
 function IsGenericClassName(const Name: string): Boolean;
 
 implementation
+
+function FitsAResultRegister(Size: Integer; Is64Bit: Boolean): Boolean;
+begin
+  Result := (Size in [1, 2, 4]) or (Is64Bit and (Size = 8));
+end;
 
 function ClassNameKey(const Name: string): string;
 begin

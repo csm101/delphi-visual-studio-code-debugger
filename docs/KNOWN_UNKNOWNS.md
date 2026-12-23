@@ -402,9 +402,11 @@ identifiers. Not blocking any current test.
   (`ModuleIsLib`, …). Length and meaning of the payload after the tag
   are unknown; the parser captures the name and abandons the rest. The type of
   such a variable is therefore reported as not known when TD32 is absent.
-- **Parameter-kind tags** — `0x20` (local), `0x22` (var/ref parameter),
-  and `0x23` (out parameter, used for the hidden `Result` slot of
-  var-out functions) are confirmed. `0x21` is suspected to be `const`
+- **Parameter-kind tags** — `0x20` (local), `0x22` (`var` parameter),
+  and `0x23` (the `Result` of a function that returns through a hidden pointer)
+  are confirmed. Not recognised by the reader: `out`, `[ref] const` and the
+  stack parameters of Win32. In a program without TD32 such a parameter is not
+  followed to the caller's variable. `0x21` is suspected to be `const`
   parameter; not yet observed in the wild.
 - **Trailing 4-byte hash on `0x66` / `0x67` records** — assumed to be a
   hash. Algorithm (CRC32? FNV?) and what it hashes (the name? the
@@ -611,10 +613,9 @@ FIXED:
   ABI returns a POD record of size ≤8 bytes PACKED IN RAX — so the callee never
   wrote the slot and the watch showed a bogus zero (inserting the slot also shifted
   the user args by one register). Now size-routed: ≤8 bytes takes no slot argument
-  and reads RAX (presented as a packed `Int64`); managed records and >8 bytes keep
-  the slot; unknown size keeps the previous behaviour. Test
-  `Test_Eval_SmallRecordReturn_NotZero`. FOLLOW-UP: expanding such a
-  register-returned record field-by-field (it currently shows as a packed integer).
+  and reads RAX; managed records and >8 bytes keep
+  the slot. Test `Test_Eval_SmallRecordReturn_NotZero`. Such a record was shown as a
+  packed `Int64` until 0.10.1; its fields are readable now.
 
 FIXED (was: typeless MAP-only global reads 8 bytes) — 2026-08-02. Confirmed on a
 purpose-built fixture rather than argued from the code: `MapOnlyGlobals.dpr` is
@@ -2143,18 +2144,28 @@ Found 2026-12-22. The first two concern programs without TD32.
   and for casts. What only a class description has is refused.
 - **An `.rsm`-only field with attributes has a longer trailer** and is not
   listed by the `.rsm` reader. RTTI supplies it when it has the field.
-- **The result type of an explicit call is assumed when it is not recorded.**
-  `Generic.GetPList()` is shown as an `Integer`; read through its property
-  (`Generic.PList`) the same getter has its type. The answer should be a refusal.
-- **Arithmetic on a string is pointer arithmetic**: `SomeString + 1` answers a
-  number instead of refusing.
-- **The address of a `var` parameter looks wrong in two places.** Read in the
-  code, not reproduced: `TDebugSession.GetDataBreakpointInfo` takes
-  `TLocalValue.DerefValue` for the address of the caller's variable, and
-  `EvaluateForFrame` takes `TExprValue.RawValue` when `DerefPtr` is set. Both are
-  the variable's VALUE; the address is `RawValue` of the first and `Address` of the
-  second. A watchpoint, and a memory view opened from a watch, would be on the
-  wrong bytes.
+
+## Found while fixing the address of a `var` parameter — OPEN
+
+Found 2026-12-23. `TD32_FORMAT_NOTES.md`, "`var X: T` and `X: ^T` have the same
+record", has the facts.
+
+- **A parameter whose passing nothing states.** In a nested routine, a pointer to a
+  simple type is taken for a `var` parameter: right for `var X: Integer`, and a
+  `PInteger` passed by value is shown as the integer it points to. A parameter
+  behind the cut of a long dcc32 name, when its type is not simple, is shown as
+  the pointer it is recorded as (`XVariant: ^Variant`).
+- **Pointer arithmetic counts bytes.** `PInteger + 1` adds 1, not 4, and shows an
+  `Int64`.
+- **`PInteger(X)^` fails** (`<deref failed at $0>`), and so do casts to the pointer
+  types of the RTL the debug information does not name (`<PChar not found>`).
+- **A global that is a dynamic array** evaluates as a pointer; a local or a
+  parameter of the same type shows its elements.
+- **An enumeration has no watch width**: `dataBreakpointInfo` refuses it for want of
+  a size, though it has one.
+- **Without TD32 a call with arguments is refused** when its result is not
+  recorded, procedures and `IntToStr` included: a `.rsm` does not tell a procedure
+  from a function whose `Result` has no record.
 
 ## Profiler and code coverage — what the plan still assumes
 

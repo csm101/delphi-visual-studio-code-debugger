@@ -90,6 +90,11 @@ type
     [Test] procedure DataBreakpoint_LocalRefusedWithReason;
     [Test] procedure DataBreakpoint_SlotExhaustion_RefusesFifthWithEngineMessage;
     [Test] procedure DataBreakpoint_ListAndRemove_ClearsHardwareSlotForReal;
+    /// <summary>A var parameter, on both bitnesses: evaluate_expression answers with
+    /// the address and the size of the caller's variable, and set_data_breakpoint
+    /// takes `@Counter` as that address; the bare name is a local, and
+    /// refused.</summary>
+    [Test] procedure DataBreakpoint_OnAVarParameter_WatchesTheCallersVariable;
     // docs/DISASSEMBLY_PLAN.md increment 4: MCP `disassemble`.
     [Test] procedure Disassemble_Forward_ReturnsDecodedInstructionsAtStopAddress;
     [Test] procedure Disassemble_ViaFrameIndex_MatchesAddressForm;
@@ -2499,6 +2504,83 @@ begin
     C.CallTool('terminate_debuggee', nil).Free;
   finally
     C.Free;
+  end;
+end;
+
+procedure TMcpE2ETests.DataBreakpoint_OnAVarParameter_WatchesTheCallersVariable;
+const
+  VAR_SOURCE = 'ParameterSample.dpr';
+
+  function Arm(C: TMcpTestClient; const Expression: string): TJSONObject;
+  begin
+    var Request := TJSONObject.Create;
+    Request.AddPair('expression', Expression);
+    Request.AddPair('size', TJSONNumber.Create(4));
+    Request.AddPair('access', 'write');
+    Result := C.CallTool('set_data_breakpoint', Request) as TJSONObject;
+  end;
+
+  function Evaluated(C: TMcpTestClient; const Expression: string): TJSONObject;
+  begin
+    var Request := TJSONObject.Create;
+    Request.AddPair('expression', Expression);
+    Result := C.CallTool('evaluate_expression', Request) as TJSONObject;
+  end;
+
+begin
+  for var Bitness in ['Win32', 'Win64'] do begin
+    var C := TMcpTestClient.Start(McpExe);
+    try
+      C.Call('initialize', nil).Free;
+      var LaunchArgs := TJSONObject.Create;
+      LaunchArgs.AddPair('program', TargetDir + Bitness + '\Debug\ParameterSample.exe');
+      LaunchArgs.AddPair('sourceRoot', TargetDir);
+      LaunchArgs.AddPair('args', '-var');
+      C.CallTool('launch_debuggee', LaunchArgs).Free;
+      var BpArgs := TJSONObject.Create;
+      BpArgs.AddPair('sourceFile', VAR_SOURCE);
+      BpArgs.AddPair('line', TJSONNumber.Create(MarkerLine(VAR_SOURCE, 'VAR_ARM')));
+      C.CallTool('set_breakpoint', BpArgs).Free;
+      C.CallTool('continue_and_wait', nil).Free;
+
+      var Variable  := Evaluated(C, 'GInteger');
+      var Parameter := Evaluated(C, 'Counter');
+      try
+        Assert.AreEqual(Variable.GetValue<string>('address', 'none'), Parameter.GetValue<string>('address', ''),
+          Bitness + ': ' + Parameter.ToJSON);
+        Assert.AreEqual(4, Parameter.GetValue<Integer>('sizeBytes', 0), Bitness + ': ' + Parameter.ToJSON);
+      finally
+        Variable.Free;
+        Parameter.Free;
+      end;
+
+      var Bare := Arm(C, 'Counter');
+      try
+        Assert.IsFalse(Bare.GetValue<Boolean>('verified', True), Bitness + ': ' + Bare.ToJSON);
+        Assert.IsTrue(Bare.GetValue<string>('message', '').ToLower.Contains('local'), Bitness + ': ' + Bare.ToJSON);
+      finally
+        Bare.Free;
+      end;
+      var Armed := Arm(C, '@Counter');
+      try
+        Assert.IsTrue(Armed.GetValue<Boolean>('verified', False), Bitness + ': ' + Armed.ToJSON);
+        Assert.AreEqual('@Counter', Armed.GetValue<string>('expression', ''), Bitness + ': ' + Armed.ToJSON);
+      finally
+        Armed.Free;
+      end;
+      for var Written in ['$29 -> $2A', '$2A -> $32'] do begin
+        var Stop := C.CallTool('continue_and_wait', nil) as TJSONObject;
+        try
+          Assert.AreEqual('dataBreakpoint', Stop.GetValue<string>('stopReason', ''), Bitness + ': ' + Written);
+          Assert.IsTrue(Stop.GetValue<string>('dataBreakpointDescription', '').Contains(Written), Bitness + ': ' + Stop.ToJSON);
+        finally
+          Stop.Free;
+        end;
+      end;
+      C.CallTool('terminate_debuggee', nil).Free;
+    finally
+      C.Free;
+    end;
   end;
 end;
 

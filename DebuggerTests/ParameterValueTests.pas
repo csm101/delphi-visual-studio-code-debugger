@@ -59,6 +59,36 @@ type
     // Mangled names of dcc32, every convention and a back reference.
     [Test]
     procedure MangledParametersX86_ReadsHowEachIsPassed;
+
+    // Mangled names of dcc64: references, pointers, substitutions, templates
+    // and a constructor.
+    [Test]
+    procedure MangledParametersX64_ReadsHowEachIsPassed;
+
+    // A var, out or [ref] const parameter of every kind IS the caller's
+    // variable: its value, its address, where its data is, its size and `@` are
+    // those of the variable, and none of them is made of the variable's value.
+    // The controls are the parameters recorded with the same types and passed by
+    // value: each has a slot of its own.
+    [Test]
+    procedure ReferenceParameters_HaveTheAddressOfTheCallersVariable;
+
+    // A reference to nothing, and to an address without memory: the reason, and
+    // no address, no watch, no assignment.
+    [Test]
+    procedure ReferenceParameters_ToNothing_SayWhy;
+
+    // An assignment to the parameter changes the variable and leaves the
+    // reference alone.
+    [Test]
+    procedure ReferenceParameters_AssignmentWritesTheCallersVariable;
+
+    // A data breakpoint on the parameter stops at the write inside the routine
+    // and, once it STALE: , at the caller's; for a global, a field on the
+    // heap, a local of the caller, one two routines up and the caller's own
+    // parameter. It is gone with the frame that owns the variable.
+    [Test]
+    procedure ReferenceParameters_DataBreakpointFollowsTheVariable;
   end;
 
 implementation
@@ -80,7 +110,7 @@ type
     procedure PumpUntilStoppedOrExited;
     function  Frame(Index: Integer): TSessionFrame;
   public
-    constructor Create(Is64: Boolean; const Args: string);
+    constructor Create(Is64: Boolean; const Args: string; const Markers: string = 'PARAM');
     destructor Destroy; override;
     /// <summary>Runs to the next stop.</summary>
     /// <returns>False when the program ended.</returns>
@@ -122,14 +152,14 @@ begin
   Result := ExpandFileName(ExtractFilePath(ParamStr(0)) + '..\..\TestTarget\');
 end;
 
-function MarkedLines: TArray<TBpLineSpec>;
+function MarkedLines(const Markers: string): TArray<TBpLineSpec>;
 begin
   Result := nil;
   var Source := TStringList.Create;
   try
     Source.LoadFromFile(TargetDir + SOURCE_NAME);
     for var I := 0 to Source.Count - 1 do begin
-      if not Source[I].Contains('{BP:PARAM') then
+      if not Source[I].Contains('{BP:' + Markers) then
         Continue;
       var Spec := Default(TBpLineSpec);
       Spec.Line := I + 1;
@@ -148,7 +178,7 @@ begin
     Result := Result.Substring(0, Echo);
 end;
 
-constructor TSampleRun.Create(Is64: Boolean; const Args: string);
+constructor TSampleRun.Create(Is64: Boolean; const Args, Markers: string);
 begin
   inherited Create;
   var Bitness := 'Win32';
@@ -169,7 +199,7 @@ begin
   Assert.IsTrue(FSession.Launch(Options), Caption + ': Launch returned False');
   PumpUntilStoppedOrExited;
   Assert.AreEqual(Ord(dsStopped), Ord(FSession.State), Caption + ': did not stop at entry');
-  FSession.SetBreakpoints(SOURCE_NAME, MarkedLines);
+  FSession.SetBreakpoints(SOURCE_NAME, MarkedLines(Markers));
 end;
 
 destructor TSampleRun.Destroy;
@@ -600,19 +630,21 @@ begin
   Assert.IsFalse(X64PointerSpill(Preamble, -8, StoredAt), 'the copy of a value');
 end;
 
+// One letter for each parameter: value, pointer, reference.
+function PassingLetters(const Parameters: TArray<TMangledPassing>): string;
+const
+  LETTERS: array[TMangledPassing] of Char = ('?', 'v', 'p', 'r');
+begin
+  Result := '';
+  for var Passing in Parameters do
+    Result := Result + LETTERS[Passing];
+end;
+
 procedure TParameterValueTests.MangledParametersX86_ReadsHowEachIsPassed;
 
   procedure Expect(const Wanted, Mangled: string);
   begin
-    var Got := '';
-    for var Passing in MangledParametersX86(Mangled) do
-      case Passing of
-        mpByValue:     Got := Got + 'v';
-        mpByReference: Got := Got + 'r';
-      else
-        Got := Got + '?';
-      end;
-    Assert.AreEqual(Wanted, Got, Mangled);
+    Assert.AreEqual(Wanted, PassingLetters(MangledParametersX86(Mangled)), Mangled);
   end;
 
 begin
@@ -620,8 +652,278 @@ begin
   Expect('vv',   '@Parametersample@Value_TR8$qqr19Parametersample@TR8i');
   Expect('vrv',  '@Unit1@Proc$qirx8Unit@TR8i');
   Expect('rrv',  '@Unit1@Proc$qqsrx8Unit@TR8t1i');
-  Expect('v',    '@Unit1@Proc$qqrpv');
+  Expect('p',    '@Unit1@Proc$qqrpv');
   Expect('',     '@Unit1@Proc');
+end;
+
+procedure TParameterValueTests.MangledParametersX64_ReadsHowEachIsPassed;
+
+  procedure Expect(const Wanted, Mangled: string);
+  begin
+    Assert.AreEqual(Wanted, PassingLetters(MangledParametersX64(Mangled)), Mangled);
+  end;
+
+begin
+  Expect('rrrrrrrrrrr', '_ZN15Parametersample10Var_SimpleERiRhRxRbRwRfRdRN6System8CurrencyES2_RNS_6TLevelERNS7_3SetISA_LSA_0ELSA_2EEE');
+  Expect('pppppp', '_ZN15Parametersample8PointersEPiPhPN6System13UnicodeStringEPNS_3TR8EPPNS_9TReceiverEPKNS2_12DynamicArrayIiEE');
+  Expect('vvpvpvpv', '_ZN15Parametersample9ConstantsEN6System13UnicodeStringENS0_11AnsiStringTILt0EEEPKiNS0_12DynamicArrayIiEE' +
+    'PNS_9TReceiverENS0_15DelphiInterfaceINS0_10IInterfaceEEES5_x');
+  Expect('ppr', '_ZN6System4Rtti14TRttiFloatTypeC3EPNS0_12TRttiPackageEPNS0_11TRttiObjectERPh');
+  Expect('', '_ZN15Parametersample12RunEveryKindEv');
+end;
+
+{ parameters passed by reference }
+
+type
+  TRunCheck = reference to procedure(Run: TSampleRun; var Problems: TProblems);
+
+procedure OnBothBitnesses(const Markers: string; const Check: TRunCheck);
+begin
+  var Problems := Default(TProblems);
+  for var Is64 in [False, True] do begin
+    var Run := TSampleRun.Create(Is64, '-var', Markers);
+    try
+      Check(Run, Problems);
+    finally
+      Run.Free;
+    end;
+  end;
+  Problems.AssertNone;
+end;
+
+// dcc32 cuts a mangled name that is too long, and XVariant with it: a pointer
+// then, as recorded. And for a [ref] const enumeration it passes the address of a
+// copy.
+function IsNotTheVariable(Run: TSampleRun; const Name: string): Boolean;
+begin
+  if Run.Caption <> 'Win32' then
+    Exit(False);
+  Result := (Name = 'XVariant') or ((Name = 'XLevel') and Run.RoutineName.StartsWith('Ref_'));
+end;
+
+function Compared(Run: TSampleRun; const Parameter: TSessionVariable; var Problems: TProblems): Boolean;
+const
+  NO_TYPE = 'its type is not in the loaded debug information';
+begin
+  if not Parameter.Name.StartsWith('X') or IsNotTheVariable(Run, Parameter.Name) then
+    Exit(False);
+  var Place    := Format('%s %s.%s', [Run.Caption, Run.RoutineName, Parameter.Name]);
+  var Variable := 'G' + Parameter.Name.Substring(1);
+  var OfVariable  := Run.Session.EvaluateForFrame(Variable, 0);
+  var OfParameter := Run.Session.EvaluateForFrame(Parameter.Name, 0);
+  Problems.Check(OfVariable.Success and (OfVariable.Address <> 0), Place + ': no variable to compare with');
+  Problems.Check(Run.Value('@' + Parameter.Name) = Run.Value('@' + Variable), Format('%s: @ gives %s, not %s',
+    [Place, Run.Value('@' + Parameter.Name), Run.Value('@' + Variable)]));
+  Problems.Check(Parameter.Address = OfVariable.Address, Format('%s: listed at $%x, the variable is at $%x',
+    [Place, Parameter.Address, OfVariable.Address]));
+  // `var X: Currency` and an untyped `var X` are recorded alike.
+  if Parameter.Value.Contains(NO_TYPE) then begin
+    Problems.Check(Parameter.Name = 'XCurrency', Place + ' has no type');
+    Exit(True);
+  end;
+  Problems.Check(OfParameter.Address = OfVariable.Address, Format('%s: evaluated at $%x, the variable is at $%x',
+    [Place, OfParameter.Address, OfVariable.Address]));
+  // A global that is a dynamic array reads as a pointer: compared by content.
+  if Parameter.Name = 'XNumbers' then begin
+    Problems.Check((Parameter.Value = '[7, 8, 9]') and (OfParameter.Value = '[7, 8, 9]') and
+      (OfParameter.DataAddress = OfVariable.RawValue), Format('%s: %s at $%x', [Place, OfParameter.Value, OfParameter.DataAddress]));
+    Exit(True);
+  end;
+  Problems.Check(OfParameter.DataAddress = OfVariable.DataAddress, Format('%s: data at $%x, the variable''s at $%x',
+    [Place, OfParameter.DataAddress, OfVariable.DataAddress]));
+  Problems.Check(OfParameter.ValueSize = OfVariable.ValueSize, Format('%s: %d bytes, the variable has %d',
+    [Place, OfParameter.ValueSize, OfVariable.ValueSize]));
+  // The list names the object behind an interface, an expression the interface.
+  Problems.Check((Parameter.Value = OfVariable.Value) or (Parameter.Name = 'XIntf'), Format('%s: listed as %s, the variable is %s',
+    [Place, Parameter.Value, OfVariable.Value]));
+  Problems.Check(OfParameter.Value = OfVariable.Value, Format('%s: evaluated as %s, the variable is %s',
+    [Place, OfParameter.Value + OfParameter.ErrorText, OfVariable.Value]));
+  var Watch := Run.Session.GetDataBreakpointInfo(Parameter.Name, 0);
+  if Watch.CanWatch then
+    Problems.Check(Watch.Address = OfVariable.Address, Format('%s: watched at $%x, the variable is at $%x',
+      [Place, Watch.Address, OfVariable.Address]));
+  Result := True;
+end;
+
+procedure ByValue(Run: TSampleRun; const Parameter: TSessionVariable; var Problems: TProblems);
+begin
+  var Variable := Run.Session.EvaluateForFrame('G' + Parameter.Name.Substring(1), 0);
+  var Place    := Format('%s %s.%s', [Run.Caption, Run.RoutineName, Parameter.Name]);
+  Problems.Check((Parameter.Address <> 0) and (Parameter.Address <> Variable.Address),
+    Format('%s: by value, and at the address $%x of the variable', [Place, Parameter.Address]));
+  if Parameter.Name.StartsWith('Y') then
+    Problems.Check(Run.Session.EvaluateForFrame(Parameter.Name, 0).RawValue = Variable.Address,
+      Place + ': does not point at the variable');
+end;
+
+procedure TParameterValueTests.ReferenceParameters_HaveTheAddressOfTheCallersVariable;
+const
+  // 3 routines with 11 and 3 with 9; for Win32 without the 4 of IsNotTheVariable.
+  WANTED: array[Boolean] of Integer = (56, 60);
+begin
+  OnBothBitnesses('VAR_',
+    procedure(Run: TSampleRun; var Problems: TProblems)
+    begin
+      var References := 0;
+      var Values     := 0;
+      while Run.NextStop and not Run.RoutineName.Contains('NoVariable') do
+        for var Parameter in Run.Session.GetLocals do begin
+          if Compared(Run, Parameter, Problems) then
+            Inc(References);
+          if CharInSet(Parameter.Name[1], ['Y', 'Z']) and (Parameter.Name <> 'ZOpen') then begin
+            ByValue(Run, Parameter, Problems);
+            Inc(Values);
+          end;
+        end;
+      Problems.Check(References = WANTED[Run.Caption = 'Win64'], Format('%s: %d parameters compared', [Run.Caption, References]));
+      Problems.Check(Values = 12, Format('%s: %d controls compared', [Run.Caption, Values]));
+    end);
+end;
+
+procedure TParameterValueTests.ReferenceParameters_ToNothing_SayWhy;
+const
+  REASON = 'passed by reference: nothing can be read at $';
+begin
+  OnBothBitnesses('VAR_NOTHING',
+    procedure(Run: TSampleRun; var Problems: TProblems)
+    begin
+      Run.NextStop;
+      for var Name in ['Counter', 'Text', 'Numbers'] do begin
+        var Wanted := REASON + IfThen(Name = 'Numbers', '10', '0');
+        var Place  := Run.Caption + ' ' + Name;
+        var Listed := Run.Local(Name);
+        Problems.Check(Listed.Value.Contains(Wanted), Place + ' is listed as ' + Listed.Value);
+        Problems.Check((Listed.Address = 0) and (Listed.DataAddress = 0) and not Listed.Expandable,
+          Format('%s has the address $%x', [Place, Listed.Address]));
+        Problems.Check(Run.Value(Name).StartsWith('<') and Run.Value(Name).Contains(Wanted), Place + ' reads ' + Run.Value(Name));
+        var Watch := Run.Session.GetDataBreakpointInfo(Name, 0);
+        Problems.Check(not Watch.CanWatch and Watch.Reason.Contains(Wanted), Place + ' can be watched, or not because: ' + Watch.Reason);
+        var NewValue, NewType: string;
+        Problems.Check(not Run.Session.SetLocalVariable(Name, '1', NewValue, NewType) and NewValue.Contains(Wanted),
+          Place + ' was assigned: ' + NewValue);
+      end;
+    end);
+end;
+
+procedure Assign(Run: TSampleRun; const Name, Text, Shown: string; var Problems: TProblems);
+begin
+  var Place    := Format('%s %s.%s', [Run.Caption, Run.RoutineName, Name]);
+  var Variable := 'G' + Name.Substring(1);
+  var Before   := Run.Value('@' + Name);
+  var NewValue, NewType: string;
+  if not Run.Session.SetLocalVariable(Name, Text, NewValue, NewType) then
+    Problems.Check(False, Format('%s := %s refused: %s', [Place, Text, NewValue]));
+  Problems.Check(Run.Value(Variable).StartsWith(Shown), Format('%s := %s: the variable is %s', [Place, Text, Run.Value(Variable)]));
+  Problems.Check(Run.Value(Name).StartsWith(Shown), Format('%s := %s: it reads %s', [Place, Text, Run.Value(Name)]));
+  Problems.Check(Run.Value('@' + Name) = Before, Place + ': the reference has moved');
+end;
+
+procedure TParameterValueTests.ReferenceParameters_AssignmentWritesTheCallersVariable;
+begin
+  OnBothBitnesses('VAR_SIMPLE',
+    procedure(Run: TSampleRun; var Problems: TProblems)
+    begin
+      var Routines := 0;
+      while Run.NextStop do begin
+        Inc(Routines);
+        Assign(Run, 'XInteger', IntToStr(70 + Routines), IntToStr(70 + Routines), Problems);
+        Assign(Run, 'XByte', IntToStr(90 + Routines), IntToStr(90 + Routines), Problems);
+        Assign(Run, 'XInt64', IntToStr(7000 + Routines), IntToStr(7000 + Routines), Problems);
+        Assign(Run, 'XDouble', '8.5', '8.5', Problems);
+        Problems.Check(Run.Value('GInteger') = IntToStr(70 + Routines), Run.Caption + ': a neighbour was written');
+      end;
+      Problems.Check(Routines = 3, Format('%s: %d routines', [Run.Caption, Routines]));
+    end);
+end;
+
+type
+  TRemovals = class
+  public
+    Names: string;
+    procedure Removed(const Bp: TSessionDataBreakpoint; const Reason: string);
+  end;
+
+procedure TRemovals.Removed(const Bp: TSessionDataBreakpoint; const Reason: string);
+begin
+  Names := Names + Bp.DisplayName + ' ';
+end;
+
+// Arms the parameter as the Variables panel does (its name) or as a request
+// that names an expression does.
+function Arm(Run: TSampleRun; ByName: Boolean; var Problems: TProblems): Boolean;
+begin
+  var Address := Run.Session.EvaluateForFrame('@Counter', 0).RawValue;
+  var Info := Run.Session.GetDataBreakpointInfo('Counter', 0);
+  Problems.Check(Info.CanWatch and (Info.Address = Address) and (Info.SizeBytes = 4), Format(
+    '%s: to be watched at $%x, %d bytes (%s); the variable is at $%x', [Run.Caption, Info.Address, Info.SizeBytes, Info.Reason, Address]));
+  var Spec := Run.Session.DataBreakpointSpecFor('@Counter', 4, True);
+  if ByName then begin
+    Spec := Default(TDataBpSpec);
+    Spec.Expression  := Format('$%x', [Info.Address]);
+    Spec.SizeBytes   := Info.SizeBytes;
+    Spec.WriteOnly   := True;
+    Spec.DisplayName := Info.DisplayName;
+    Spec.Frame       := Info.Frame;
+  end;
+  var Armed := Run.Session.SetDataBreakpoints([Spec]);
+  Result := (Length(Armed) = 1) and Armed[0].Verified;
+  if not Result then
+    Problems.Check(False, Run.Caption + ': not armed: ' + Armed[0].Message);
+end;
+
+// Every stop until the next marked line: `42 in Bump, 50 in RunLifetimes`.
+// The first write to a stack slot whose frame has ended stops too, and says so.
+function WritesUntilTheNextMark(Run: TSampleRun; Removals: TRemovals): string;
+begin
+  Result := '';
+  while Run.NextStop and (Run.Session.Snapshot.StopReason = srDataBreakpoint) do begin
+    if (Removals.Names <> '') and Run.Session.Snapshot.DataBreakpointDescription.Contains('STALE: ') then
+      Continue;
+    if Result <> '' then
+      Result := Result + ', ';
+    // `Counter: $29 -> $2A ...`
+    var Written := Run.Session.Snapshot.DataBreakpointDescription.Split(['-> '])[1].Split([' ', ',', ')'])[0];
+    Result := Result + Format('%d in %s', [StrToInt(Written), Run.RoutineName]);
+  end;
+end;
+
+procedure TParameterValueTests.ReferenceParameters_DataBreakpointFollowsTheVariable;
+const
+  // The writes seen for each arming, and whether its owner ends before the next.
+  WRITES: array[0..4] of string = (
+    '42 in Bump, 50 in RunLifetimes',
+    '61 in Bump, 70 in RunLifetimes',
+    '101 in Bump, 200 in BumpACallersVariable',
+    '201 in Bump, 300 in BumpACallersVariable',
+    '81 in Bump, 91 in BumpACopy');
+begin
+  for var ByName in [True, False] do
+    OnBothBitnesses('VAR_',
+      procedure(Run: TSampleRun; var Problems: TProblems)
+      begin
+        while Run.NextStop and not Run.RoutineName.EndsWith('NoVariable') do ;
+        var Removals := TRemovals.Create;
+        try
+          Run.Session.OnDataBreakpointRemoved := Removals.Removed;
+          Run.NextStop;
+          for var I := 0 to High(WRITES) do begin
+            Problems.Check(Run.RoutineName = 'Bump', Format('%s, %d: in %s', [Run.Caption, I, Run.RoutineName]));
+            if not Arm(Run, ByName, Problems) then
+              Exit;
+            Removals.Names := '';
+            var Seen := WritesUntilTheNextMark(Run, Removals);
+            Problems.Check(Seen = WRITES[I], Format('%s, %d: %s, expected %s', [Run.Caption, I, Seen, WRITES[I]]));
+            var OwnerHasEnded := I >= 3;
+            Problems.Check((Removals.Names <> '') = OwnerHasEnded, Format('%s, %d: removed "%s"', [Run.Caption, I, Removals.Names]));
+            Run.Session.SetDataBreakpoints([]);
+            if OwnerHasEnded and (I < High(WRITES)) then
+              Run.NextStop;
+          end;
+          Run.Session.OnDataBreakpointRemoved := nil;
+        finally
+          Removals.Free;
+        end;
+      end);
 end;
 
 initialization

@@ -15418,12 +15418,10 @@ end;
 
 procedure TWinDebugger.FollowToTheValue(var V: TLocalValue; SlotAddress: UInt64);
 // docs/DAP_DEBUGGER_ARCHITECTURE.md, "Parameters passed by reference": every
-// consumer -- display, expansion, expressions, assignment -- then finds the
-// record where it is, and none has to know how it was passed.
+// consumer -- display, expansion, expressions, assignment, data breakpoints --
+// then finds the value where it is, and none has to know how it was passed.
 begin
-  V.Kind       := lkLocal;
-  V.DerefValue := 0;
-  V.DerefValid := False;
+  V.Kind := lkLocal;
   if V.Unavailable <> '' then
     Exit;
   if not V.ValueValid then begin
@@ -15464,41 +15462,22 @@ var
     Result := S.BlockEndRva - S.BlockStartRva;
   end;
 
-  // A var parameter's slot holds a pointer to the caller's storage, so this
-  // reads the POINTEE -- at the POINTEE's width, which is not the pointer's.
-  // Debug info types such a parameter `^Integer`, so sizing the read by that
-  // name would read eight bytes for a four-byte Integer and fold the
-  // neighbouring word into the high half, which is how `AResult` displayed
-  // as -865266791511752704.
-  procedure ReadPointee(var V: TLocalValue);
-  begin
-    var PointeeType := V.TypeHint;
-    if (Length(PointeeType) >= 2) and (PointeeType[1] = '^') then
-      PointeeType := Copy(PointeeType, 2, MaxInt);
-    V.DerefValue := 0;
-    if (V.Kind = lkVarParam) and (V.RawValue <> 0) and
-       ReadProcessMemoryAt(V.RawValue, @V.DerefValue,
-         LocalReadSize(PointeeType, TargetLayout.PointerSize)) then
-      V.DerefValid := True;
-  end;
-
   function IsVariantType(const TypeName: string): Boolean;
   begin
     Result := SameText(TypeName, 'Variant') or SameText(TypeName, 'OleVariant') or SameText(TypeName, 'TVarData');
   end;
 
-  // A var parameter whose type is not one a pointer-sized read can hold: the
-  // name of that type, without the `^` the debug record gives it.
-  function IsReferenceToAStructuredValue(const V: TLocalValue; out TypeName: string): Boolean;
+  // Debug information that does not state the passing gives a var parameter the
+  // type of its slot, `^T`: V is given T.
+  procedure TakeTheTypeOfTheVariable(var V: TLocalValue);
   begin
-    TypeName := V.TypeHint;
-    if TypeName.StartsWith('^') then
-      TypeName := TypeName.Substring(1);
-    if (V.Kind <> lkVarParam) or (TypeName = '') or IsVariantType(TypeName) then
-      Exit(False);
-    if TypeName.StartsWith('array[', True) then
-      Exit(True);
-    Result := FDebugInfo.LookupTypeKind(TypeName) in [Ord(tkRecord), Ord(tkMRecord), Ord(tkSet)];
+    if not V.TypeHint.StartsWith('^') then
+      Exit;
+    V.TypeHint := V.TypeHint.Substring(1);
+    V.TypeKind := FDebugInfo.LookupTypeKind(V.TypeHint);
+    if V.TypeKind = 0 then
+      V.TypeKind := V.PointeeKind;
+    V.PointeeKind := 0;
   end;
 
   function FindLeafStore(Slot: Integer; out Store: TLeafHomeStore): Boolean;
@@ -15569,7 +15548,6 @@ var
     V.Address    := 0;
     V.RawValue   := Full;
     V.ValueValid := True;
-    ReadPointee(V);
     Result := True;
   end;
 
@@ -15673,13 +15651,9 @@ begin
     V.Kind        := Sym.Kind;
     V.RawValue   := 0;
     V.ValueValid := False;
-    V.DerefValue := 0;
-    V.DerefValid := False;
     V.RegId      := Sym.RegId;
     // A Variant passed by reference is still tagged lkLocal by RSM / TD32 --
-    // promote it here so the rest of the adapter treats the slot as a
-    // pointer-to-value (DerefValue path) and the Variant formatter reads
-    // TVarData through the pointer. TD32 states what the slot holds. Without
+    // promote it here so that it is followed. TD32 states what the slot holds. Without
     // it the Win64 ABI decides: every Variant parameter (positive offset) is
     // passed by reference, a 24-byte TVarData not fitting a register, and
     // in-body Variant locals are inline.
@@ -15687,11 +15661,11 @@ begin
        ((Sym.SlotContent = spPointer) or ((Sym.SlotContent = spUnstated) and (Sym.RbpOffset >= 0))) then
       V.Kind := lkVarParam;
     // TD32 emits `out`/`var` parameters as `^Primitive` (pointer to the
-    // caller's slot). Treat them as lkVarParam so the value is read
-    // through the pointer instead of surfacing the address as an
-    // integer. Restricted to pointer-to-primitive shapes -- class-typed
-    // pointers / records keep their own formatting path.
+    // caller's slot), and a pointer or an open array passed by value alike.
+    // Where nothing states which one it is (a nested routine has no mangled
+    // name), a pointer to a primitive is taken for the first.
     if (Sym.Kind = lkLocal) and (Sym.RbpOffset >= 0) and
+       (Sym.DeclaredPassing = dpUnstated) and (TTypeKind(Sym.TypeKind) <> tkDynArray) and
        (Length(Sym.TypeHint) >= 2) and (Sym.TypeHint[1] = '^') then begin
       var Tail := Copy(Sym.TypeHint, 2, MaxInt);
       if SameText(Tail, 'Integer')  or SameText(Tail, 'Cardinal') or
@@ -15755,6 +15729,10 @@ begin
           V.ValueValid := True;
         end;
       end;
+      if V.Kind = lkVarParam then begin
+        V.Kind := lkLocal;
+        MarkUnavailable(V, 'passed by reference, in a register');
+      end;
       Result := Result + [V];
       Continue;
     end;
@@ -15790,18 +15768,13 @@ begin
     V.RawValue := 0;
     // A slot that holds a pointer is read as one, at the width of one.
     var SlotAddress := V.Address;
-    var Follow      := (Sym.SlotContent = spPointer) and (V.Kind = lkLocal);
-    var SlotType    := Sym.TypeHint;
-    var Referenced: string;
-    if IsReferenceToAStructuredValue(V, Referenced) then begin
-      Follow     := True;
-      V.TypeHint := Referenced;
-      V.TypeKind := FDebugInfo.LookupTypeKind(Referenced);
-      SlotType   := 'Pointer';
-    end;
-    if Sym.SlotContent = spPointer then begin
+    var Follow      := (Sym.SlotContent = spPointer) or (V.Kind = lkVarParam);
+    var SlotType    := V.TypeHint;
+    if Follow then begin
       SlotType := 'Pointer';
       V.Kind   := lkVarParam;
+      if Sym.SlotContent <> spPointer then
+        TakeTheTypeOfTheVariable(V);
     end;
     var Settled := True;
     if Sym.SlotContent = spUndecided then
@@ -15817,7 +15790,6 @@ begin
          end,
          V.Address, SlotType, TargetLayout.PointerSize, V.RawValue) then begin
       V.ValueValid := True;
-      ReadPointee(V);
     end;
     if Follow then
       FollowToTheValue(V, SlotAddress);

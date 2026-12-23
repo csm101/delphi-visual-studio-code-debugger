@@ -1546,6 +1546,13 @@ absurdly.
   "the program ended" with nothing recorded, each one taking the previous
   process's exit. Run a launch to its end (or at least to its first stop)
   before ending it.
+- **A data breakpoint on a stack variable stops once more after its frame has
+  ended.** A `ret` is no event, so the watchpoint is retired at the next stop,
+  which can be the first write to the reused stack. The description says `STALE:`.
+  A test that lists the stops skips that one, and it looks like a lifetime bug
+  when it does not.
+- **`TRsmFileReader` given a file that does not exist never returns** from
+  `WaitForIndex`. A probe checks `FileExists` first.
 
 ## Already evaluated and rejected — do not re-walk
 

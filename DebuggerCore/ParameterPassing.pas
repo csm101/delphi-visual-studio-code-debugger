@@ -34,7 +34,17 @@ type
   TConventionFamily = (cfUnknown, cfPascal, cfC);
 
   /// <summary>How a mangled routine name states one parameter.</summary>
-  TMangledPassing = (mpUnknown, mpByValue, mpByReference);
+  TMangledPassing = (
+    /// <summary>It cannot be read.</summary>
+    mpUnknown,
+    /// <summary>By value.</summary>
+    mpByValue,
+    /// <summary>By value, and it is a pointer: a typed pointer, an object, or an
+    /// open array, which a dynamic array never is.</summary>
+    mpPointer,
+    /// <summary>By reference.</summary>
+    mpByReference
+  );
 
   /// <summary>Everything the debug information says about one recorded symbol
   /// that bears on what its slot holds.</summary>
@@ -122,6 +132,16 @@ function SlotContentX86(const Symbol: TPassedSymbol; const Code: TBytes; out Sto
 /// <returns>One entry per parameter the name could be read for, in declaration
 /// order; reading stops at the first type code not known here.</returns>
 function MangledParametersX86(const Mangled: string): TArray<TMangledPassing>;
+
+/// <summary>How the mangled name of a dcc64 routine states each of its declared
+/// parameters (<c>_ZN4Unit4ProcERiPi</c>: a reference to an Integer, a pointer to
+/// one).</summary>
+/// <remarks>The Itanium C++ ABI encoding, as far as dcc64 uses it. A repeated
+/// type is a number in the list of the types met so far, so the whole name has to
+/// be read. A nested routine has a bare name and states nothing.</remarks>
+/// <param name="Mangled">The name as stored in the debug information.</param>
+/// <returns>As <c>MangledParametersX86</c>.</returns>
+function MangledParametersX64(const Mangled: string): TArray<TMangledPassing>;
 
 /// <summary>The bytes of arguments an x86 routine removes from the stack when it
 /// returns: the operand of its <c>ret n</c>.</summary>
@@ -354,7 +374,7 @@ begin
     Exit(spPointer);
   case Symbol.Mangled of
     mpByReference: Result := spPointer;
-    mpByValue:     Result := spValue;
+    mpByValue, mpPointer: Result := spValue;
   else
     Result := spUndecided;
   end;
@@ -426,7 +446,9 @@ var
     // whatever it points to.
     while CharInSet(Current, ['x', 'w', 'r', 'p']) do begin
       if Current = 'r' then
-        Passing := mpByReference;
+        Passing := mpByReference
+      else if (Current = 'p') and (Passing = mpByValue) then
+        Passing := mpPointer;
       Inc(At);
     end;
     case Current of
@@ -453,6 +475,266 @@ begin
     Parameters := Parameters + [Passing];
   end;
   Result := Parameters;
+end;
+
+type
+  // Reads `_Z<name><type>*`. Every Read function leaves FAt after what it read,
+  // or returns False at the first thing it does not know.
+  TItaniumNameReader = record
+  private
+    FText: string;
+    FAt:   Integer;            // 0-based
+    // The substitution candidates in the order the ABI numbers them, and of each
+    // the one thing wanted.
+    FSeen: TArray<TMangledPassing>;
+    function  Current: Char;
+    procedure Remember(Passing: TMangledPassing);
+    function  ReadSourceName: Boolean;
+    function  ReadSubstitution(out Passing: TMangledPassing): Boolean;
+    function  ReadTemplateArguments: Boolean;
+    function  ReadLiteral: Boolean;
+    function  ReadNestedName(NamesAType: Boolean; out EndsInArguments: Boolean): Boolean;
+    function  ReadNamedType(out Passing: TMangledPassing): Boolean;
+    function  ReadFunctionType: Boolean;
+    function  ReadRoutineName(out EndsInArguments: Boolean): Boolean;
+    function  ReadType(out Passing: TMangledPassing): Boolean;
+  public
+    function ReadParameters(const Mangled: string): TArray<TMangledPassing>;
+  end;
+
+function TItaniumNameReader.Current: Char;
+begin
+  if FAt < FText.Length then
+    Exit(FText.Chars[FAt]);
+  Result := #0;
+end;
+
+procedure TItaniumNameReader.Remember(Passing: TMangledPassing);
+begin
+  FSeen := FSeen + [Passing];
+end;
+
+// `8TReceiver`: a length and that many characters.
+function TItaniumNameReader.ReadSourceName: Boolean;
+begin
+  var NameLength := 0;
+  while CharInSet(Current, ['0'..'9']) and (NameLength < FText.Length) do begin
+    NameLength := NameLength * 10 + Ord(Current) - Ord('0');
+    Inc(FAt);
+  end;
+  Inc(FAt, NameLength);
+  Result := (NameLength > 0) and (FAt <= FText.Length);
+end;
+
+// `S_`, `S0_`, `S1_` .. `SA_`: candidate 0, 1, 2 .. 11. The abbreviations of the
+// C++ library (`St`, `Ss`) do not occur in Delphi names.
+function TItaniumNameReader.ReadSubstitution(out Passing: TMangledPassing): Boolean;
+const
+  DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+begin
+  Passing := mpByValue;
+  Inc(FAt);
+  var Index := 0;
+  if Current <> '_' then begin
+    while (DIGITS.IndexOf(Current) >= 0) and (Index <= Length(FSeen)) do begin
+      Index := Index * DIGITS.Length + DIGITS.IndexOf(Current);
+      Inc(FAt);
+    end;
+    Inc(Index);
+  end;
+  if (Current <> '_') or (Index > High(FSeen)) then
+    Exit(False);
+  Inc(FAt);
+  Passing := FSeen[Index];
+  Result := True;
+end;
+
+// `Li5E`, `LSA_0E`: a type and a number.
+function TItaniumNameReader.ReadLiteral: Boolean;
+begin
+  Inc(FAt);
+  var Unused: TMangledPassing;
+  if not ReadType(Unused) then
+    Exit(False);
+  while CharInSet(Current, ['0'..'9', 'n']) do
+    Inc(FAt);
+  Result := Current = 'E';
+  Inc(FAt);
+end;
+
+function TItaniumNameReader.ReadTemplateArguments: Boolean;
+begin
+  Inc(FAt);
+  while Current <> 'E' do begin
+    var Unused: TMangledPassing;
+    var Done: Boolean;
+    if Current = 'L' then
+      Done := ReadLiteral
+    else
+      Done := ReadType(Unused);
+    if not Done then
+      Exit(False);
+  end;
+  Inc(FAt);
+  Result := True;
+end;
+
+// `N6System8CurrencyE`. Every prefix is a candidate; the whole is one when it is
+// a type, not when it is the routine's own name.
+function TItaniumNameReader.ReadNestedName(NamesAType: Boolean; out EndsInArguments: Boolean): Boolean;
+
+  function ReadComponent(out IsNew: Boolean): Boolean;
+  begin
+    IsNew := True;
+    case Current of
+      '0'..'9': Exit(ReadSourceName);
+      'I':      Exit(ReadTemplateArguments);
+      'S':
+        begin
+          var Unused: TMangledPassing;
+          IsNew := False;
+          Exit(ReadSubstitution(Unused));
+        end;
+      'C', 'D':            // constructor, destructor, and which one
+        begin
+          Inc(FAt);
+          Result := CharInSet(Current, ['0'..'9']);
+          Inc(FAt);
+        end;
+    else
+      Result := False;
+    end;
+  end;
+
+begin
+  EndsInArguments := False;
+  Inc(FAt);
+  while CharInSet(Current, ['r', 'V', 'K']) do
+    Inc(FAt);
+  var Pending := False;
+  while Current <> 'E' do begin
+    if Pending then
+      Remember(mpByValue);
+    EndsInArguments := Current = 'I';
+    if not ReadComponent(Pending) then
+      Exit(False);
+  end;
+  if Pending and NamesAType then
+    Remember(mpByValue);
+  Inc(FAt);
+  Result := True;
+end;
+
+// `7Integer`, `S1_`, each possibly with arguments.
+function TItaniumNameReader.ReadNamedType(out Passing: TMangledPassing): Boolean;
+begin
+  Passing := mpByValue;
+  if Current = 'S' then
+    Result := ReadSubstitution(Passing)
+  else begin
+    Result := ReadSourceName;
+    Remember(mpByValue);
+  end;
+  if not Result or (Current <> 'I') then
+    Exit;
+  Passing := mpByValue;
+  Result := ReadTemplateArguments;
+  Remember(mpByValue);
+end;
+
+// `FviE`: the result and the parameters.
+function TItaniumNameReader.ReadFunctionType: Boolean;
+begin
+  Inc(FAt);
+  while Current <> 'E' do begin
+    var Unused: TMangledPassing;
+    if not ReadType(Unused) then
+      Exit(False);
+  end;
+  Inc(FAt);
+  Remember(mpByValue);
+  Result := True;
+end;
+
+function TItaniumNameReader.ReadType(out Passing: TMangledPassing): Boolean;
+begin
+  Passing := mpByValue;
+  case Current of
+    'r', 'V', 'K':
+      begin
+        while CharInSet(Current, ['r', 'V', 'K']) do
+          Inc(FAt);
+        Result := ReadType(Passing);
+        Remember(Passing);
+      end;
+    'P', 'R', 'O':
+      begin
+        var Points := Current = 'P';
+        var Unused: TMangledPassing;
+        Inc(FAt);
+        Result := ReadType(Unused);
+        if Points then
+          Passing := mpPointer
+        else
+          Passing := mpByReference;
+        Remember(Passing);
+      end;
+    'N':
+      begin
+        var EndsInArguments: Boolean;
+        Result := ReadNestedName(True, EndsInArguments);
+      end;
+    'S', '0'..'9': Result := ReadNamedType(Passing);
+    'F':           Result := ReadFunctionType;
+    'v', 'w', 'b', 'c', 'a', 'h', 's', 't', 'i', 'j', 'l', 'm', 'x', 'y', 'n', 'o', 'f', 'd', 'e', 'g', 'z':
+      begin
+        Inc(FAt);
+        Result := True;
+      end;
+  else
+    Result := False;
+  end;
+end;
+
+function TItaniumNameReader.ReadRoutineName(out EndsInArguments: Boolean): Boolean;
+begin
+  EndsInArguments := False;
+  if Current = 'N' then
+    Exit(ReadNestedName(False, EndsInArguments));
+  Result := ReadSourceName;
+  if not Result or (Current <> 'I') then
+    Exit;
+  Remember(mpByValue);
+  EndsInArguments := True;
+  Result := ReadTemplateArguments;
+end;
+
+function TItaniumNameReader.ReadParameters(const Mangled: string): TArray<TMangledPassing>;
+const
+  PREFIX  = '_Z';
+  NOTHING = 'v';           // the parameter list of a routine without parameters
+begin
+  Result := nil;
+  FText  := Mangled;
+  FAt    := PREFIX.Length;
+  FSeen  := nil;
+  var ResultTypeFirst: Boolean;
+  var Passing: TMangledPassing;
+  if not Mangled.StartsWith(PREFIX) or not ReadRoutineName(ResultTypeFirst) then
+    Exit;
+  // Only the name of a generic routine has its result type.
+  if ResultTypeFirst and not ReadType(Passing) then
+    Exit;
+  if Current = NOTHING then
+    Exit;
+  while (FAt < FText.Length) and ReadType(Passing) and (FAt <= FText.Length) do
+    Result := Result + [Passing];
+end;
+
+function MangledParametersX64(const Mangled: string): TArray<TMangledPassing>;
+begin
+  var Reader := Default(TItaniumNameReader);
+  Result := Reader.ReadParameters(Mangled);
 end;
 
 // The instruction at At; Length 0 when it cannot be decoded or does not end

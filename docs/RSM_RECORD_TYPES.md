@@ -35,7 +35,7 @@ live in `RSM_FIELD_OFFSETS.md`. Open questions live in `KNOWN_UNKNOWNS.md`.
 | `0x2F` | body (class members) | Class constructor record (variant of `0x2E`) | inferred |
 | `0x31` | body (class members) | Class property record                    | confirmed  |
 | `0x21` | -               | Suspected const-parameter tag                 | conjectured|
-| `0x23` | body            | Out parameter (used for `Result` of var-out functions) | confirmed |
+| `0x23` | body            | Hidden result pointer: the `Result` of a function that returns through one | confirmed |
 
 `IsVarKindTag` accepts `0x20` and `0x22` only. Other parameter-kind tags,
 if they exist, will be silently skipped.
@@ -356,6 +356,9 @@ are stored unprefixed in the type table.
 - The record does not state the return type. It is the type of the getter's
   `Result` local, which is also the only place where the element type of an array
   property is found: the type id of such a property names no type.
+- The tag of that `Result` says how it comes back, on both bitnesses: `$20` in a
+  register, `$23` through a hidden pointer. A function that never mentions its
+  result has none in the second case (x64), and cannot be told from a procedure.
 
 A VLE has as many further bytes as its first byte has trailing 1 bits; the value
 is in the bits above them.

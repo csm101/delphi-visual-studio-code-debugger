@@ -6900,9 +6900,9 @@ rendering still has no automated coverage.
 
 1. Read `RIP`, look up the enclosing function name and entry RVA.
 2. `CollectLocalsForFrame` — for each `TLocalSymbol`, compute
-   `Address = RBP + ((RbpOffset div 2) + FrameSize)`, read 8 bytes,
-   and for `lkVarParam` follow the pointer to also read the
-   dereferenced value.
+   `Address = RBP + ((RbpOffset div 2) + FrameSize)` and read the value. For
+   a parameter passed by reference the address, the type and the value are
+   those of the caller's variable ("Parameters passed by reference" below).
 3. Walk the lexical-scope chain via
    `IFunctionNameProvider.GetEnclosingProcedure`. Each parent's RBP is
    recovered from the hidden parent-frame pointer at
@@ -7036,8 +7036,8 @@ Before 0.10.0 the pointer's own bytes were decoded as the record: `Pair.X` read
   old bytes: `<TR8: in a register: not stored yet>`; an x64 leaf reads the
   pointer from the register instead. A pointer to nothing reads `<TR16: passed
   by reference: nothing can be read at $0>`.
-- **`var`, `out` and `[ref] const`** of a record, set or static array go through
-  the same step.
+- **`var`, `out` and `[ref] const`, of every type**, go through the same step:
+  next section.
 - **An anonymous method's parameters** have no record; `ReadParamAtHomeSlot`
   applies the x64 rule to the home slot. One passed by value is copied where
   nothing records it: `<TR16: the routine keeps it where no debug record says>`.
@@ -7049,6 +7049,28 @@ Before 0.10.0 the pointer's own bytes were decoded as the record: `Pair.X` read
   the raw slot, as before.
 
 Tests: `ParameterValueTests.pas` (`ParameterSample`, both bitnesses).
+
+**A `var` parameter is the caller's variable.** `TLocalValue` has one address, one
+type and one value, and for a parameter passed by reference they are the
+variable's; `SlotAddress <> 0` is the only trace of the pointer. Up to 0.10.0 the
+slot, the pointer in it and the value behind it travelled in separate fields
+(`RawValue`, `DerefValue`, `DerefPtr`), and each consumer chose one: an evaluation
+gave the VALUE as the address (`Counter` = 41 at `0x29`), the data breakpoint
+watched the address equal to the value, and the width was the pointer's.
+
+- **What says that a parameter is one** (`TLocalSymbol.DeclaredPassing`). TD32
+  gives `var X: Integer` and `X: PInteger` the same type, `^Integer`; the
+  routine's mangled name tells them apart (`MangledParametersX86`,
+  `MangledParametersX64` in `ParameterPassing.pas`). The `.rsm` has a tag for `var`.
+- **Where nothing says it** (a nested routine has no mangled name, and dcc32 cuts a
+  long one), a pointer to a simple type is taken for a `var` parameter and any
+  other pointer for a pointer (`KNOWN_UNKNOWNS.md`).
+- **A reference to nothing** (nil, or memory that cannot be read) makes the
+  parameter unavailable: `passed by reference: nothing can be read at $0`. It has
+  no value, no address, cannot be watched, and an assignment is refused with that
+  reason.
+- **The address is right even when it is a surprise**: for a `[ref] const` of an
+  enumeration dcc32 stores a copy and passes the address of the copy.
 
 **A finally funclet.** dcc64 emits a `finally` block a second time as a
 function of its own that the exception dispatch calls -- and `Exit` through
@@ -7282,6 +7304,17 @@ type name, and the intrinsics `Length` `SizeOf` `Ord` `High` `Low` `Assigned`
 `Pred` `Succ` `Abs` `Chr` `Trunc` `Round` `Int` `Frac` `Copy` `Pos`
 `UpperCase` `LowerCase`. An intrinsic that is NOT implemented is refused by
 name with the reason, never as an unresolved symbol.
+
+**Operand types.** `+ - * / div mod shl shr and or xor`, the unary `-` and `not`
+are applied only to the operands Delphi accepts them on
+(`TExprEvaluator.OperatorApplies`, on the classes of `OperandClassOf`); anything
+else is refused with the operation and both types: `<operator "+" cannot be
+applied to "string" and "Integer">`. `GText + 1` used to add 1 to the address of the
+text. Strings and characters concatenate, whatever their families. A pointer
+takes `+` and `-` with an integer and `-` with a pointer; the result is shown as
+the number it always was, and is still a pointer for the next operator
+(`TExprValue.IsPointerSum`), so `(P + 2) - P` works. An operand whose type is not
+known is not refused on that account.
 
 Relational operators between string operands compare CHARACTERS (ordinal,
 `CompareStr`), across the UnicodeString / WideString / AnsiString / ShortString
@@ -7538,6 +7571,39 @@ ancestor is now decided by RTTI, any other use is refused
 `TDebugInfoSet.TypesWithheldForTests` makes type resolution fail on purpose, for
 the tests.
 
+### What a call returns, and when it is refused
+
+The result of an explicit call decides how the call is MADE: a string, a record
+or an interface is written where a hidden argument points, and that argument
+moves the others. So the result is looked up before the call and never guessed
+(`ApplyMethodCall`): the declared type of the property, else the routine's
+signature in TD32 (`TryGetRoutineResult`), else its `Result` symbol, whose record
+says register or hidden pointer.
+
+| what is known | what happens |
+|---|---|
+| type and passing | called, shown typed |
+| a procedure | called: `called, it is a procedure and returns nothing` |
+| a constructor | refused: it takes a flag no debug record shows |
+| the type, not how it comes back | refused |
+| nothing, the call has no arguments | called with a scratch buffer as hidden argument, which a routine without one ignores; the raw register is shown and labelled: `called, the type of its result is not in the loaded debug information; raw register value: RAX = $...` (`EAX` on x86) |
+| nothing, the call has arguments | refused: `not called, the loaded debug information does not say what it returns, and a result such as a string or a record changes how the arguments are passed` |
+
+Up to 0.10.0 an unknown result was an `Integer`, or a string when the first
+argument was one. `Generic.GetPList()` showed the low half of a pointer as a
+number, and `ReturnNamed(7)` ran with its argument in the place of the result
+pointer: an access violation in the debuggee, or memory written. The price of the
+last row is paid by programs with a `.rsm` alone: there a procedure cannot be told
+from a function whose `Result` has no record, so a call with arguments to either
+(`IntToStr(5)` included) is refused. With TD32 both are known.
+
+The labelled text is `TExprValue.NoValue`: it is shown, and any operator, cast or
+member applied to it is refused.
+
+A record, a set or a static array of 1, 2 or 4 bytes (and 8 on x64) comes back in
+the register (`FitsAResultRegister`); its bytes are written to the scratch buffer
+so that its fields read like those of any other.
+
 ## setVariable
 
 Backed by `EncodeValueForType` for primitives, dates, floats, chars,
@@ -7551,9 +7617,8 @@ booleans, sized integers. Strings hand off to
 3. Hijacks the stopped thread to invoke that helper through
    `RunRemoteCall`.
 
-Var/reference parameters: write through the dereferenced address
-(`V.RawValue`) so the caller's variable is modified rather than the
-parameter slot.
+A parameter passed by reference needs nothing of its own: its `Address` is the
+caller's variable. One that is unavailable is refused with its reason.
 
 ## Memory views
 
@@ -7562,9 +7627,9 @@ Three questions a memory view asks, and where each is answered.
 **Which address holds the value.** `memoryReference` is emitted on a variable
 row (`EmitVar`) and on an `evaluate` result, from `TSessionVariable.Address` —
 except for a REFERENCE-typed value, where `DataAddress` wins. A `string`, a
-dynamic array, a class instance, an interface and a var-parameter pointee all
-occupy one pointer, so dumping the slot shows the pointer and never the
-characters or the elements. `TDebugSession.PayloadAddress` owns that rule; a
+dynamic array, a class instance and an interface all occupy one pointer, so dumping the slot shows the pointer and never the
+characters or the elements. A parameter passed by reference follows the same rule
+from the caller's variable. `TDebugSession.PayloadAddress` owns that rule; a
 plain typed pointer is deliberately NOT in it, because there the pointer IS the
 value and `P^` is how Pascal asks for the pointee. An rvalue (`A + 1`, a call's
 result) has no address and gets no reference at all.
@@ -7665,9 +7730,8 @@ an interface result kept its object alive, which changes what the program does.
   (a pointer, or a whole `TVarData`, copied out at once because the slot is
   reused). Called by `ExprEval` from `ApplyMethodCall` and `InvokeGetter`, and
   only for a type known for certain: a bound return type, or a property's RTTI
-  kind. The unbound fallback that GUESSES a string from the first argument is
-  never released, because finalizing a value with the wrong routine corrupts the
-  debuggee's heap. TD32 names a returned interface `^IFoo`; that one is
+  kind. What an unknown result left in the buffer is never released, because
+  finalizing a value with the wrong routine corrupts the debuggee's heap. TD32 names a returned interface `^IFoo`; that one is
   recognised by the value instead -- the pointer written into the slot decodes
   through an IMT adjustor thunk (`TDelphiRtti.ObjectFromInterfaceThunk`).
 - `ReleaseSyntheticCallLeftovers` runs just before the debuggee runs again: at
@@ -8094,7 +8158,8 @@ last made for, which is the same frame the following `variables` request
 resolves against. The session tries a literal address, then a LOCAL of that
 frame, then a global, derives the watch width from the declared type, and
 returns either a `dataId` or a refusal with the reason in `description`.
-Refused (never guessed): a register-allocated local, a frame with no frame
+Refused (never guessed): an unavailable local, with its reason, a
+register-allocated local, a frame with no frame
 pointer, a type with no 1/2/4/8 width, a misaligned address against a width the
 CALLER named, the Registers scope, and an expansion handle (an object/record
 field — the expander answers in values, not addresses).
@@ -8147,6 +8212,19 @@ without being sent to the session. The whole request is refused per entry while
 the target is RUNNING — arming touches live thread contexts — rather than
 letting the session refuse everything with one sentence, which would make
 already-armed watchpoints look newly broken.
+
+**A parameter passed by reference** is watched at the caller's variable, which
+outlives the routine, so the frame that counts is not the routine's
+(`FindStackOwner`). A global or a heap cell gets no frame at all and is watched
+until removed; a variable on a stack gets the frame it lies in, on whichever
+thread. In no frame that can be found, it is refused, since it could not be
+retired. An expression that resolves to a stack cell (`@Counter`) is scoped the
+same way; a typed literal address never is.
+
+**From MCP** the spec is made by `DataBreakpointSpecFor`, in the frame of the stop.
+The whole set is resolved again whenever it changes, by then in another frame,
+so an expression other than a bare global name is stored as the address it had.
+A bare name that is a local is refused, also when a global has the same name.
 
 **Frame lifetime.** A local's address is a stack slot. `TDataBpSpec` carries
 `TDataBpFrameScope` (thread + frame base + function entry VA), and

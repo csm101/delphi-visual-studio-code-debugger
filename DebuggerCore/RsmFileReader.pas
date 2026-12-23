@@ -2479,7 +2479,12 @@ begin
       Local.RbpOffset       := OffByte;
       Local.TypeId          := TypeId;
       Local.UseDirectOffset := DirectOffset;
-      if FData[Off] = $22 then
+      // $23 is not stated: a hidden Result pointer has it.
+      case FData[Off] of
+        $20, $21: Local.DeclaredPassing := dpByValue;
+        $22:      Local.DeclaredPassing := dpByReference;
+      end;
+      if Local.DeclaredPassing = dpByReference then
         Local.Kind := lkVarParam
       else
         Local.Kind := lkLocal;

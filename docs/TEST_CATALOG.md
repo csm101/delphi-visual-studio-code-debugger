@@ -5116,6 +5116,52 @@ Not proven here: a real form (measured by hand on both bitnesses with a VCL
 form that has its own `FTag`), and the same classes built with Delphi 11
 (measured by hand, same results).
 
+## BD. The address of a parameter passed by reference, operand types, unknown results (0.10.1)
+
+Each on both bitnesses. In brackets what 0.10.0 or the build before the fix
+answers.
+
+`ParameterValueTests.pas` on `ParameterSample.exe -var`:
+
+- [x] **Every address is the caller's variable**
+      (`ReferenceParameters_HaveTheAddressOfTheCallersVariable`): `var`, `out` and
+      `[ref] const` of twenty types, simple, string, record, array, object, interface,
+      `Variant`; the list, an evaluation, `@`, the data address, the size and the
+      watch, each against the global that was passed. Control in the same test:
+      pointers and values passed by value keep an address of their own
+      [`Counter`: `address 0x29`, `sizeBytes 8`].
+- [x] **A reference to nothing says why** (`ReferenceParameters_ToNothing_SayWhy`):
+      nil and an unreadable address; no value, no address, no watch, no assignment.
+- [x] **Assignment** writes the caller's variable and nothing beside it
+      (`ReferenceParameters_AssignmentWritesTheCallersVariable`).
+- [x] **A live data breakpoint** (`ReferenceParameters_DataBreakpointFollowsTheVariable`):
+      stops at the write in the routine and at the one in the caller after it has
+      returned, for a global, a heap cell and a local of a caller; removed when the
+      frame that owns the variable ends, and not before.
+- [x] **The mangled names** (`MangledParametersX64_ReadsHowEachIsPassed`).
+
+Through the two servers:
+
+- [x] `VarParameter_EveryAddressIsTheCallersVariable` (`DataBpExpressionTests.pas`):
+      `memoryReference` of the row and of the evaluation, `dataBreakpointInfo`, and
+      two stops [`Expected [0x7a648c] but got [0x29] Win32: Counter, evaluated`].
+- [x] `DataBreakpoint_OnAVarParameter_WatchesTheCallersVariable` (`McpE2ETests.pas`):
+      `address`, `sizeBytes`, `@Counter` armed and stopping twice, the bare name
+      refused [`"address":"0x29","sizeBytes":8`].
+
+`EvalScopeTests.pas` on `EvalScopeSample.exe`, "Debug" and "RsmOnly" builds:
+
+- [x] **Operands** (`Operators_RefuseTheOperandsDelphiRefuses`) [`GText + 1` is
+      `7996137 (Int64)`]. Control: `Operators_KeepWhatDelphiAccepts`, concatenation
+      and pointer arithmetic included.
+- [x] **Results of calls** (`Calls_EveryResultComesBackRight`) [`ReturnThreeBytes(7)`
+      and `ReturnNamed(7)` raise an access violation, `ReturnTwoWords(7)` is
+      `524295 (Int64)`]; `Calls_OfAProcedureOrAConstructor_ShowNoValue`
+      [`NoteMany(5)` is `5 (Integer)`].
+- [x] **An unknown result** (`Calls_WithAnUnknownResult_AreNeverShownTyped`): the raw
+      register labelled, a call with arguments not made, which a counter in the
+      program confirms [`Generic.GetPList()` is `539047912 (Integer)`].
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

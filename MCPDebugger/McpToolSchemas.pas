@@ -402,7 +402,8 @@ begin
        'resolved by one rule: "@X" is already an address, anything else is watched where IT ' +
        'lives -- so "Arr[High(Arr)]" watches the last element and "PByte(@Arr[0]) - 1" watches ' +
        'the byte just before the buffer, which is how you find who writes past an array. ' +
-       'Local variables named bare are refused, not silently accepted as a stale address.', True),
+       'Local variables named bare are refused, not silently accepted as a stale address; "@Name" ' +
+       'watches a local, or the caller''s variable for a parameter passed by reference, until its frame exits.', True),
      Prop('size', 'integer',
        'Width in bytes: 1, 2, 4 or 8. The address must already be aligned to this width; a ' +
        'misaligned or other-width request is refused, never rounded.', True),

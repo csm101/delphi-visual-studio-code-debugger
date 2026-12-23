@@ -50,15 +50,17 @@ type
     RawValue:     UInt64;   // up to 8 bytes of value data
     Size:         Integer;  // logical byte size (1, 2, 4, 8)
     IsValid:      Boolean;
-    DerefPtr:     Boolean;  // True when this came from a var/reference param:
-                            // Address holds the underlying pointer, RawValue the
-                            // pointee. Indexing a `^X` base must use Address.
     IsSet:        Boolean;  // True for a Pascal set value (RawValue is a bitmask);
                             // drives set-aware +, -, * in ApplyArith.
     IsTypeRef:    Boolean;  // True when this is a bare TYPE reference (a class /
                             // type name used as a value), not an instance. Drives
                             // class-reference member access: `TFoo.ClassMethod`.
     UntypedBytes: string;   // For a value with no known type, a note on its bytes.
+    IsPointerSum: Boolean;  // Arithmetic on a pointer: shown as a number, and a
+                            // pointer still for the next operator.
+    NoValue:      string;   // Set for a call that was made and has no value to
+                            // show, saying why. Size is 0 when there is nothing
+                            // to cast either.
     Origin:       string;   // The symbol or member the value was read from, for
                             // saying which one has no known type.
     IsIntLiteral: Boolean;  // True for an integer literal written in the
@@ -70,6 +72,9 @@ type
                             // Without the callee's declared parameter types, the
                             // literal's own magnitude is the only signal there is.
   end;
+
+  // See TExprEvaluator.OperandClassOf.
+  TOperandClass = (ocUnknown, ocInteger, ocFloat, ocBoolean, ocChar, ocString, ocPointer, ocSet, ocOther);
 
   TExprEvaluator = class
   private
@@ -147,6 +152,12 @@ type
     function  TryUnitQualified(const First: string; out Value: TExprValue): Boolean;
     function  ParsePrimary: TExprValue;
     function  MatchKeyword(const KW: string): Boolean;
+    // What Delphi takes an operand for when it decides whether an operator
+    // applies to it.
+    function  OperandClassOf(const V: TExprValue): TOperandClass;
+    function  OperatorApplies(const L, R: TExprValue; const Op: string): Boolean;
+    function  RefusedOperands(const L, R: TExprValue; const Op: string): TExprValue;
+    function  ShownType(const V: TExprValue): string;
     function  ApplyArith(const L, R: TExprValue; const Op: string): TExprValue;
     function  ApplyBoolean(const L, R: TExprValue; const Op: string): TExprValue;
     function  ApplyCompare(const L, R: TExprValue; const Op: string): TExprValue;
@@ -618,12 +629,14 @@ function TExprEvaluator.UntypedValue(const V: TExprValue): TExprValue;
 // The bytes are there and what they mean is not known. Only a cast or `@` can
 // use such a value; everything else would be computing with a guess.
 begin
-  var Reason := 'its type is not in the loaded debug information';
-  if FDebugInfo <> nil then
-    Reason := FDebugInfo.WhyTypeIsUnknown;
   var Name := V.Origin;
   if Name = '' then
     Name := FExpr;
+  if V.NoValue <> '' then
+    Exit(InvalidValue(Format('<%s: %s>', [Name, V.NoValue])));
+  var Reason := 'its type is not in the loaded debug information';
+  if FDebugInfo <> nil then
+    Reason := FDebugInfo.WhyTypeIsUnknown;
   Result := InvalidValue(Format('<%s: %s%s>', [Name, Reason, V.UntypedBytes]));
 end;
 
@@ -640,17 +653,9 @@ begin
   Result.ParamStatus   := L.ParamStatus;
   Result.IsSymbolRef   := True;
   Result.Size        := 8;
-  if L.Kind = lkVarParam then begin
-    // Dereference transparently: the slot holds a pointer; we present the pointee.
-    Result.Address  := L.RawValue;
-    Result.RawValue := L.DerefValue;
-    Result.IsValid  := L.DerefValid;
-    Result.DerefPtr := True;
-  end else begin
-    Result.Address  := L.Address;
-    Result.RawValue := L.RawValue;
-    Result.IsValid  := L.ValueValid;
-  end;
+  Result.Address     := L.Address;
+  Result.RawValue    := L.RawValue;
+  Result.IsValid     := L.ValueValid;
   // What `Self` is does not depend on the debug information: a method's own
   // object. In a class method it is a class reference, which this does not match.
   if IsUntyped(Result) and SameText(L.Name, 'Self') and (FRtti <> nil) and FRtti.IsClassInstance(Result.RawValue) then
@@ -1289,11 +1294,6 @@ begin
     // left unchecked, as before.
     var IsPtrToElem := (Base.TypeHint <> '') and (Base.TypeHint[1] = '^');
     if IsPtrToElem then begin
-      // A var/reference-param base presents the pointee in RawValue; the actual
-      // data pointer is in Address. Use it so `A[i]` walks the array, not the
-      // first element reinterpreted as an address.
-      if Base.DerefPtr then
-        DataPtr := Base.Address;
       if IsDeclaredDynArray(Base) then begin
         if not ReadDynArrayLength(DataPtr, ArrLen) then
           Exit(InvalidValue('<cannot read array length>'));
@@ -1592,9 +1592,7 @@ end;
 // Generic instance-method invoker: `Obj.Method(args)`. Resolves the method
 // to a VA via the loaded MAP/RSM (using the instance's runtime class
 // name), marshalls the args according to the Win64 ABI, and dispatches
-// the return value based on a heuristic (the call's first non-Self
-// argument type) -- TODO: read the method's extended-RTTI signature for
-// the proper return-type dispatch instead of guessing.
+// the return value on its declared type.
 //
 // Args marshalling:
 //   * Integer / pointer-like -> packed into the position's RCX/RDX/R8/R9.
@@ -1603,12 +1601,13 @@ end;
 //                              ParsePrimary; its RawValue is the
 //                              string-buffer pointer.
 //
-// Return dispatch (heuristic on the FIRST user arg's type-hint, with
-// Integer as the fallback):
-//   * Float arg            -> XMM0 low qword as Double.
-//   * String arg           -> hidden var-out result, RDX = Slot, real
-//                            args shift by one (R8, R9, stack).
-//   * Otherwise            -> RAX as Int64.
+// The result's type and how it comes back are looked up, never guessed: the
+// declared type of the property, the routine's signature record, or its own
+// `Result` symbol. Without any of them:
+//   * no arguments         -> called with a hidden result pointer the routine
+//                            ignores if it does not want one; the register is
+//                            shown as a raw value, not as a typed one.
+//   * arguments            -> refused: a hidden result pointer moves them.
 function TExprEvaluator.ApplyMethodCall(const Base: TExprValue;
   const MethodName: string; const Args: TArray<TExprValue>;
   const ExplicitClass: string; const ReturnTypeHint: string;
@@ -1619,20 +1618,27 @@ function TExprEvaluator.ApplyMethodCall(const Base: TExprValue;
   // Authoritative return-type lookup: every Delphi function records its
   // `Result` slot as a local in the procedure's $28 RSM record. Var-out
   // functions (string, Variant, dyn-array, big record) tag it $23 instead
-  // of $20 -- the parser accepts both. Procedures (no return) have no
-  // `Result` local; the caller falls back to the legacy heuristic.
+  // of $20 -- the parser accepts both, and the tag says how the result comes
+  // back. Procedures (no return) have no `Result` local, and neither has a
+  // function whose body never mentions it.
   function TryGetReturnTypeFromResultLocal(const FullProcName: string;
-    out RetTypeName: string; out RetKind: Byte; out RetPointeeKind: Byte): Boolean;
+    out RetTypeName: string; out RetKind: Byte; out RetPointeeKind: Byte; out Passing: TResultPassing): Boolean;
   var
     Locals: TArray<TLocalSymbol>;
   begin
     Result    := False;
     RetPointeeKind := 0;
+    Passing   := rpUnknown;
     if FDebugInfo = nil then Exit;
     if not FDebugInfo.GetLocalsForFunction(FullProcName, Locals) then Exit;
     for var L in Locals do
       if SameText(L.Name, 'Result') and (L.TypeHint <> '') then begin
         RetTypeName := L.TypeHint;
+        // A body local otherwise: a format that calls it a parameter saw the pointer.
+        if L.ParamStatus = spsParameter then
+          Passing := rpHiddenPointer
+        else if L.DeclaredPassing = dpByValue then
+          Passing := rpRegister;
         // Carried out so the returned value keeps the resolved answer its NAME
         // cannot give -- a returned dynamic array is spelled `^Element` exactly
         // like a returned pointer.
@@ -1726,11 +1732,13 @@ var
   // a record. A <= 8-byte set comes back in RAX and is decoded from RawValue.
   WantsSetReturn:    Boolean;
   RetSetSize:        Integer;
-  // Win64 ABI: a POD record of size <= 8 bytes is returned PACKED IN RAX, not
-  // through a hidden var-out slot. Tracked separately so the slot argument is
+  // A record or a static array small enough is returned PACKED IN THE REGISTER,
+  // not through a hidden var-out slot. Tracked separately so the slot argument is
   // NOT inserted for such a call (inserting it also shifted the user args into
-  // the wrong registers) and the result is taken from RAX.
-  SmallRecInRax: Boolean;
+  // the wrong registers) and the result is taken from the register.
+  AggregateInRegister: Boolean;
+  // The result's type is known neither from the caller nor from the routine.
+  UnknownResult: Boolean;
   Vals: TArray<UInt64>;
   Kinds: TArray<TSyntheticArgKind>;
   RetTypeName: string;
@@ -1738,6 +1746,99 @@ var
   HaveBoundReturn: Boolean;
 var
   IsFreeProc: Boolean;
+  Declared: TRoutineResult;   // what the routine itself says it returns
+  RetPointeeKind: Byte;
+  Passing: TResultPassing;
+
+  // The signature record names the type where the caller could not, and names it
+  // better than a hidden `Result` symbol, whose type is a pointer to it.
+  procedure TakeTheDeclaredResult;
+  begin
+    if (Declared.TypeName = '') or (Declared.Passing in [rpUnknown, rpNone]) then
+      Exit;
+    // A class reference has the name of its class, and is not an object of it.
+    if Declared.Kind = TK_CLASSREF then begin
+      RetTypeName     := 'Pointer';
+      RetKind         := TK_POINTER;
+      HaveBoundReturn := True;
+      Exit;
+    end;
+    var IsPointerToTheResult := HaveBoundReturn and (Declared.Passing = rpHiddenPointer) and
+                                RetTypeName.StartsWith('^') and not IsManagedReturnKind(RetKind);
+    if HaveBoundReturn and not IsPointerToTheResult then begin
+      if RetKind = TK_UNKNOWN then
+        RetKind := Declared.Kind;
+      Exit;
+    end;
+    RetTypeName     := Declared.TypeName;
+    RetKind         := Declared.Kind;
+    RetPointeeKind  := Declared.Kind;
+    HaveBoundReturn := True;
+  end;
+
+  // How a value of the bound type comes back, for a routine without a signature
+  // record. A record that would fit the register is not settled by its size: one
+  // that holds a string never goes there.
+  function PassingOfTheBoundType: TResultPassing;
+  begin
+    if IsManagedReturnKind(RetKind) or (RetKind in [TK_MRECORD, TK_STRING, TK_METHOD]) then
+      Exit(rpHiddenPointer);
+    if (RetKind = TK_POINTER) and RetTypeName.StartsWith('^') and (ReturnKindHint = TK_UNKNOWN) then
+      Exit(rpUnknown);
+    if RetKind = TK_UNKNOWN then
+      Exit(rpUnknown);
+    if not (RetKind in [TK_SET, TK_RECORD, TK_ARRAY]) then
+      Exit(rpRegister);
+    var Size := ReturnSizeHint;
+    if (Size <= 0) and not FDebugInfo.GetTypeSize(RetTypeName, Size) then
+      Exit(rpUnknown);
+    if not FitsAResultRegister(Size, FDebugger.TargetLayout.PointerSize = 8) then
+      Exit(rpHiddenPointer);
+    if RetKind = TK_SET then
+      Exit(rpRegister);
+    Result := rpUnknown;
+  end;
+
+  function WhatIsNotSaid: string;
+  begin
+    if HaveBoundReturn then
+      Exit(Format('how it returns its result, %s', [RetTypeName]));
+    Result := 'what it returns, and a result such as a string or a record changes how the arguments are passed';
+  end;
+
+  // The call was made and what it returned cannot be given a type.
+  function ResultWithoutAType(ReturnRegister, HiddenResult: UInt64): TExprValue;
+  begin
+    Result := Default(TExprValue);
+    Result.IsValid := True;
+    Result.Origin  := FullName;
+    if Passing = rpNone then begin
+      Result.NoValue := 'called, it is a procedure and returns nothing';
+      Exit;
+    end;
+    var RegisterName := 'RAX';
+    if FDebugger.TargetLayout.PointerSize = 4 then begin
+      RegisterName   := 'EAX';
+      ReturnRegister := ReturnRegister and $FFFFFFFF;
+    end;
+    var Written: UInt64 := 0;
+    if HiddenResult <> 0 then
+      FDebugger.ReadProcessMemoryAt(HiddenResult, @Written, FDebugger.TargetLayout.PointerSize);
+    if Written <> 0 then begin
+      Result.NoValue := 'called, it returned a value in memory and its type is not in the loaded debug information';
+      Exit;
+    end;
+    // The register still has the pointer handed over: nothing of the routine's.
+    if (HiddenResult <> 0) and (ReturnRegister = HiddenResult) then begin
+      Result.NoValue := 'called, it left no value and the loaded debug information does not say whether it returns one';
+      Exit;
+    end;
+    Result.RawValue := ReturnRegister;
+    Result.Size     := FDebugger.TargetLayout.PointerSize;
+    Result.NoValue  := Format('called, the type of its result is not in the loaded debug information; raw register value: %s = $%x',
+      [RegisterName, ReturnRegister]);
+  end;
+
 begin
   Result := Default(TExprValue);
   // THE choke point for running debuggee code: every method, class method,
@@ -1928,13 +2029,13 @@ begin
   if IsFreeProc and (FRtti <> nil) and FRtti.IsClassSymbol(FuncVA) then
     Exit(InvalidValue(Format('<%s is a class, not a procedure>', [FullName])));
 
-  // First try the RSM: if a property in the same class binds to this method
-  // by hash, take the return ABI from the property's typeId. This catches
-  // string-returning unpublished methods (`GetMyLabel: string`) where the
-  // first-argument heuristic would otherwise hang the debuggee.
-  var RetPointeeKind: Byte;
+  Declared := Default(TRoutineResult);
+  if FDebugInfo <> nil then
+    FDebugInfo.TryGetRoutineResult(FDebugger.VAToRva(FuncVA), Declared);
+  if Declared.IsConstructor then
+    Exit(InvalidValue(Format('<%s: not called, it is a constructor>', [FullName])));
   HaveBoundReturn   := TryGetReturnTypeFromResultLocal(FullName,
-                        RetTypeName, RetKind, RetPointeeKind);
+                        RetTypeName, RetKind, RetPointeeKind, Passing);
   // VCL/RTL getters (e.g. TApplication.GetExeName) have no locals in our debug
   // info, so the Result-local probe above misses and the return ABI would
   // default to RAX. A managed return (string/interface/...) is passed via a
@@ -2013,6 +2114,21 @@ begin
       Exit(InvalidValue(Format('<%s requires %d argument(s)>',
         [FullName, DeclaredParamCount])));
   end;
+  TakeTheDeclaredResult;
+  if Declared.Passing <> rpUnknown then
+    Passing := Declared.Passing
+  else if HaveBoundReturn and (Passing = rpUnknown) then
+    Passing := PassingOfTheBoundType;
+  UnknownResult := not HaveBoundReturn;
+  // A hidden result pointer goes before the arguments or after them, never where
+  // an argument is: a routine that wants one and does not get it writes its
+  // result through an argument.
+  if (Passing = rpUnknown) and (HaveBoundReturn or (Args <> nil)) then
+    Exit(InvalidValue(Format('<%s: not called, the loaded debug information does not say %s>',
+      [FullName, WhatIsNotSaid])));
+  if UnknownResult and (Passing = rpHiddenPointer) then
+    Exit(InvalidValue(Format('<%s: not called, the loaded debug information does not describe the type it returns>',
+      [FullName])));
   WantsFloatReturn   := False;
   WantsStringReturn  := False;
   WantsVariantReturn := False;
@@ -2020,23 +2136,20 @@ begin
   RetRecSize         := 0;
   WantsSetReturn     := False;
   RetSetSize         := 0;
-  SmallRecInRax      := False;
+  AggregateInRegister := False;
   if HaveBoundReturn then begin
     case RetKind of
       TK_FLOAT:
         WantsFloatReturn := CurrencyReturnsWithFloats or
                             not SameText(RetTypeName, 'Currency');
-      TK_SET:
-        // > 8 bytes -> var-out slot (by value). <= 8 -> RAX (the else branch);
-        // the set formatter reads the real width from RawValue there. Size from
-        // the exact id when available (ReturnSizeHint), else the name table.
-        if ReturnSizeHint > 0 then begin
-          RetSetSize := ReturnSizeHint;
-          if RetSetSize > 8 then
-            WantsSetReturn := True;
-        end
-        else if FDebugInfo.GetTypeSize(RetTypeName, RetSetSize) and (RetSetSize > 8) then
-          WantsSetReturn := True;
+      TK_SET: begin
+        // In the register it is an ordinal, decoded from RawValue; else the slot
+        // has it by value. Size from the exact id when available, else by name.
+        RetSetSize := ReturnSizeHint;
+        if RetSetSize <= 0 then
+          FDebugInfo.GetTypeSize(RetTypeName, RetSetSize);
+        WantsSetReturn := Passing = rpHiddenPointer;
+      end;
       TK_VARIANT:
         // Returned through the var-out slot like a string, but the slot holds a
         // 16/24-byte TVarData by value, decoded below - not a data pointer.
@@ -2046,46 +2159,26 @@ begin
         // uses the hidden var-out slot (RDX for methods), and the slot holds a
         // data/reference POINTER, read as 8 bytes like a string return.
         WantsStringReturn := True;
-      TK_RECORD, TK_MRECORD: begin
-        // A POD record <= 8 bytes comes back in RAX (the same ABI rule
-        // InvokeGetter documents). A larger record - and any managed record - is
-        // written into the var-out slot BY VALUE: point Address at the slot so
-        // its fields can be read. Managed records are never returned in RAX.
-        // Size from the exact id (ReturnSizeHint) when available; the name table
-        // otherwise. RetRecSize is kept for the slot allocation below.
-        var HaveRecSize: Boolean;
-        if ReturnSizeHint > 0 then begin
-          RetRecSize  := ReturnSizeHint;
-          HaveRecSize := True;
-        end
-        else
-          HaveRecSize := FDebugInfo.GetTypeSize(RetTypeName, RetRecSize);
-        if (RetKind = TK_MRECORD) or
-           (not (HaveRecSize and (RetRecSize > 0) and (RetRecSize <= 8))) then
-          WantsRecordReturn := True
-        else
-          SmallRecInRax := True;
+      TK_RECORD, TK_MRECORD, TK_ARRAY: begin
+        // In the slot BY VALUE, or packed in the register: either way Address is
+        // pointed at the slot so its fields can be read. Size from the exact id
+        // (ReturnSizeHint) when available; the name table otherwise.
+        RetRecSize := ReturnSizeHint;
+        if RetRecSize <= 0 then
+          FDebugInfo.GetTypeSize(RetTypeName, RetRecSize);
+        WantsRecordReturn   := Passing = rpHiddenPointer;
+        AggregateInRegister := not WantsRecordReturn;
       end;
+      TK_STRING, TK_METHOD, TK_UNKNOWN:
+        // A short string and a method pointer are written to the slot by value,
+        // and what a type without a kind is can be said of its bytes only.
+        WantsRecordReturn := Passing = rpHiddenPointer;
+    else
+      // A type only the pointer spelling is known of: TD32 types a managed
+      // dynamic-array Result as `^Element`. One that comes back in the register
+      // is a real pointer.
+      WantsStringReturn := Passing = rpHiddenPointer;
     end;
-    // TD32 types a managed dynamic-array Result as `^Element` (it has no
-    // distinct dyn-array encoding). Such a function still returns via the hidden
-    // var-out slot, so route it through the same slot-deref path as a dyn-array.
-    // A pointer to a pointer is none of those: `PList: ^TArray<T>` comes back in
-    // the register, and the slot nobody wrote to read as nil.
-    if RetTypeName.StartsWith('^') and
-       not (RetTypeName.StartsWith('^^') and (ReturnKindHint = TK_POINTER)) then
-      WantsStringReturn := True;
-  end else if Length(Args) > 0 then begin
-    // Fallback heuristic: dispatch on first arg's declared TypeHint.
-    if IsFloatValueHint(Args[0].TypeHint) then
-      WantsFloatReturn := True
-    else if SameText(Args[0].TypeHint, 'UnicodeString') or
-            SameText(Args[0].TypeHint, 'string')         or
-            SameText(Args[0].TypeHint, 'AnsiString')     or
-            SameText(Args[0].TypeHint, 'WideString')     or
-            SameText(Args[0].TypeHint, 'UTF8String')     or
-            SameText(Args[0].TypeHint, 'RawByteString') then
-      WantsStringReturn := True;
   end;
 
   // Build the call frame. Self is the first argument in RCX for methods;
@@ -2106,8 +2199,11 @@ begin
   // 8 bytes, so a field the getter leaves untouched cannot read as stale
   // VType/data.
   Slot := 0;
-  if WantsStringReturn or WantsVariantReturn or WantsRecordReturn or WantsSetReturn then begin
-    if WantsVariantReturn then
+  if WantsStringReturn or WantsVariantReturn or WantsRecordReturn or WantsSetReturn or
+     (UnknownResult and (Passing = rpUnknown)) then begin
+    if UnknownResult then
+      Slot := FDebugger.GetRemoteScratchSlot(256)
+    else if WantsVariantReturn then
       Slot := FDebugger.GetRemoteScratchSlot(24)
     else if WantsRecordReturn then
       Slot := FDebugger.GetRemoteScratchSlot(NativeUInt(Max(RetRecSize, 16)))
@@ -2160,9 +2256,10 @@ begin
   end;
 
   // The call handed the debuggee's RTL a reference it now owes a release for.
-  // Only for a return type known for certain (HaveBoundReturn): the unbound
-  // fallback above GUESSES a string from the first argument, and finalizing a
+  // Only for a return type known for certain (HaveBoundReturn): finalizing a
   // value with the wrong routine corrupts the debuggee's heap.
+  if UnknownResult then
+    Exit(ResultWithoutAType(Rax, Slot));
   var ResultKind: TCallResultKind;
   if HaveBoundReturn and (WantsStringReturn or WantsVariantReturn) and
      TryCallResultKind(RetKind, ResultKind) then
@@ -2171,13 +2268,8 @@ begin
           (RetPointeeKind <> TK_DYNARRAY) and SlotHoldsInterfaceReference(Slot) then
     FDebugger.RetainCallResult(FuncVA, crkInterface, Slot);
 
-  // Build the return TExprValue. When we have a bound-property return type,
-  // use it verbatim; otherwise fall back to the legacy heuristic shape.
   if WantsFloatReturn then begin
-    if HaveBoundReturn then
-      Result.TypeHint := RetTypeName
-    else
-      Result.TypeHint := 'Double';
+    Result.TypeHint := RetTypeName;
     Result.RawValue := NormaliseFloatReturn(Xmm0, Result.TypeHint);
     Result.Size     := 8;
   end else if WantsVariantReturn then begin
@@ -2205,10 +2297,7 @@ begin
     Result.RawValue := 0;
     Result.Size     := RetSetSize;
   end else if WantsStringReturn then begin
-    if HaveBoundReturn then
-      Result.TypeHint := RetTypeName
-    else
-      Result.TypeHint := 'UnicodeString';
+    Result.TypeHint := RetTypeName;
     // TD32 types a var-out string Result as `^string` / `^AnsiString` / ... The
     // slot holds the string DATA pointer, so present it as the string type (not
     // a `^` pointer) so the value formatter reads characters, not an address.
@@ -2230,25 +2319,24 @@ begin
              FDebugger.TargetLayout.PointerSize) then
       Exit(InvalidValue('<string result deref failed>'));
   end else begin
-    if SmallRecInRax then
-      // The packed record bytes ARE the value in RAX. Present all 8 of them as a
-      // packed Int64 rather than as the record type -- a record TypeHint would
-      // make the expander treat RawValue as the record's ADDRESS and read an
-      // unrelated location (and a 4-byte hint would drop the second field).
-      // Field-by-field expansion of a register-returned record is a follow-up;
-      // the point here is that the value is no longer a bogus zero.
-      Result.TypeHint := 'Int64'
-    else if HaveBoundReturn then
-      Result.TypeHint := RetTypeName
-    else
-      Result.TypeHint := 'Integer';
+    Result.TypeHint := RetTypeName;
     Result.RawValue := Rax;
     Result.Size     := 8;
     // On x86 the result is EDX:EAX, and EDX is part of it for a 64-bit type
     // only: else it is whatever the routine left there.
-    if (FDebugger.TargetLayout.PointerSize = 4) and not SmallRecInRax and
-       not (HaveBoundReturn and (RetKind = TK_INT64)) then
+    if (FDebugger.TargetLayout.PointerSize = 4) and (RetKind <> TK_INT64) then
       Result.RawValue := Rax and $FFFFFFFF;
+    // The packed bytes get a home in memory, so that the fields can be read. A
+    // type without a kind may be a record or not: it has both, as a local has.
+    if AggregateInRegister or ((RetKind = TK_UNKNOWN) and not ((FRtti <> nil) and FRtti.IsClassInstance(Rax))) then begin
+      Slot := FDebugger.GetRemoteScratchSlot(16);
+      if (Slot = 0) or not FDebugger.WriteMemoryAt(Slot, @Rax, FDebugger.TargetLayout.PointerSize) then
+        Exit(InvalidValue('<method scratch alloc failed>'));
+      Result.Address := Slot;
+      Result.Size    := RetRecSize;
+      if AggregateInRegister then
+        Result.RawValue := 0;
+    end;
   end;
   Result.IsValid := True;
 end;
@@ -2376,12 +2464,12 @@ type
       TK_LSTRING, TK_USTRING, TK_WSTRING, TK_DYNARRAY,
       TK_VARIANT, TK_RECORD, TK_MRECORD: Exit(True);
       TK_SET: begin
-        // A set of 1/2/4/8 bytes comes back in RAX like an ordinal; a set wider
-        // than 8 bytes is returned through the hidden result pointer. Dispatching
-        // a >8-byte set through RAX would leave the callee writing to a garbage
-        // RDX -> access violation.
+        // A set that fits comes back in the register like an ordinal; any other
+        // is returned through the hidden result pointer, and dispatching it
+        // through the register would leave the callee writing through garbage.
         var SetSz: Integer := 0;
-        Exit(FDebugInfo.GetTypeSize(P.PropTypeName, SetSz) and (SetSz > 8));
+        Exit(FDebugInfo.GetTypeSize(P.PropTypeName, SetSz) and
+             not FitsAResultRegister(SetSz, FDebugger.TargetLayout.PointerSize = 8));
       end;
     else
       Exit(False);
@@ -2450,17 +2538,17 @@ type
             Exit(InvalidValue('<getter result deref failed>'));
         end;
         TK_RECORD, TK_MRECORD: begin
-          // Decide by the DECLARED size, not by probing the slot. A record <= 8
-          // bytes (and not managed) is returned PACKED IN RAX; the callee never
-          // touches the slot. Write those RAX bytes into the slot so the value
+          // Decide by the DECLARED size, not by probing the slot. A record that
+          // fits (and is not managed) is returned PACKED IN THE REGISTER; the callee
+          // never touches the slot. Write those bytes into the slot so the value
           // has a memory home and its fields can be read at slot + offset -
           // exactly like the larger records that arrive in the slot directly.
           // Keeping TypeHint = the record type is what lets `.X` resolve; the
           // old 'Cardinal'/'Double' reinterpret dropped fields / showed garbage.
           var RecSz: Integer := 0;
           FDebugInfo.GetTypeSize(P.PropTypeName, RecSz);
-          if (P.PropTypeKind = TK_RECORD) and (RecSz > 0) and (RecSz <= 8) then
-            FDebugger.WriteMemoryAt(Slot, @Rax, 8);
+          if (P.PropTypeKind = TK_RECORD) and FitsAResultRegister(RecSz, FDebugger.TargetLayout.PointerSize = 8) then
+            FDebugger.WriteMemoryAt(Slot, @Rax, RecSz);
           Result.TypeHint := P.PropTypeName;
           Result.Address  := Slot;
           Result.RawValue := 0;
@@ -2986,8 +3074,7 @@ begin
         // "<cannot index type>".
         // A reference to a static array is indexed as the array.
         if Result.TypeHint.StartsWith('^array[', True) then begin
-          if not Result.DerefPtr then
-            Result.Address := Result.RawValue;
+          Result.Address  := Result.RawValue;
           Result.TypeHint := Result.TypeHint.Substring(1);
         end;
         var DefaultProp: TInstanceMember;
@@ -3168,6 +3255,8 @@ begin
         if (Length(InnerHint) >= 2) and (InnerHint[1] = '^') then
           InnerHint := Copy(InnerHint, 2, MaxInt);
         var ReadBytes: Integer := 8;
+        if IsPointerSizedFallback(InnerHint) then
+          ReadBytes := FDebugger.TargetLayout.PointerSize;
         if SameText(InnerHint, 'Byte') or SameText(InnerHint, 'ShortInt') or
            SameText(InnerHint, 'AnsiChar') or SameText(InnerHint, 'Boolean') then
           ReadBytes := 1
@@ -3471,6 +3560,8 @@ var
   IsClassCast: Boolean;
   Members: TArray<TClassMember>;
 begin
+  if (V.NoValue <> '') and (V.Size = 0) then
+    Exit(UntypedValue(V));
   Result := Default(TExprValue);
   Result.TypeHint := TypeName;
   Result.IsValid  := V.IsValid;
@@ -3822,38 +3913,16 @@ end;
 
 // Allocates a fresh remote string holding L+R and returns a TExprValue
 // pointing at it. Used by the `+` operator when both operands look like
-// strings (handled in ApplyArith).
+// text (handled in ApplyArith).
 function TExprEvaluator.ConcatStrings(const L, R: TExprValue): TExprValue;
-const
-  MAX_STR_LEN = 65536;
-
-  // Reads a Delphi UnicodeString (or compatible UTF-16 string) given its
-  // payload pointer. Length lives at Ptr-4 (Longint, char count).
-  function ReadUStrAt(Ptr: UInt64; out S: string): Boolean;
-  var
-    StrLen: Integer;
-    Buf: TBytes;
-  begin
-    Result := False;
-    S := '';
-    if Ptr = 0 then Exit(True);
-    if not FDebugger.ReadProcessMemoryAt(Ptr - 4, @StrLen, 4) then Exit;
-    if StrLen = 0 then Exit(True);
-    if (StrLen < 0) or (StrLen > MAX_STR_LEN) then Exit;
-    SetLength(Buf, StrLen * 2);
-    if not FDebugger.ReadProcessMemoryAt(Ptr, @Buf[0], StrLen * 2) then Exit;
-    S := TEncoding.Unicode.GetString(Buf);
-    Result := True;
-  end;
-
 var
-  LeftStr, RightStr: string;
+  LeftStr, RightStr, Reason: string;
   Ptr: UInt64;
 begin
-  if not ReadUStrAt(L.RawValue, LeftStr) then
-    Exit(InvalidValue('<concat: left string read failed>'));
-  if not ReadUStrAt(R.RawValue, RightStr) then
-    Exit(InvalidValue('<concat: right string read failed>'));
+  if not TryReadTextOperand(L, LeftStr, Reason) then
+    Exit(InvalidValue(Format('<concat: left operand %s>', [Reason])));
+  if not TryReadTextOperand(R, RightStr, Reason) then
+    Exit(InvalidValue(Format('<concat: right operand %s>', [Reason])));
   if not FDebugger.AllocateRemoteString(LeftStr + RightStr,
        'UnicodeString', Ptr) then
     Exit(InvalidValue('<concat: alloc failed>'));
@@ -3862,6 +3931,89 @@ begin
   Result.RawValue := Ptr;
   Result.Size     := 8;
   Result.IsValid  := True;
+end;
+
+function TExprEvaluator.ShownType(const V: TExprValue): string;
+begin
+  // TD32 spells a dynamic array as a pointer to its element.
+  if (V.ValueKind = TK_DYNARRAY) and V.TypeHint.StartsWith('^') then
+    Exit('array of ' + V.TypeHint.Substring(1));
+  Result := V.TypeHint;
+end;
+
+function TExprEvaluator.OperandClassOf(const V: TExprValue): TOperandClass;
+begin
+  if V.IsSet then
+    Exit(ocSet);
+  if V.IsPointerSum then
+    Exit(ocPointer);
+  // What a .rsm calls the pointer types of the RTL, without saying what they are.
+  for var Name in ['PChar', 'PWideChar', 'PAnsiChar', 'PByte', 'PInteger', 'PCardinal', 'PWord', 'PInt64', 'PPointer'] do
+    if SameText(V.TypeHint, Name) then
+      Exit(ocPointer);
+  for var Name in ['Boolean', 'ByteBool', 'WordBool', 'LongBool'] do
+    if SameText(V.TypeHint, Name) then
+      Exit(ocBoolean);
+  if IsFloatHint(V.TypeHint) then
+    Exit(ocFloat);
+  if IsStringValue(V) then
+    Exit(ocString);
+  var Kind := V.ValueKind;
+  if V.TypeHint.StartsWith('^') then begin
+    if Kind = TK_DYNARRAY then
+      Exit(ocOther);
+    Exit(ocPointer);
+  end;
+  if IsStaticArrayHint(V.TypeHint) or SameText(V.TypeHint, 'procedure of object') then
+    Exit(ocOther);
+  if TypeNameToKind(V.TypeHint) <> TK_UNKNOWN then
+    Kind := TypeNameToKind(V.TypeHint);
+  case Kind of
+    TK_UNKNOWN: begin
+      Result := ocUnknown;
+      if (V.RawValue <> 0) and (FRtti <> nil) and FRtti.IsClassInstance(V.RawValue) then
+        Result := ocOther;
+    end;
+    TK_INTEGER, TK_INT64:  Result := ocInteger;
+    TK_CHAR, TK_WCHAR:     Result := ocChar;
+    TK_SET:                Result := ocSet;
+    TK_POINTER:            Result := ocPointer;
+  else
+    Result := ocOther;     // objects, interfaces, records, arrays, enumerations, Variants
+  end;
+end;
+
+// The combinations Delphi accepts, and of those the ones this evaluator can
+// compute: a Variant, a record with operators and an array to append to are not
+// numbers it could read. An operand of a type nothing describes may be an alias of
+// a number, and is taken for one, next to a number only.
+function TExprEvaluator.OperatorApplies(const L, R: TExprValue; const Op: string): Boolean;
+const
+  NUMBERS  = [ocInteger, ocFloat, ocUnknown];
+  INTEGERS = [ocInteger, ocUnknown];
+  TEXT     = [ocString, ocChar];
+begin
+  var Left  := OperandClassOf(L);
+  var Right := OperandClassOf(R);
+  if (Op = 'and') or (Op = 'or') or (Op = 'xor') then
+    Exit(([Left, Right] <= INTEGERS) or ([Left, Right] = [ocBoolean]));
+  if (Op = 'div') or (Op = 'mod') or (Op = 'shl') or (Op = 'shr') then
+    Exit([Left, Right] <= INTEGERS);
+  if [Left, Right] <= NUMBERS then
+    Exit(True);
+  if Op = '/' then
+    Exit(False);
+  if [Left, Right] = [ocSet] then
+    Exit(True);
+  if Op = '+' then
+    Exit(([Left, Right] <= TEXT) or
+      ((Left = ocPointer) and (Right in INTEGERS)) or ((Right = ocPointer) and (Left in INTEGERS)));
+  Result := (Op = '-') and (Left = ocPointer) and (Right in INTEGERS + [ocPointer]);
+end;
+
+function TExprEvaluator.RefusedOperands(const L, R: TExprValue; const Op: string): TExprValue;
+begin
+  Result := InvalidValue(Format('<operator "%s" cannot be applied to "%s" and "%s">', [Op, ShownType(L), ShownType(R)]));
 end;
 
 // Arithmetic operators. Promotes to Double if either side is float (except
@@ -3876,23 +4028,26 @@ begin
     Exit(UntypedValue(L));
   if IsUntyped(R) then
     Exit(UntypedValue(R));
+  if not OperatorApplies(L, R, Op) then
+    Exit(RefusedOperands(L, R, Op));
   // Set algebra -- Pascal operators on two set operands: `+` union, `-`
   // difference, `*` intersection. Both sides carry a bitmask in RawValue.
-  if L.IsSet and R.IsSet then begin
+  if OperandClassOf(L) = ocSet then begin
+    if Max(ElementStride(L.TypeHint), ElementStride(R.TypeHint)) > SizeOf(L.RawValue) then
+      Exit(InvalidValue(Format('<operator "%s": a set of more than %d bytes is not supported>', [Op, SizeOf(L.RawValue)])));
     var SetMask: UInt64;
     if      Op = '+' then SetMask := L.RawValue or R.RawValue
     else if Op = '-' then SetMask := L.RawValue and not R.RawValue
     else if Op = '*' then SetMask := L.RawValue and R.RawValue
     else Exit(InvalidValue(Format('<set operator "%s" not supported>', [Op])));
-    Result          := L;   // preserve set type hint + IsSet
+    Result          := L;   // preserve set type hint
+    Result.IsSet    := True;
     Result.RawValue := SetMask;
     Result.Address  := 0;   // computed rvalue
     Exit;
   end;
 
-  // String concat -- only `+` and only when BOTH sides look like a string.
-  if (Op = '+') and IsStringTypeHint(L.TypeHint) and
-                    IsStringTypeHint(R.TypeHint) then
+  if OperandClassOf(L) in [ocString, ocChar] then
     Exit(ConcatStrings(L, R));
 
   // Float promotion -- any operand floaty (and op is not a strict-int one)
@@ -3938,6 +4093,7 @@ begin
   else
     Exit(InvalidValue(Format('<int op "%s" not supported>', [Op])));
   Result := MakeInt64(Z);
+  Result.IsPointerSum := (OperandClassOf(L) = ocPointer) <> (OperandClassOf(R) = ocPointer);
 end;
 
 // Boolean / bitwise operators. With Boolean operands -> logical; with
@@ -3951,9 +4107,11 @@ begin
     Exit(UntypedValue(L));
   if IsUntyped(R) then
     Exit(UntypedValue(R));
-  if SameText(L.TypeHint, 'Boolean') and SameText(R.TypeHint, 'Boolean') then begin
-    LB := (L.RawValue and $FF) <> 0;
-    RB := (R.RawValue and $FF) <> 0;
+  if not OperatorApplies(L, R, Op) then
+    Exit(RefusedOperands(L, R, Op));
+  if OperandClassOf(L) = ocBoolean then begin
+    LB := MaskByType(L.RawValue, L.TypeHint) <> 0;
+    RB := MaskByType(R.RawValue, R.TypeHint) <> 0;
     if      Op = 'and' then Result := MakeBool(LB and RB)
     else if Op = 'or'  then Result := MakeBool(LB or  RB)
     else if Op = 'xor' then Result := MakeBool(LB xor RB)
@@ -4409,6 +4567,8 @@ begin
     if not Inner.IsValid then Exit(Inner);
     if IsUntyped(Inner) then
       Exit(UntypedValue(Inner));
+    if not (OperandClassOf(Inner) in [ocInteger, ocFloat, ocUnknown]) then
+      Exit(InvalidValue(Format('<operator "-" cannot be applied to "%s">', [ShownType(Inner)])));
     if IsFloatHint(Inner.TypeHint) then
       Exit(MakeDouble(-AsDouble(Inner)));
     Exit(MakeInt64(-AsInt64(Inner)));
@@ -4419,8 +4579,10 @@ begin
     if not Inner.IsValid then Exit(Inner);
     if IsUntyped(Inner) then
       Exit(UntypedValue(Inner));
-    if SameText(Inner.TypeHint, 'Boolean') then
-      Exit(MakeBool((Inner.RawValue and $FF) = 0));
+    if OperandClassOf(Inner) = ocBoolean then
+      Exit(MakeBool(MaskByType(Inner.RawValue, Inner.TypeHint) = 0));
+    if not (OperandClassOf(Inner) in [ocInteger, ocUnknown]) then
+      Exit(InvalidValue(Format('<operator "not" cannot be applied to "%s">', [ShownType(Inner)])));
     Exit(MakeInt64(not AsInt64(Inner)));
   end;
   Result := ApplySuffixes(ParsePrimary);
@@ -4892,7 +5054,7 @@ begin
   if (FPos <= Length(FExpr)) and Val.IsValid then
     Val := InvalidValue(Format('<unexpected token at %d: "%s">',
             [FPos, Copy(FExpr, FPos, 8)]));
-  if IsUntyped(Val) then
+  if IsUntyped(Val) and (Val.NoValue = '') then
     Val := UntypedValue(Val);
   Result := Val.IsValid;
 end;
