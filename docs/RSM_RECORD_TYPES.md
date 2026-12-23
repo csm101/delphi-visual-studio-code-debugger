@@ -276,6 +276,10 @@ Three trailer variants observed:
 - **Variant C (classes, e.g. TStuff `{$M-}`, TWidget `{$M+}`)** — `1F`
   at +N+7; total record size `2 + N + 8`.
 
+- **Variant E** — the flags byte is `20`, `40` or `60` (`VARIANT_E_FILLER_1`..`_3` in
+  `RsmTags.pas`). `60` is what dcc64 writes for a record or an old-style `object`
+  with a managed field; until it was known, such a type had a kind and no members.
+
 The 16-bit TypeId at +N+3..+N+4 is the canonical key into the
 per-module type table. For classes it is also the value that appears
 in the trailing `08 <classHash> FF` block of every `$2C/$2E/$2F/$31`

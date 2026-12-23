@@ -333,6 +333,17 @@ walk backward from the terminating `$FF` to the first `$08` to find it.
 The return type is not in the record: it is the type of the `Result` local of the
 method's own procedure record.
 
+The VMT slot is what `TClassMember.IsVirtual` comes from. Where an old-style
+`object` keeps its VMT pointer is not in the file, nor are its ancestors.
+
+## RTTI of a type (`TTypeInfo`) in the file
+
+The records are copies of the RTTI behind a prefix of one pointer:
+`08 00 00 00 00 00 00 00` from dcc64, `04 00 00 00` from dcc32, then the
+`TTypeKind` (u1), the name (length and text) and the type data. That of a record
+or an old-style `object` (kinds 14 and 22) starts with its size (i4). A dcc32 file
+was read with the dcc64 prefix, which left every kind at 0.
+
 ## Class constructor record (tag 0x2F)
 
 Identical to `0x2E` apart from the leading tag.

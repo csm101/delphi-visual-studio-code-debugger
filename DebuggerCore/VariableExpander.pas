@@ -1001,7 +1001,7 @@ begin
       Result := Field.Hash = GetterHash;
     end, Offset) then
     Exit(True);
-  if Prop.FieldOffset > 0 then begin
+  if Prop.ReadsField or (Prop.FieldOffset > 0) then begin
     Offset := Prop.FieldOffset;
     Exit(True);
   end;

@@ -2129,8 +2129,12 @@ the type of the value"). None of these shows a wrong value for a record.
   stdcall methods that implement an interface, whose last recorded parameter is
   larger than 4 bytes and which end without a readable `ret n` (12 in a large
   application). Shown as unavailable.
-- **Without TD32 the parameter is a raw slot.** With a `.rsm` alone the slot has
-  no type: its value is refused, and so is `Pair.X`.
+- **Without TD32 some record parameters are refused**: an 8-byte record on x64 and
+  a record on the stack on x86, where the calling convention decides and a `.rsm`
+  does not state it.
+- **Without TD32, optimized x64 code can store the pointer of a `const` record below
+  the frame**, where a copy of the value would be; the `.rsm` does not tell the two
+  apart and the slot is read as the value. With TD32 it is settled.
 - **Rendering, not reading.** `string[N]` with N < 255 and method pointers show
   as numbers; a `Variant` local expands to fields that mean nothing.
 
@@ -2144,6 +2148,26 @@ Found 2026-12-22. The first two concern programs without TD32.
   and for casts. What only a class description has is refused.
 - **An `.rsm`-only field with attributes has a longer trailer** and is not
   listed by the `.rsm` reader. RTTI supplies it when it has the field.
+
+## Found while fixing `Foo^.Member` and old-style objects — OPEN
+
+Found 2026-12-23. The first four concern programs without TD32.
+
+- **An `object` has no ancestors in the `.rsm`**: an inherited member is refused with
+  that reason. A bare inherited name in a method is looked for among the globals
+  next, and would find one of the same name.
+- **Virtual methods of an `object` are not called**: where it keeps its VMT pointer is
+  not in the `.rsm`. That offset is probably the size of the fields that come before
+  the first virtual method, rounded up; not tried.
+- **A pointer type is a name** (`PFoo`): what it points to is known only for a field
+  with extended RTTI. A global or a local of such a type cannot be followed.
+- **A static array of a user type** has no usable type.
+- **Two types with one name.** A type is looked up by its name, and the first one
+  wins: a program's own `TItem` loses to one of the RTL.
+- **Overloaded methods of a record or an `object`** are refused; the debugger does
+  not choose by argument types.
+- **On x86 `Item.Create`, inherited from `TObject`, is called** and raises an access
+  violation in the debuggee; on x64 it is refused as a constructor. Not looked into.
 
 ## Found while fixing the address of a `var` parameter — OPEN
 

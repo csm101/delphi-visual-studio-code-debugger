@@ -27,6 +27,7 @@ uses
   TimingArena,         // the arena the timing runtime and the engine share
   TimingShadow,        // x86: the program's return address of a frame the runtime's thunk replaced
   SampleWalk,          // IStackSampleTarget: what a stack sampler needs from the engine
+  ParameterPassing,    // SlotContentX64, SlotContentX86
   SamplingSupport;     // ISamplingSupport: what a sampler on a thread of its own needs besides
 
 type
@@ -15581,8 +15582,64 @@ var
 var
   Locals: TArray<TLocalSymbol>;
   Widths: TArray<UInt64>;     // parallel to Result: each kept local's scope width
+  RoutineCode: TBytes;        // read when the first parameter needs it
+
+  function RoutineBytes: TBytes;
+  const
+    MAX_ROUTINE_BYTES = 4096;
+  begin
+    if RoutineCode = nil then begin
+      SetLength(RoutineCode, MAX_ROUTINE_BYTES);
+      SetLength(RoutineCode, Integer(ReadCodeMemoryAt(FuncEntryVA, @RoutineCode[0], MAX_ROUTINE_BYTES)));
+    end;
+    Result := RoutineCode;
+  end;
+
+  function HasManagementOperators(const TypeName: string): Boolean;
+  begin
+    var Members: TArray<TClassMember>;
+    if FDebugInfo.GetClassMembers(TypeName, Members) then
+      for var M in Members do
+        if (M.Kind = cmkMethod) and MatchText(M.Name, ['&op_Initialize', '&op_Finalize', '&op_Assign']) then
+          Exit(True);
+    Result := False;
+  end;
+
+  // The .rsm types the slot of `const R: TRec` as TRec whether the compiler
+  // passed the record or its address, as TD32 does, and says nothing about it.
+  // The compiler's own rule settles it (ParameterPassing.pas).
+  procedure StateRecordPassing(var Sym: TLocalSymbol; FrameOffset: Integer);
+  begin
+    if (Sym.SlotContent <> spUnstated) or (Sym.DeclaredPassing = dpByReference) or (Sym.TypeHint = '') or
+       not (TTypeKind(FDebugInfo.LookupTypeKind(Sym.TypeHint)) in [tkRecord, tkMRecord]) then
+      Exit;
+    var Size: Integer;
+    if not FDebugInfo.GetTypeSize(Sym.TypeHint, Size) or (Size <= 0) then begin
+      if Sym.RbpOffset > 0 then
+        Sym.SlotContent := spUndecided;
+      Exit;
+    end;
+    var Symbol := Default(TPassedSymbol);
+    Symbol.Shape         := psRecord;
+    Symbol.Size          := Size;
+    Symbol.CustomManaged := HasManagementOperators(Sym.TypeHint);
+    if TargetLayout.Is64Bit then begin
+      Symbol.Offset   := Sym.RbpOffset;
+      Sym.SlotContent := SlotContentX64(Symbol);
+      Exit;
+    end;
+    Symbol.Offset := FrameOffset;
+    if Sym.ParamStatus = spsParameter then
+      Symbol.Status := spsParameter;
+    var StoredAt: Integer;
+    Sym.SlotContent := SlotContentX86(Symbol, RoutineBytes, StoredAt);
+    if StoredAt > 0 then
+      Sym.SlotStoredRva := VAToRva(FuncEntryVA) + UInt64(StoredAt);
+  end;
+
 begin
   SetLength(Result, 0);
+  RoutineCode := nil;
   var FuncRva := VAToRva(FuncEntryVA);
   if not FDebugInfo.GetLocalsForFunctionByRva(FuncRva, FuncName, Locals) then
     Exit;
@@ -15631,7 +15688,8 @@ begin
     if FramePcRva <> 0 then
       FramePC := RvaToVA(FramePcRva);
   end;
-  for var Sym in Locals do begin
+  for var Recorded in Locals do begin
+    var Sym := Recorded;
     // Lexical-block scoping: a block-local (BlockEndRva<>0) is live only when
     // the frame PC is inside its [start,end) range. This hides not-yet-declared
     // / out-of-scope inline vars and disambiguates same-named inline vars in
@@ -15767,6 +15825,7 @@ begin
     // stack garbage into Int64-cast displays of declared 4-byte values.
     V.RawValue := 0;
     // A slot that holds a pointer is read as one, at the width of one.
+    StateRecordPassing(Sym, V.RbpOffset);
     var SlotAddress := V.Address;
     var Follow      := (Sym.SlotContent = spPointer) or (V.Kind = lkVarParam);
     var SlotType    := V.TypeHint;

@@ -5,8 +5,10 @@ rem                        (InterfaceStepTests.pas)
 rem   EvalScopeSample      which declaration a name means (EvalScopeTests.pas),
 rem                        with EvalScopePkg.bpl, the package it loads
 rem   LaunchDirSample      the working directory of a launch (LaunchDirTests.pas)
+rem   OldObjectSample      references, pointers and old-style objects
+rem                        (OldObjectTests.pas)
 rem
-rem EvalScopeSample is built a second time into RsmOnly as a program built with
+rem EvalScopeSample and OldObjectSample are built a second time into RsmOnly as a program built with
 rem `dcc -GD -VR` is: a .map and a .rsm, no TD32. Its DCUs go there too.
 rem
 rem Called by build_target.bat, which is the one list of fixtures; callable
@@ -23,6 +25,8 @@ for %%B in (32 64) do (
   dcc%%B -$O- -V -VN -VR -GD -E.\Win%%B\Debug -NU.\Win%%B\Debug -LE.\Win%%B\Debug -LN.\Win%%B\Debug EvalScopePkg.dpk 2>&1 || set EVALFIX_ERR=1
   dcc%%B -$O- -V -VN -VR -GD -E.\Win%%B\Debug -NU.\Win%%B\Debug EvalScopeSample.dpr 2>&1 || set EVALFIX_ERR=1
   dcc%%B -B -$O- -VR -GD -E.\Win%%B\RsmOnly -NU.\Win%%B\RsmOnly EvalScopeSample.dpr 2>&1 || set EVALFIX_ERR=1
+  dcc%%B -$O- -V -VN -VR -GD -E.\Win%%B\Debug -NU.\Win%%B\Debug OldObjectSample.dpr 2>&1 || set EVALFIX_ERR=1
+  dcc%%B -B -$O- -VR -GD -E.\Win%%B\RsmOnly -NU.\Win%%B\RsmOnly OldObjectSample.dpr 2>&1 || set EVALFIX_ERR=1
 )
 popd
 exit /b %EVALFIX_ERR%

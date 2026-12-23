@@ -359,7 +359,7 @@ end;
 
 function TInstanceMembers.HasNoAccessor(Level: Integer; const Prop: TClassMember): Boolean;
 begin
-  if (Prop.GetterName <> '') or (Prop.GetterHash <> 0) or (Prop.FieldOffset <> 0) then
+  if (Prop.GetterName <> '') or (Prop.GetterHash <> 0) or (Prop.FieldOffset <> 0) or Prop.ReadsField then
     Exit(False);
   for var M in FMembers[Level].Declared do
     if (M.Kind = cmkField) and SameText(M.Name, 'F' + Prop.Name) then
@@ -386,7 +386,8 @@ begin
     if SameText(F.Name, Name) then begin
       Found.Source := msRttiField;
       Found.Field  := F;
-      if F.TypeName <> '' then
+      // RTTI has only a made-up name for the type of a static array.
+      if (F.TypeName <> '') and (F.TypeKind <> TK_ARRAY) then
         Exit(True);
       HasUntypedField := True;   // the type tables may know what RTTI does not
       Break;

@@ -75,6 +75,7 @@ type
     FEnumProviders:   TList<IEnumInfoProvider>;
     FMemberProviders: TList<IClassMemberProvider>;
     FSigProviders:    TList<IMethodSignatureProvider>;
+    FInPlaceProviders: TList<IInPlaceMethodProvider>;
     FSizeProviders:   TList<ITypeSizeProvider>;
     FPointeeKindProviders: TList<ITypePointeeKindProvider>;
     FGenericProviders: TList<IGenericClassProvider>;
@@ -205,6 +206,13 @@ type
     // method takes one (so ABI slot 0 is Self, declared params start at slot 1).
     function  TryGetMethodParams(const ClassName, MethodName: string;
                 out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
+    /// <summary>A method of a record or of an old-style object, from the first provider
+    /// that knows it.</summary>
+    /// <param name="TypeName">The record or the object type.</param>
+    /// <param name="MethodName">The method.</param>
+    /// <param name="Info">What the type tables say of it.</param>
+    /// <returns>False when no provider knows the method.</returns>
+    function  TryGetInPlaceMethod(const TypeName, MethodName: string; out Info: TInPlaceMethod): Boolean;
     function  TryGetFreeFunctionParamCount(const FuncName: string;
                 out Count: Integer): Boolean;
     // Declared parameter list of the routine owning an RVA (first provider that
@@ -318,6 +326,7 @@ begin
   FEnumProviders   := TList<IEnumInfoProvider>.Create;
   FMemberProviders := TList<IClassMemberProvider>.Create;
   FSigProviders    := TList<IMethodSignatureProvider>.Create;
+  FInPlaceProviders := TList<IInPlaceMethodProvider>.Create;
   FSizeProviders   := TList<ITypeSizeProvider>.Create;
   FPointeeKindProviders := TList<ITypePointeeKindProvider>.Create;
   FGenericProviders     := TList<IGenericClassProvider>.Create;
@@ -347,6 +356,7 @@ begin
   FEnumProviders.Free;
   FMemberProviders.Free;
   FSigProviders.Free;
+  FInPlaceProviders.Free;
   FSizeProviders.Free;
   FPointeeKindProviders.Free;
   FGenericProviders.Free;
@@ -420,6 +430,9 @@ begin
       FSigProviders.Insert(0, SigP)
     else
       FSigProviders.Add(SigP);
+  var InPlaceP: IInPlaceMethodProvider;
+  if Supports(Provider, IInPlaceMethodProvider, InPlaceP) then
+    FInPlaceProviders.Add(InPlaceP);
   if Supports(Provider, ITypeSizeProvider, SizeP) then
     FSizeProviders.Add(SizeP);
   var PointeeP: ITypePointeeKindProvider;
@@ -552,6 +565,9 @@ begin
   var SigP: IMethodSignatureProvider;
   if Supports(Provider, IMethodSignatureProvider, SigP) then
     FSigProviders.Remove(SigP);
+  var InPlaceP: IInPlaceMethodProvider;
+  if Supports(Provider, IInPlaceMethodProvider, InPlaceP) then
+    FInPlaceProviders.Remove(InPlaceP);
   if Supports(Provider, ITypeSizeProvider, SizeP) then
     FSizeProviders.Remove(SizeP);
   var PointeeR: ITypePointeeKindProvider;
@@ -1699,6 +1715,30 @@ begin
   for var P in FSigProviders do
     if P.TryGetMethodParams(ClassName, MethodName, Params, HasSelf) then
       Exit(True);
+end;
+
+function TDebugInfoSet.TryGetInPlaceMethod(const TypeName, MethodName: string; out Info: TInPlaceMethod): Boolean;
+begin
+  for var P in FInPlaceProviders do
+    if P.TryGetInPlaceMethod(TypeName, MethodName, Info) then
+      Exit(True);
+  // The RSM lists the methods of a type among its members, without its
+  // ancestors' and without where the object has its VMT pointer.
+  Info := Default(TInPlaceMethod);
+  Info.DeclType  := TypeName;
+  Info.VmtOffset := -1;
+  var Members: TArray<TClassMember>;
+  if not GetClassMembers(TypeName, Members) then
+    Exit(False);
+  Result := False;
+  for var M in Members do begin
+    if (M.Kind <> cmkMethod) or not SameText(M.Name, MethodName) then
+      Continue;
+    Info.IsOverloaded   := Result;
+    Info.TakesArguments := M.TakesArguments;
+    Info.IsVirtual    := Info.IsVirtual or M.IsVirtual;
+    Result := True;
+  end;
 end;
 
 function TDebugInfoSet.TryGetFreeFunctionParamCount(const FuncName: string;

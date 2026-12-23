@@ -7526,6 +7526,49 @@ declare the same name are therefore told apart. A unit that is known and has no
 such variable is refused (`... has no variable X of unit Y`), never answered with
 another unit's.
 
+### A reference, a pointer, or the value itself
+
+Where the members of a value are is decided in one place in `ExprEval.pas`, and
+every consumer (`.Member`, `.Method(...)`, `.P[I]`, `^`, a bare name in a method)
+asks it:
+
+| routine | question |
+|---|---|
+| `IsStoredInPlace` | are the bytes at `Address` the value: a record or an old-style `object`? |
+| `IsObjectReference` | is it a class reference, held in `RawValue`? |
+| `TryFollowPointer` | what a `^TRec`, `^TOldObj` or `^TFoo` points at, followed once |
+| `ReceiverOf` | the value whose members `V.` names: `P.Field` is `P^.Field` |
+
+`Foo^` on a class variable, which Delphi does not compile, is the object itself
+(`ObjectItself`): the same reference, without the address of the variable, so that
+nothing is written over the variable and `@Foo^` is the object's address. A second
+caret is refused, and so are a caret on a record and on nil. A pointer type a
+`.rsm` has by name only (`PFoo`) is followed when the value came with its RTTI (a
+field), and refused otherwise. A class reference that leads to no object, one not
+created yet or freed, is refused: its bytes used to be shown as fields.
+
+**Old-style `object` types** are records to the evaluator: the readers give them
+that kind (`TD32_FORMAT_NOTES.md`, "Classes, interfaces and old-style `object`
+types share a leaf"). Up to 0.10.1 TD32 called them classes, and 0.10.1, which
+trusted that, took the first field of the object for its address.
+
+**Methods of a value stored in place**, records included (`TryBindInPlaceMethod`):
+`Self` is the address of the value. A virtual method is taken from the object's own
+VMT, at the offset and slot TD32 states, and only when the routine found there has
+the name of the method. Refused with the reason: a VMT pointer that is nil or leads
+elsewhere (the constructor has not run), a VMT whose place the `.rsm` does not
+state, an overloaded method, a constructor, a wrong number of arguments.
+
+A bare `Echo(3)` or `Cells[2]` in a method is `Self`'s. Elsewhere the short name of
+a method still finds its symbol, and the call is refused: it ran with its first
+argument as `Self`.
+
+**A record parameter without TD32.** A `.rsm` types the slot of `const R: TRec` as
+`TRec` and does not say that it holds an address.
+`CollectLocalsForFrame.StateRecordPassing` applies the compiler's rule
+(`ParameterPassing.pas`); where that needs the calling convention, the value is
+refused.
+
 ### Members are looked up by class level (`InstanceMembers.pas`)
 
 `TInstanceMembers` holds the declared members of an object level by level, from

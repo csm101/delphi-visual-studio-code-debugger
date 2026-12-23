@@ -892,6 +892,13 @@ absurdly.
 
 ## Engine and language gotchas
 
+- **`TryResolveSymbolVA('TFoo.Bar')` succeeds when there is no `TFoo.Bar`.** A
+  qualified name that is not there is looked up by its last part, so a global `Bar`
+  or another class's method answers. To ask whether a class HAS a method, compare
+  the name of what was found (`TExprEvaluator.HasMethod`). Four tests failed on this.
+- **TD32 kind "class" covers interfaces too.** A check that a class reference leads
+  to a live object must let an interface through (`TryObjectBehindInterface`).
+
 - **A parameter named like an outer constant in another case IS that name.**
   Delphi identifiers ignore case: `function Run(Adjust: Cardinal)` nested in a
   routine with `const ADJUST = 48` hides the constant, and `10000 - ADJUST`

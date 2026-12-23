@@ -192,7 +192,8 @@ type
   TTD32TypeKind = (tkUnknown, tkPointer, tkArray, tkClass, tkStructure,
                    tkUnion, tkEnum, tkProcedure, tkMFunction, tkVtShape,
                    tkArgList, tkFieldList, tkMethodList, tkModifier,
-                   tkVftPath, tkDerivedList, tkMethodPtr, tkSet);
+                   tkVftPath, tkDerivedList, tkMethodPtr, tkSet,
+                   tkObject);  // an old-style `object`: see MarkObjectTypes
   TTD32TypeMember = record
     Name:     string;   // demangled member name
     TypeId:   Cardinal; // type-table reference of the member's declared type
@@ -209,6 +210,8 @@ type
     GetterName: string; // For method-backed properties: demangled method
                         // name (e.g. 'GetMyLabel'). Empty for field-backed
                         // properties and ordinary fields.
+    ReadsField: Boolean;// A property whose descriptor names a field: Offset is
+                        // that field's, and 0 is a good one in an object.
     IsIndexed:  Boolean;// True for an indexed (array) property -- the getter
                         // takes an index argument. The property descriptor
                         // carries a non-zero index-args type at offset +6.
@@ -247,7 +250,7 @@ type
                           ITypeSizeProvider, IClassHierarchyProvider,
                           ITypePointeeKindProvider,
                           IMethodSignatureProvider, ISourceFileListProvider,
-                          IGenericClassProvider,
+                          IGenericClassProvider, IInPlaceMethodProvider,
                           ILineRecordProvider, IRoutineRangeProvider,
                           ICodeMapWindowProvider)
   private
@@ -560,6 +563,12 @@ type
     // struct / enum record's Members array. Runs after the top-level
     // type table has been parsed so all TypeIds resolve.
     procedure PopulateClassMembers;
+    // Classes, interfaces and old-style objects share the class leaf, and a
+    // variable of the last holds the object where one of the others holds a
+    // reference to it. This is where they are told apart: tkClass becomes
+    // tkObject before any name or member is resolved, since both depend on it.
+    procedure MarkObjectTypes;
+    function  IsPropertyDescriptor(TypeId: Cardinal): Boolean;
     procedure DecodeFieldList(var Owner: TTD32TypeRecord;
                               Payload: PByte; Len: Integer);
     // Appends a class's members (base-class chain first, then own) into
@@ -687,6 +696,12 @@ type
     // IMethodSignatureProvider -- decodes a class method's declared params from
     // the FIELDLIST -> LF_METHOD -> LF_METHODLIST -> LF_MFUNCTION -> LF_ARGLIST
     // chain (on-demand; does not touch the bulk type parse).
+    /// <summary>See IInPlaceMethodProvider.</summary>
+    /// <param name="TypeName">The record or the object type.</param>
+    /// <param name="MethodName">The method.</param>
+    /// <param name="Info">What the type tables say of it.</param>
+    /// <returns>False when no type of the chain declares it.</returns>
+    function    TryGetInPlaceMethod(const TypeName, MethodName: string; out Info: TInPlaceMethod): Boolean;
     function    TryGetMethodParams(const ClassName, MethodName: string;
                   out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
     function    TryGetFreeFunctionParamCount(const FuncName: string;
@@ -853,6 +868,7 @@ const
   LF_DELPHI_METHOD      = $0034;   // a method pointer
   LF_DELPHI_VARIANT     = $0037;
   LF_DELPHI_CLASSREF    = $0038;
+  LF_PROPERTY           = $0035;   // what a property is and how it is read
 
 // The convention byte of a signature record (docs/TD32_FORMAT_NOTES.md).
 function ConventionFamilyOf(CallConv: Byte): TConventionFamily;
@@ -3721,7 +3737,7 @@ begin
     end;
     Size := Rec.Size;
     case Rec.Kind of
-      tkStructure, tkClass, tkUnion: Exit(psRecord);
+      tkStructure, tkClass, tkObject, tkUnion: Exit(psRecord);
       tkArray:                       Exit(psStaticArray);
       tkSet:                         Exit(psSet);
       tkMethodPtr:
@@ -4515,7 +4531,116 @@ begin
     if (E.SubType = SST_TYPES) or (E.SubType = SST_GLOBAL_TYPES) then
       ParseTypeTable(E);
   end;
+  MarkObjectTypes;
   PopulateClassMembers;
+end;
+
+procedure TTD32FileReader.MarkObjectTypes;
+const
+  LF_BCLASS    = $0400;
+  LF_MEMBER    = $0406;
+  LF_VFUNCTAB  = $040A;
+  NO_VMT       = -1;
+  MAX_ANCESTRY = 64;
+type
+  TOrigin = record
+    Root:           Integer;   // the type without an ancestor, -1 when the chain is broken
+    VmtOffset:      Integer;   // of that type
+    HasFieldAtZero: Boolean;
+    HasFields:      Boolean;
+  end;
+
+  // The head of a field list names the VMT slot and the ancestor, in this order.
+  procedure ReadHead(Fields: PByte; Len: Integer; out Pos, VmtOffset: Integer; out BaseId: Cardinal);
+  begin
+    Pos       := 0;
+    VmtOffset := NO_VMT;
+    BaseId    := 0;
+    while Pos + 8 <= Len do begin
+      if Fields[Pos] >= $F1 then
+        Inc(Pos)
+      else if PWord(Fields + Pos)^ = LF_VFUNCTAB then begin
+        VmtOffset := PWord(Fields + Pos + 6)^;
+        Inc(Pos, 8);
+      end
+      else if (PWord(Fields + Pos)^ = LF_BCLASS) and (BaseId = 0) then begin
+        BaseId := PCardinal(Fields + Pos + 2)^;
+        Inc(Pos, 12);
+      end
+      else
+        Exit;
+    end;
+  end;
+
+  // Fields come before methods and properties. A property is a member at offset 0
+  // too, of the type of a property descriptor.
+  procedure ReadFields(Fields: PByte; Len, Pos: Integer; var Origin: TOrigin);
+  begin
+    while (Pos + 18 <= Len) and (PWord(Fields + Pos)^ = LF_MEMBER) do begin
+      var TypeId := PCardinal(Fields + Pos + 2)^;
+      var Offset := PWord(Fields + Pos + 16)^;
+      if (Offset <> 0) or not IsPropertyDescriptor(TypeId) then
+        Origin.HasFields := True;
+      if (Offset = 0) and not IsPropertyDescriptor(TypeId) then
+        Origin.HasFieldAtZero := True;
+      Inc(Pos, 18);
+      while (Pos < Len) and (Fields[Pos] >= $F1) do
+        Inc(Pos);
+    end;
+  end;
+
+  function OriginOf(TypeIdx: Integer): TOrigin;
+  begin
+    Result := Default(TOrigin);
+    Result.Root := -1;
+    for var Depth := 0 to MAX_ANCESTRY do begin
+      var Fields: PByte;
+      var Len, Pos: Integer;
+      var BaseId: Cardinal;
+      if not GetTypeRecordPayload(FTypes[TypeIdx].FieldListId, Fields, Len) then
+        Exit;
+      ReadHead(Fields, Len, Pos, Result.VmtOffset, BaseId);
+      if BaseId = 0 then begin
+        ReadFields(Fields, Len, Pos, Result);
+        Result.Root := TypeIdx;
+        Exit;
+      end;
+      if not FTypeIdToRecord.TryGetValue(BaseId, TypeIdx) then
+        Exit;
+    end;
+  end;
+
+  // Only on what the records state: a type about which they are silent stays a
+  // class, whose variables are references.
+  function IsObjectOrigin(const Origin: TOrigin): Boolean;
+  begin
+    if Origin.Root < 0 then
+      Exit(False);
+    var RootName := FTypes[Origin.Root].Name;
+    for var Known in ['TObject', 'IInterface', 'IUnknown'] do
+      if SameText(RootName, Known) or RootName.EndsWith('@' + Known, True) then
+        Exit(False);
+    // Nothing of a class or an interface comes before its VMT.
+    if Origin.HasFieldAtZero or (Origin.VmtOffset > 0) then
+      Exit(True);
+    // The VMT comes first in an object only when its first virtual method is
+    // declared before any field; with fields it is a class without its ancestor.
+    Result := (Origin.VmtOffset = 0) and not Origin.HasFields;
+  end;
+
+begin
+  for var I := 0 to High(FTypes) do begin
+    if I mod CANCEL_CHECK_RECORDS = 0 then
+      RaiseIfCancelled;
+    if (FTypes[I].Kind = tkClass) and IsObjectOrigin(OriginOf(I)) then
+      FTypes[I].Kind := tkObject;
+  end;
+end;
+
+function TTD32FileReader.IsPropertyDescriptor(TypeId: Cardinal): Boolean;
+begin
+  var Idx: Integer;
+  Result := FTypeIdToRecord.TryGetValue(TypeId, Idx) and (FTypes[Idx].LeafCode = LF_PROPERTY);
 end;
 
 procedure TTD32FileReader.PopulateClassMembers;
@@ -4526,7 +4651,7 @@ begin
   for var I := 0 to High(FTypes) do begin
     if I mod CANCEL_CHECK_RECORDS = 0 then
       RaiseIfCancelled;
-    if FTypes[I].Kind in [tkClass, tkStructure, tkEnum] then
+    if FTypes[I].Kind in [tkClass, tkObject, tkStructure, tkEnum] then
       if FTypes[I].FieldListId >= $1000 then
         if GetTypeRecordPayload(FTypes[I].FieldListId, P, Len) then
           DecodeFieldList(FTypes[I], P, Len);
@@ -4658,8 +4783,10 @@ begin
         M.TypeName := GetTypeName(M.TypeId);
         // Detect property: offset=0 inside a class slot AND target
         // record is a tkModifier (Borland $0030..$003A property
-        // descriptor).
-        if (Owner.Kind = tkClass) and (M.Offset = 0) then begin
+        // descriptor). An object has a field there, whose type may be a
+        // modifier as well.
+        if (M.Offset = 0) and ((Owner.Kind = tkClass) or
+           ((Owner.Kind = tkObject) and IsPropertyDescriptor(M.TypeId))) then begin
           var TgtIdx: Integer;
           if FTypeIdToRecord.TryGetValue(M.TypeId, TgtIdx) and
              (TgtIdx >= 0) and (TgtIdx < Length(FTypes)) and
@@ -4703,7 +4830,10 @@ begin
               var Payload14 := PCardinal(FTypes[TgtIdx].PayloadPtr + 14)^;
               case Kind of
                 4: // field-backed: payload is the struct offset
-                  M.Offset := Payload14;
+                begin
+                  M.Offset     := Payload14;
+                  M.ReadsField := True;
+                end;
                 6: // method-backed: payload is the getter's NAMES index;
                    // resolve + demangle so ApplyDot can look up the
                    // method by name at call time.
@@ -5475,6 +5605,7 @@ begin
   Result.TypeId            := Integer(Source.TypeId);
   Result.GetterName        := Source.GetterName;
   Result.IsIndexed         := Source.IsIndexed;
+  Result.ReadsField        := Source.ReadsField;
   Result.IsDefaultProperty := Source.IsDefaultProperty;
   Result.DeclClass         := FTypes[TypeIdx].Name;
   if (Source.GetterNameIdx <> 0) and IsGenericClassName(Result.DeclClass) then
@@ -5645,7 +5776,8 @@ begin
     Exit(TypeKindById(FTypes[Idx].BaseTypeId, Depth + 1));
   case FTypes[Idx].Kind of
     tkClass:     Result := 7;   // tkClass
-    tkStructure: Result := 14;  // tkRecord
+    tkStructure,
+    tkObject:    Result := 14;  // tkRecord: an object is stored in place, as a record is
     tkEnum:      Result := 3;   // tkEnumeration
     tkSet:       Result := 6;   // tkSet
     tkPointer: begin
@@ -5993,6 +6125,91 @@ begin
   end;
 end;
 
+function TTD32FileReader.TryGetInPlaceMethod(const TypeName, MethodName: string; out Info: TInPlaceMethod): Boolean;
+const
+  LF_VFUNCTAB     = $040A;
+  VMT_SLOT_BYTES  = 4;      // the unit of the offsets in a method list, on both bitnesses
+  MAX_ANCESTRY    = 64;
+
+  // LF_VFUNCTAB comes first in a field list: leaf(2) typeId(4) offset(2).
+  function VmtOffsetOf(FieldListId: Cardinal): Integer;
+  begin
+    var Fields: PByte;
+    var Len: Integer;
+    if GetTypeRecordPayload(FieldListId, Fields, Len) and (Len >= 8) and (PWord(Fields)^ = LF_VFUNCTAB) then
+      Exit(PWord(Fields + 6)^);
+    Result := -1;
+  end;
+
+  // The entries of a method list: attr(2) type(4) reserved(4), and the offset
+  // in the VMT (4) when the attributes say that the method introduces it.
+  procedure ReadMethodList(ListId: Cardinal);
+  const
+    PROPERTY_MASK  = $1C;
+    VIRTUAL_METHOD = $04;
+    INTRODUCES     = $10;
+    PURE_INTRO     = $18;
+  begin
+    var List: PByte;
+    var Len: Integer;
+    if not GetTypeRecordPayload(ListId, List, Len) or (Len < 2) then
+      Exit;
+    var Attributes := PWord(List)^ and PROPERTY_MASK;
+    var HasSlot    := (Attributes in [INTRODUCES, PURE_INTRO]) and (Len >= 14);
+    Info.IsVirtual := HasSlot or (Attributes = VIRTUAL_METHOD);
+    if HasSlot then
+      Info.VmtSlot := PInteger(List + 10)^ div VMT_SLOT_BYTES;
+    if Info.IsVirtual and not HasSlot then
+      Info.VmtSlot := -1;
+  end;
+
+  function CountOf(FieldListId: Cardinal; out ListId: Cardinal): Integer;
+  begin
+    var Leaf: Word;
+    if not FindMethodEntry(FieldListId,
+         function(Name: string): Boolean
+         begin
+           Result := SameText(Name, MethodName);
+         end, Leaf, ListId) then
+      Exit(0);
+    // The walk stops at the one it accepts: this one goes to the end.
+    var Found := 0;
+    var LastId: Cardinal;
+    FindMethodEntry(FieldListId,
+      function(Name: string): Boolean
+      begin
+        if SameText(Name, MethodName) then
+          Inc(Found);
+        Result := False;
+      end, Leaf, LastId);
+    Result := Found;
+  end;
+
+begin
+  Info := Default(TInPlaceMethod);
+  Info.VmtOffset := -1;
+  var Idx: Integer;
+  if not FNameToTypeIdx.TryGetValue(AnsiLowerCase(TypeName), Idx) then
+    Exit(False);
+  for var Depth := 0 to MAX_ANCESTRY do begin
+    if not (FTypes[Idx].Kind in [tkStructure, tkObject]) then
+      Exit(False);
+    if Info.VmtOffset < 0 then
+      Info.VmtOffset := VmtOffsetOf(FTypes[Idx].FieldListId);
+    var ListId: Cardinal;
+    var Count := CountOf(FTypes[Idx].FieldListId, ListId);
+    if Count > 0 then begin
+      Info.DeclType     := FTypes[Idx].Name;
+      Info.IsOverloaded := Count > 1;
+      ReadMethodList(ListId);
+      Exit(True);
+    end;
+    if not FTypeIdToRecord.TryGetValue(FTypes[Idx].BaseClassId, Idx) then
+      Exit(False);
+  end;
+  Result := False;
+end;
+
 function TTD32FileReader.TryGetMethodParams(const ClassName, MethodName: string;
   out Params: TArray<TMethodParam>; out HasSelf: Boolean): Boolean;
 
@@ -6281,7 +6498,7 @@ begin
     Exit;
   FOwnerTypeNames := TDictionary<string, Byte>.Create;
   for var I := 0 to High(FTypes) do
-    if FTypes[I].Kind in [tkClass, tkStructure] then
+    if FTypes[I].Kind in [tkClass, tkObject, tkStructure] then
       if FTypes[I].Name <> '' then
         FOwnerTypeNames.AddOrSetValue(LowerCase(FTypes[I].Name), 0);
 end;
@@ -6386,7 +6603,8 @@ begin
   // System.TypInfo.TTypeKind ordinal mapping.
   case FTypes[Idx].Kind of
     tkClass:     Result := 7;   // tkClass
-    tkStructure: Result := 14;  // tkRecord
+    tkStructure,
+    tkObject:    Result := 14;  // tkRecord
     tkEnum:      Result := 3;   // tkEnumeration
     tkSet:       Result := 6;   // tkSet
     tkPointer:   Result := 20;  // tkPointer

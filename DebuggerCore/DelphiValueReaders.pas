@@ -1406,7 +1406,8 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
        (DebugInfo <> nil) then begin
       var Inner := Copy(TypeName, 2, MaxInt);
       var InnerKind := DebugInfo.LookupTypeKind(Inner);
-      if InnerKind = TK_CLASS then
+      // Else it points to a variable of the class, and is shown as a pointer.
+      if (InnerKind = TK_CLASS) and ((Raw = 0) or ((Rtti <> nil) and Rtti.IsClassInstance(Raw))) then
         Exit(FormatTyped(Raw, Inner));
     end;
 

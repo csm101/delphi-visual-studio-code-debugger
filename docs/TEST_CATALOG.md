@@ -5162,6 +5162,42 @@ Through the two servers:
       register labelled, a call with arguments not made, which a counter in the
       program confirms [`Generic.GetPList()` is `539047912 (Integer)`].
 
+## BE. References, pointers and old-style objects (0.10.2)
+
+`OldObjectTests.pas` on `OldObjectSample.exe`, each on both bitnesses, with TD32
+("Debug") and with a `.rsm` and a `.map` alone ("RsmOnly"). Where the second has no
+answer, the test asserts the reason. In brackets what 0.10.1 answers; all 16 fail
+with its engine.
+
+- [x] **`Item^.Member` is `Item.Member`**
+      (`ClassVariable_ReadsTheSameWithTheCaret`): fields, one that hides the
+      ancestor's, properties, indexed ones, methods, `ClassName`, chains, `Self^`
+      [`GItem^.FPt.X` is `1310763`]. `PointerToAClassVariable_IsFollowedOnce`,
+      `var` parameters included. `PointerToAValue_ReadsTheSameWithTheCaret`.
+      `WhatCannotBeFollowed_IsRefusedWithTheReason`: nil, a caret too many, a
+      reference that leads to no object.
+- [x] **An old-style `object` wherever it can be**
+      (`OldObject_FieldsReadRightWhereverItIs`,
+      `OldObject_LocalsAndParametersReadRight`, `OldObject_SelfInsideItsMethods`):
+      global, local, field, element, parameter by value, `var` and `const`, `Self`,
+      with ancestors, with the VMT pointer after the fields and at offset 0
+      [`GPlain.Valore` is `<read failed @ 0x16>`].
+      `OldObject_StartingWithAReference_IsNoInstance`: first field an object or a
+      class. `TypeKinds_TellAnObjectFromAClass`.
+- [x] **Its methods** (`OldObject_MethodsAreCalledOnTheObject`): virtual ones
+      through a pointer to the ancestor, properties, records too [an access
+      violation]. `OldObject_CallsThatAreNotCertainAreRefused`: a constructor that
+      has not run, an overload, a constructor.
+- [x] **Expansion, assignment, addresses** (`OldObject_ExpandsToItsFields`,
+      `OldObject_AssignmentWritesTheField`, `OldObject_AddressesAreTheFields`): each
+      row against its own expression, `@X.Field`, `dataBreakpointInfo`.
+- [x] **Found with them**: arrays of class references had the stride of the object
+      (`ArrayOfClassReferences_ReadsEachElement`), and a bare `Echo(3)` ran without
+      an object (`BareMethodNames_AreCalledOnSelf`).
+
+Not proven here: a VCL form (`Self^.lblVersion^.Caption`) and Delphi 11, both
+measured by hand on both bitnesses; Delphi 2007, not available.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence

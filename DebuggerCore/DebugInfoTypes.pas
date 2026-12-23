@@ -598,6 +598,11 @@ type
     // cmkMethod, RSM: the method has parameters of its own. What tells a getter
     // of an array property (`P[I]`) from a plain one there.
     TakesArguments: Boolean;
+    // cmkMethod, RSM: a virtual method with a slot after the start of the VMT.
+    IsVirtual: Boolean;
+    // cmkProperty: it reads the field at FieldOffset, which in a record or an
+    // old-style object may be 0.
+    ReadsField: Boolean;
     // cmkProperty:
     IsIndexed:   Boolean;     // True for an indexed (array) property
                               // (`property P[I]: T`). Its getter needs an index
@@ -677,6 +682,37 @@ type
   ITypeSizeProvider = interface
     ['{6E2D9A14-7C53-4B8E-9F21-3A5D0C8E1B47}']
     function GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+  end;
+
+  /// <summary>A method of a type stored in place, a record or an old-style object.</summary>
+  TInPlaceMethod = record
+    /// <summary>The type that declares it: the one asked about or an ancestor.</summary>
+    DeclType:     string;
+    /// <summary>It goes through the VMT.</summary>
+    IsVirtual:    Boolean;
+    /// <summary>It has parameters of its own, where the format states that apart from what they
+    /// are.</summary>
+    TakesArguments: Boolean;
+    /// <summary>More than one method of DeclType has the name.</summary>
+    IsOverloaded: Boolean;
+    /// <summary>Where the object has the pointer to its VMT, -1 when not known. It is not
+    /// the first field as in a class: it follows the fields of the type that declares the first
+    /// virtual method.</summary>
+    VmtOffset:    Integer;
+    /// <summary>Its slot in the VMT.</summary>
+    VmtSlot:      Integer;
+  end;
+
+  /// <summary>The methods of types stored in place, which no RTTI describes in the
+  /// debuggee.</summary>
+  IInPlaceMethodProvider = interface
+    ['{A1D5B8E2-3C47-4F90-8E6B-52F7C0D9134A}']
+    /// <summary>Finds a method by name, from the type up its ancestors.</summary>
+    /// <param name="TypeName">The record or the object type.</param>
+    /// <param name="MethodName">The method.</param>
+    /// <param name="Info">What the type tables say of it.</param>
+    /// <returns>False when no type of the chain declares it.</returns>
+    function TryGetInPlaceMethod(const TypeName, MethodName: string; out Info: TInPlaceMethod): Boolean;
   end;
 
   // One declared parameter of a procedure / method signature.

@@ -231,6 +231,9 @@ begin
         Exit;
       M.Hash := Data[At] or (Data[At + 1] shl 8);
       Result := True;
+      // The slot of a virtual method counts from the start of the VMT; before it
+      // there are the methods of TObject only, and the value of `not virtual`.
+      M.IsVirtual := ((Data[After + 3] and 1) <> 0) or (Data[After + 3] < $80);
       if Rsm_ReadVle(Data, DataSize, At, BodyHash) and (At + 1 < DataSize) and (Data[At] = $01) then begin
         Inc(At);
         M.TakesArguments := Rsm_ReadVle(Data, DataSize, At, Flags) and ((Flags and METHOD_HAS_NO_PARAMETERS) = 0);

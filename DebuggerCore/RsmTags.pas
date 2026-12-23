@@ -63,6 +63,7 @@ const
   VARIANT_D_FILLER     = $A8;  // variable trailer, advance N+7 (conservative)
   VARIANT_E_FILLER_1   = $20;  // no $1E/$1F suffix, advance N+10
   VARIANT_E_FILLER_2   = $40;
+  VARIANT_E_FILLER_3   = $60;   // dcc64: a record or an object with a managed field
   VARIANT_F_FILLER     = $18;  // type-alias, variable trailer
   VARIANT_A_SUFFIX     = $1E;
   VARIANT_C_SUFFIX     = $1F;

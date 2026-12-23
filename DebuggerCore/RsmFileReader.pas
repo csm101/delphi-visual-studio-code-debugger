@@ -19,7 +19,8 @@ type
   TRsmFile = class(TInterfacedObject, ILocalSymbolProvider, IGlobalSymbolProvider,
                    IEnumInfoProvider, IClassMemberProvider, IUnitScopedLocalProvider,
                    IUnitUsesProvider, IUnitScopedConstProvider, IGenericClassProvider,
-                   IBackgroundIndexFailureProvider, ISymbolReadProgress, IGlobalTypeProvider)
+                   IBackgroundIndexFailureProvider, ISymbolReadProgress, IGlobalTypeProvider,
+                   ITypeSizeProvider)
   private
     type
       // A type a unit declares (`$2A`). An id means something only within the
@@ -76,6 +77,10 @@ type
     // aliases like `type T = type Integer;` are still treated as
     // integers in the variables view.
     FTypeKindByName: TDictionary<string, Byte>;
+
+    // What the same records say of the size of a record or an old-style object.
+    // Key = lowercase type name.
+    FRecordSizeByName: TDictionary<string, Integer>;
 
     // Per-unit imports tables. Each Delphi unit compiled into the EXE has
     // its own $66-style imports area in the RSM, anchored by `64 06 'System'
@@ -175,6 +180,9 @@ type
     procedure ParsePerUnitImports;
     procedure ParseTypeDeclarationSection;
     procedure ParseTypeInfoSection;
+    // Fills the kinds and sizes of a dcc64 file; those of a dcc32 one, whose
+    // records have a shorter prefix, go to the arguments.
+    procedure ScanTypeInfo(ShortKinds: TDictionary<string, Byte>; ShortSizes: TDictionary<string, Integer>);
     procedure IndexClassMemberRecords;
     procedure DecodeClassMembers(const ClassName: string;
                 out Members: TArray<TClassMember>);
@@ -360,6 +368,11 @@ type
     // tkRecord = 14, tkMRecord = 22, tkInterface = 15 are the kinds the
     // adapter treats as "expandable structured value".
     function    LookupTypeKind(const TypeName: string): Byte;
+    /// <summary>The size of a record or of an old-style object, from its RTTI.</summary>
+    /// <param name="TypeName">The type.</param>
+    /// <param name="Size">Its size in bytes.</param>
+    /// <returns>False for any other type, and for one without RTTI in the file.</returns>
+    function    GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
     function    TryResolveEnumLiteral(const Name: string;
                   out Ordinal: Integer; out EnumTypeName: string;
                   const ScopeClass: string = ''): Boolean;
@@ -408,7 +421,9 @@ const
   // types a unit declares itself are resolved by its own table.
   // 'RSIH' also: a member record is no longer hidden behind a piece of a mangled
   // name that looks like one.
-  RSM_SIDECAR_MAGIC: UInt32 = $52534948; // 'RSIH'
+  // 'RSIH' -> 'RSII': the kinds of the types of a dcc32 file, the sizes of
+  // records, and the members of a dcc64 record that has a managed field.
+  RSM_SIDECAR_MAGIC: UInt32 = $52534949; // 'RSII'
   // A unit-level variable, and one with an initial value.
   RSM_VARIABLE_TAGS = [$20, $27];
   // Local-record tag bytes -- the bare-form sibling of TAG_LOCAL_VAR etc.
@@ -621,6 +636,7 @@ begin
   FClassDeclarationOffsets := TDictionary<string, Int64>.Create;
   FClassNameToHash         := TDictionary<string, TArray<Word>>.Create;
   FTypeKindByName := TDictionary<string, Byte>.Create;
+  FRecordSizeByName := TDictionary<string, Integer>.Create;
   FUnitImports    := TDictionary<string, TArray<string>>.Create;
   FUnitUses       := TDictionary<string, TArray<string>>.Create;
   FUnitUsesParsed := False;
@@ -655,6 +671,7 @@ begin
   FClassDeclarationOffsets.Free;
   FClassNameToHash.Free;
   FTypeKindByName.Free;
+  FRecordSizeByName.Free;
   FUnitImports.Free;
   FUnitUses.Free;
   FUnitConsts.Free;
@@ -726,6 +743,7 @@ begin
   FClassDeclarationOffsets.Clear;
   FClassNameToHash.Clear;
   FTypeKindByName.Clear;
+  FRecordSizeByName.Clear;
   FUnitImports.Clear;
   FClassUnit.Clear;
   FUnitAnchors.Clear;
@@ -1119,6 +1137,14 @@ begin
         F.ReadBuffer(KB, 1);
         FTypeKindByName.AddOrSetValue(TN, KB);
       end;
+      // FRecordSizeByName
+      F.ReadBuffer(I, 4);
+      for var K := 0 to Integer(I) - 1 do begin
+        var RecordName := SidecarReadStr(F);
+        var RecordSize: Integer;
+        F.ReadBuffer(RecordSize, 4);
+        FRecordSizeByName.AddOrSetValue(RecordName, RecordSize);
+      end;
       // FEnumInfoByName
       F.ReadBuffer(I, 4);
       for var K := 0 to Integer(I) - 1 do begin
@@ -1186,6 +1212,7 @@ begin
     FTypeIdToName.Clear;
     FClassHashCandidates.Clear;
     FTypeKindByName.Clear;
+    FRecordSizeByName.Clear;
     FEnumInfoByName.Clear;
     FClassMembers.Clear;
     FClassMemberOffsets.Clear;
@@ -1346,6 +1373,13 @@ begin
         for var KV in FTypeKindByName do begin
           SidecarWriteStr(F, KV.Key);
           F.WriteBuffer(KV.Value, 1);
+        end;
+        // FRecordSizeByName
+        Count := FRecordSizeByName.Count;
+        F.WriteBuffer(Count, 4);
+        for var KV in FRecordSizeByName do begin
+          SidecarWriteStr(F, KV.Key);
+          F.WriteBuffer(KV.Value, 4);
         end;
         // FEnumInfoByName
         Count := FEnumInfoByName.Count;
@@ -3271,7 +3305,8 @@ begin
     //   Variant B (generic insts):      +N+5=$00.            Advance N+8.
     //   Variant C (classes $M+):        filler=$20, +N+7=$1F. Advance N+10.
     //   Variant D (large VCL classes):  filler=$A8.          Variable trailer; conservative N+7.
-    //   Variant E (generic classes):    filler in {$20,$40}, +N+5<>$00, +N+7 not $1E/$1F. Advance N+10.
+    //   Variant E (generic classes, records and objects with a managed field):
+    //                                   filler in {$20,$40,$60}, +N+5<>$00, +N+7 not $1E/$1F. Advance N+10.
     //   Variant F (type-alias):         filler=$18.          Variable trailer; conservative N+7.
     //
     // Detection priority: B -> A -> C -> D -> E -> F. Variant B's `+N+5=$00`
@@ -3290,7 +3325,7 @@ begin
     IsVarD := (not IsVarB) and (not IsVarA) and (not IsVarC) and
               (Filler = VARIANT_D_FILLER) and FillerZeroTail;
     IsVarE := (not IsVarB) and (not IsVarA) and (not IsVarC) and (not IsVarD) and
-              ((Filler = VARIANT_E_FILLER_1) or (Filler = VARIANT_E_FILLER_2)) and
+              (Filler in [VARIANT_E_FILLER_1, VARIANT_E_FILLER_2, VARIANT_E_FILLER_3]) and
               FillerZeroTail;
     IsVarF := (not IsVarB) and (not IsVarA) and (not IsVarC) and (not IsVarD) and
               (not IsVarE) and
@@ -3430,12 +3465,69 @@ end;
 // with an 8-byte prefix [08 00 00 00 00 00 00 00], followed by Kind, ShortString
 // name, and type-specific data (see Delphi TypInfo for layout).
 procedure TRsmFile.ParseTypeInfoSection;
+begin
+  var ShortKinds := TDictionary<string, Byte>.Create;
+  var ShortSizes := TDictionary<string, Integer>.Create;
+  try
+    ScanTypeInfo(ShortKinds, ShortSizes);
+    // A file has records of one width; what looks like the other is chance.
+    if ShortKinds.Count <= FTypeKindByName.Count then
+      Exit;
+    FRecordSizeByName.Clear;
+    for var Pair in ShortKinds do
+      FTypeKindByName.AddOrSetValue(Pair.Key, Pair.Value);
+    for var Pair in ShortSizes do
+      FRecordSizeByName.AddOrSetValue(Pair.Key, Pair.Value);
+  finally
+    ShortSizes.Free;
+    ShortKinds.Free;
+  end;
+end;
+
+procedure TRsmFile.ScanTypeInfo(ShortKinds: TDictionary<string, Byte>; ShortSizes: TDictionary<string, Integer>);
+const
+  TK_RECORD  = 14;
+  TK_MRECORD = 22;
+
+  // The size comes first in the type data of a record.
+  procedure NoteRecordSize(const TypeName: string; Kind: Integer; DataOff: Int64; Sizes: TDictionary<string, Integer>);
+  begin
+    if not (Kind in [TK_RECORD, TK_MRECORD]) or (DataOff + 4 > FDataSize) then
+      Exit;
+    var Size := PInteger(FData + DataOff)^;
+    if Size > 0 then
+      Sizes.AddOrSetValue(LowerCase(TypeName), Size);
+  end;
+
+  // dcc32 writes a 4-byte prefix, too little to go by alone: every byte of the
+  // name is checked, and only the kinds that say how a variable of the type is
+  // stored are taken.
+  procedure TakeShortPrefixed(Off: Int64; Kinds: TDictionary<string, Byte>; Sizes: TDictionary<string, Integer>);
+  const
+    TK_CLASS     = 7;
+    TK_INTERFACE = 15;
+    TK_DYNARRAY  = 17;
+    TK_CLASSREF  = 19;
+    TK_POINTER   = 20;
+  begin
+    var Kind := FData[Off + 4];
+    if not (Kind in [TK_CLASS, TK_RECORD, TK_INTERFACE, TK_DYNARRAY, TK_CLASSREF, TK_POINTER, TK_MRECORD]) then
+      Exit;
+    var TypeName: string;
+    if TryReadIdent(Off + 6, FData[Off + 5], TypeName) then begin
+      Kinds.AddOrSetValue(TypeName, Kind);
+      NoteRecordSize(TypeName, Kind, Off + 6 + Length(TypeName), Sizes);
+    end;
+  end;
+
 var
   Off:    Int64;
   I:      Integer;
 begin
   Off := 0;
   while Off + 12 < FDataSize do begin
+    if PCardinal(FData + Off)^ = $00000004 then
+      TakeShortPrefixed(Off, ShortKinds, ShortSizes);
     // One unaligned 64-bit compare instead of a chain of eight byte compares.
     // On .dcp input the byte $08 is common, so the chain was entered
     // constantly and executed several compares per byte; the single load is
@@ -3468,6 +3560,7 @@ begin
     var TypeName: string;
     SetString(TypeName, PAnsiChar(FData + Off + 10), NameLen);
     FTypeKindByName.AddOrSetValue(TypeName, Byte(Kind));
+    NoteRecordSize(TypeName, Kind, Off + 10 + NameLen, FRecordSizeByName);
     if (Kind <> 3) and (Kind <> 6) then begin
       // Other kinds carry kind-specific TypeData we don't fully decode;
       // advance one byte and let the outer scan re-sync at the next
@@ -3986,6 +4079,19 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+function TRsmFile.GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+begin
+  WaitForIndex;
+  FLock.Acquire;
+  try
+    Result := FRecordSizeByName.TryGetValue(LowerCase(TypeName), Size);
+  finally
+    FLock.Release;
+  end;
+  if not Result then
+    Size := 0;
 end;
 
 function TRsmFile.LookupEnumInfo(const TypeName: string; out Info: TRsmEnumInfo): Boolean;

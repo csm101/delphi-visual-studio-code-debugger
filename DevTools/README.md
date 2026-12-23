@@ -391,6 +391,18 @@ offset, type, size and the reader's verdict; the same symbol from the `.rsm` whe
 one lies beside the binary. `-tally` prints only the totals and every slot
 nothing settles. Reads files only.
 
+#### Td32ClassLeafProbe
+What tells an old-style `object` from a class and from an interface, which all have
+the class leaf: the raw record and field list of each named type, its method lists
+and its ancestors. `-census` groups every class record of the file
+(`docs/TD32_FORMAT_NOTES.md`, "Classes, interfaces and old-style `object` types share
+a leaf").
+
+```powershell
+DevTools\Win64\Debug\Td32ClassLeafProbe.exe DebuggerTests\TestTarget\Win64\Debug\OldObjectSample.exe TPlainObj TVirtualObj
+DevTools\Win64\Debug\Td32ClassLeafProbe.exe <pe-file> -census
+```
+
 #### Td32ProcNesting
 
 ```bat

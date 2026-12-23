@@ -315,6 +315,11 @@ type
 
     // Enumerate fields of a record at RecAddr.  TypeInfoAddr must be known
     // (obtained from a parent field's TypeRef or passed in by the caller).
+    /// <summary>What a pointer type points to, from its RTTI.</summary>
+    /// <param name="TypeInfoAddr">The RTTI of the pointer type.</param>
+    /// <param name="TypeName">The name of the type it points to.</param>
+    /// <returns>False when it is not a pointer type, or when its RTTI does not say.</returns>
+    function TryGetPointeeName(TypeInfoAddr: UInt64; out TypeName: string): Boolean;
     /// <summary>How a variable of an ordinal type is stored, from the type's RTTI.</summary>
     /// <param name="TypeInfoAddr">The type's RTTI.</param>
     /// <param name="Size">1, 2 or 4 bytes.</param>
@@ -539,6 +544,21 @@ begin
   if ReadVmtSlot(VmtAddr, FLayout.VmtSelfPtr - FLayout.VmtCppAbiShift, SelfPtr) and
      (SelfPtr = VmtAddr) then
     Exit(True);
+end;
+
+function TDelphiRtti.TryGetPointeeName(TypeInfoAddr: UInt64; out TypeName: string): Boolean;
+var
+  Kind: Byte;
+  TypeDataAddr, Reference, Pointee: UInt64;
+begin
+  TypeName := '';
+  if (TypeInfoAddr = 0) or not ReadTypeInfoKindName(TypeInfoAddr, Kind, TypeName, TypeDataAddr) or (Kind <> TK_POINTER) then
+    Exit(False);
+  // TTypeData.RefType is a PPTypeInfo.
+  if not ReadTargetPointer(TypeDataAddr, Reference) or (Reference < 65536) or
+     not ReadTargetPointer(Reference, Pointee) or (Pointee < 65536) then
+    Exit(False);
+  Result := ReadTypeInfoKindName(Pointee, Kind, TypeName, TypeDataAddr) and (TypeName <> '');
 end;
 
 function TDelphiRtti.ReadTypeInfoKindName(TypeInfoAddr: UInt64; out Kind: Byte;

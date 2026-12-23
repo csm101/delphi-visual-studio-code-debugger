@@ -542,7 +542,7 @@ adapter.
 | `$0201` | `LF_ARGLIST`    | recognised; payload not surfaced                     |
 | `$0204` | `LF_FIELDLIST`  | container of sub-records (see below)                 |
 | `$0205` | `LF_DERIVED`    | recognised; class hierarchy ancestors not surfaced   |
-| `$0207` | `LF_METHODLIST` | recognised; payload not surfaced                     |
+| `$0207` | `LF_METHODLIST` | attributes and VMT slot of a method of a record or an `object` |
 
 ### Field-list sub-records (decoded)
 
@@ -558,11 +558,11 @@ CodeView `$F1..$FF` padding markers between records:
 | `$0407`  | `LF_STMEMBER`   | 12 bytes (advanced over)                            |
 | `$0408`  | `LF_METHOD`     | 12 bytes (leaf+count+methodList+nameIdx)            |
 | `$0409`  | `LF_NESTTYPE`   | 12 bytes (advanced over)                            |
-| `$040A`  | `LF_VFUNCTAB`   | 8 bytes (advanced over)                             |
+| `$040A`  | `LF_VFUNCTAB`   | 8 bytes: where the VMT pointer is                   |
 
 `LF_MEMBER` records produce one entry in `TTD32TypeRecord.Members`.
-On `tkClass` records, sub-records whose decoded offset is zero are
-filtered out -- the slot is reserved for the VMT pointer, never a
+On `tkClass` records (an old-style `object` is not one, see below),
+sub-records whose decoded offset is zero are filtered out -- the slot is reserved for the VMT pointer, never a
 user field, and Borland emits Pascal property descriptors as
 LF_MEMBER-with-offset-zero pointing at the `$0030..$003A` Borland
 TYPES extensions.
@@ -992,6 +992,41 @@ The numbers live in `DebuggerCore\TargetLayout.pas` (`TTargetLayout.For32Bit` /
 `For64Bit`), which is the source of truth; the table above records what was
 measured and how.
 
+## Classes, interfaces and old-style `object` types share a leaf — measured
+
+`DevTools\Td32ClassLeafProbe`, Delphi 11 and 12, dcc32 and dcc64.
+
+All three are `LF_CLASS` (`$0004`); a `record` is `LF_STRUCTURE`. What differs is
+where the value is: a variable of a class or of an interface holds a reference,
+one of an `object` holds the object. What tells them apart is the head of the
+field list of the type at the ROOT of the ancestors (`LF_BCLASS`; an `object`
+without an ancestor has none):
+
+| root type | `LF_VFUNCTAB` | first field |
+|---|---|---|
+| class (`TObject`), interface (`IInterface`) | present, offset 0 | after the VMT pointer |
+| `object` without virtual methods | absent | offset 0 |
+| `object` with virtual methods | present, at the offset of the VMT pointer, which follows the fields of the type that introduces the first one (`Integer` and `string`: 8 on x86, 16 on x64) | offset 0 |
+| `object` whose first virtual method comes before any field | present, offset 0 | none in that type |
+
+The layout of `LF_VFUNCTAB` is `leaf : u16 ; type : u32 ; offset : u16`; a descendant
+repeats it. `TTD32FileReader.MarkObjectTypes` applies the table before any name or
+member is resolved and gives such a type the kind `tkObject`, reported outside as
+a record (14). A type whose chain is broken, or that shows none of these signs,
+stays a class. A census of the fixtures and of the RTL found no exception.
+
+A property is an `LF_MEMBER` at offset 0 as well. In a class every member at
+offset 0 is one; in an `object` only a member whose type is a property descriptor
+(`$0035`), the first field being at offset 0 too. A property that reads the field at
+offset 0 has 0 in its descriptor, so `TClassMember.ReadsField` says that it reads
+a field.
+
+**Method lists.** `LF_METHOD` names an `LF_METHODLIST` with, per overload,
+`attr : u16 ; procedure : u32 ; reserved : u32`, and `vmtOffset : u32` when bits
+2..4 of `attr` say that the method introduces a virtual one; Delphi says so for an
+override too. For an `object` the offset is the slot times FOUR on both bitnesses,
+and counts from where the object's VMT pointer points.
+
 ## Pointer-to-class display convention
 
 A Delphi `var Foo: TFoo` is internally a pointer to the class instance
@@ -999,7 +1034,10 @@ record. The compiler emits an unnamed `LF_POINTER` whose target is the
 `LF_CLASS` record. `GetTypeName` strips the synthetic `^` prefix when
 the pointer target is a class, so the user-facing TypeHint matches
 Delphi source (`TFoo`, not `^TFoo`). Pointers to records / primitives
-keep the `^` per Pascal pointer-type syntax (`^Integer`, `^TPoint3D`).
+keep the `^` per Pascal pointer-type syntax (`^Integer`, `^TPoint3D`), and so do
+pointers to an old-style `object` (`^TOldObj`), whose variables are the type
+itself. A pointer to a class variable (`^TFoo` in the source) is two `LF_POINTER`
+records and keeps one caret.
 
 ## Runtime identity ⇄ TD32 type-id: name (+ size) only
 
