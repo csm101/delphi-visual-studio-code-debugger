@@ -874,6 +874,12 @@ leaf routine, and parameters passed by reference but recorded as values
 (`const` records above all, `ParameterPassing.pas`). Suite: 1851 found / 1847
 pass / 0 fail / 4 ignored (2026-12-22). Version 0.10.0, with all of this,
 was released on 2026-12-22 from `main`, where the branch is merged.
+Version 0.10.1 (prepared 2026-12-23) holds fixes only, plus `cwd` at launch:
+step into a package still being read and through an interface, members that
+hide an ancestor's, unresolved types, indexed and default properties,
+unit-qualified globals, addresses of `var` parameters, operand types and
+unknown result types (issues #11, #14, #15). Suite: 1904 found / 1900 pass /
+0 fail / 4 ignored.
 Next: the roadmap's command-line tools, VS Code views and Claude Code plugin.
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
