@@ -72,6 +72,10 @@ ANSI-decoding, then `ChangeFileExt(ExtractFileName(...), '')`.
 
 Bytes between `0x04` and `0x1F` are not yet interpreted.
 
+Delphi 2007 writes `CSH6`. Such a file is another format and is not read; it is
+rejected at once and not registered (`ModuleSymbolLoader`). It used to count as a
+reader still at work, and every lookup of a name waited for it.
+
 ## Imports area
 
 The imports area starts immediately after the header section the parser
@@ -165,17 +169,19 @@ Tag meanings:
 
 | Tag  | Meaning                                                     |
 |------|-------------------------------------------------------------|
-| 0x20 | Local variable or value parameter (standalone procedures)   |
-| 0x21 | Const or value parameter of a **class method** (confirmed)  |
-| 0x22 | `var` / reference parameter — slot holds pointer to caller  |
+| 0x20 | Local variable                                              |
+| 0x21 | Const or value parameter                                    |
+| 0x22 | `var` / `out` parameter — slot holds pointer to caller      |
+| 0x23 | The hidden `Result`                                         |
 
-Type-marker byte (after the name):
+Type marker (after the name): a number whose bits are flags, see
+`RSM_RECORD_TYPES.md`, "the marker is a set of flags". The common ones:
 
 | Marker | Context                                              |
 |--------|------------------------------------------------------|
 | 0x66   | Standard local / value parameter                     |
 | 0x46   | Main-block local (variant for program `begin..end`)  |
-| 0x62   | Const/managed-ref parameter of a class method        |
+| 0x62   | `const` parameter                                    |
 
 Observed: `const AName: string` → tag `$21`, marker `$62`.
 Observed: `AValue: Integer` (value param in constructor) → tag `$21`, marker `$66`.

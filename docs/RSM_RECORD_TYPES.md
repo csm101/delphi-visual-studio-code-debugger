@@ -279,6 +279,13 @@ Three trailer variants observed:
 - **Variant E** — the flags byte is `20`, `40` or `60` (`VARIANT_E_FILLER_1`..`_3` in
   `RsmTags.pas`). `60` is what dcc64 writes for a record or an old-style `object`
   with a managed field; until it was known, such a type had a kind and no members.
+- **Fillers `E8` and `88`** (`VARIANT_D_FILLER_2`, `VARIANT_PLAIN_FILLER`): dcc64, a
+  record or an `object` with a managed field, and every type that has none or no
+  members. Bit `$80` of the filler means that a 4-byte hash follows the three flag
+  bytes and the id comes after it: a zero inside the hash means nothing.
+  An `88` declaration is a record only when it has member records. Those of the
+  compiler's own types (`Real48`) come before the first unit, with ids as small as
+  any unit's first types: member records found for them belong to others.
 
 The 16-bit TypeId at +N+3..+N+4 is the canonical key into the
 per-module type table. For classes it is also the value that appears
@@ -409,11 +416,40 @@ The first `80` after the `FE 0F 00 00 00` marker carries the get
 accessor; subsequent `80` markers (when present) belong to other
 accessor slots and are not currently decoded.
 
-### Conjectured: `const` / `out` parameters  (status: conjectured)
+### How a variable is declared: the marker is a set of flags  (status: confirmed)
 
-The Win64 ABI distinguishes `const` (caller-side immutability) from
-`var` (reference) and `out` (write-only reference). It seems likely that
-the compiler emits a different leading tag (e.g. `0x21`, `0x23`) for
-those, but no example has been confirmed. If we ever debug a routine
-that exposes a `const` reference parameter and the locals scan misses
-it, that's the trigger to confirm.
+Measured 2026-12-23 on `ParameterSample` and `GlobalTypesSample`, dcc32 and dcc64.
+`const` and `out` have no tag of their own. The tag says what the slot is, and the
+marker after the name is a variable-length number (VLE) whose bits are flags:
+
+| Tag  | What the slot is                                      |
+|------|-------------------------------------------------------|
+| `20` | a local of the body                                   |
+| `21` | a parameter by value or `const`                       |
+| `22` | a `var` or `out` parameter: the caller's variable     |
+| `23` | the hidden `Result`                                   |
+
+| Bit (`RsmTags`, `VAR_FLAG_*`) | Meaning                                         |
+|-------|-------------------------------------------------------|
+| `$01` | set in every record                                   |
+| `$02` | clear: declared `const`                               |
+| `$10` | the offset is coded; clear in the main block          |
+| `$20` | clear: dcc32, an argument passed on the stack         |
+| `$80` | declared `out`                                        |
+
+`$66` is `$33` (by value), `$62` is `$31` (`const`), `$46` is `$23` (main block).
+An `out` parameter needs two bytes for the marker.
+
+### The ids of a unit's types: one sequence  (status: confirmed)
+
+The types of a unit are numbered from 1: first those it imports, in the order of
+the `$66` list, then its own (`$2A`), in the order of their declarations. Every
+`TYPEID` of the unit is a number of this sequence in the ordinary VLE, so up to 63
+it is ONE EVEN BYTE, whether the type is imported or not. Own types used to be
+accepted only with an odd first byte, that is from 64 on. A small unit
+(`FrmMain: TFrmMain` in a unit of a few imports) has all its ids below that, and
+none of its own types was found, while the same declaration in a large unit was.
+A unit that imports no type still has a section and a sequence.
+
+A type DEFINITION (`$43`..`$58`: the target of a pointer, the element of an array,
+a type without a name) is not decoded. A variable of such a type is refused.

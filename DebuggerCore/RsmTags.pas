@@ -45,6 +45,14 @@ const
   TYPEREF_MARKER       = $66;
   TYPEREF_MARKER_MAIN  = $46;
   TYPEREF_MARKER_CONST = $62;
+  // The marker is a variable-length number whose bits are flags: $66 is $33,
+  // $46 $23 and $62 $31. An `out` parameter has one more, which takes two bytes.
+  // Measured on ParameterSample and GlobalTypesSample, both compilers.
+  VAR_FLAGS_SET        = $01;   // in every record
+  VAR_FLAG_NOT_CONST   = $02;
+  VAR_FLAG_FRAME_CODED = $10;   // the offset is encoded; clear in the main block
+  VAR_FLAG_NOT_STACKED = $20;   // clear: dcc32, an argument passed on the stack
+  VAR_FLAG_OUT         = $80;
 
   // Class-member record interior bytes.
   TAG_FIELD_HASH_PREFIX  = $9C; // followed by $09 (1-byte typeId) or $01 (2-byte)
@@ -61,6 +69,8 @@ const
   VARIANT_B_FILLER     = $40;  // $00 at +N+5, advance N+8
   VARIANT_C_FILLER     = $20;  // suffix $1F at +N+7, advance N+10
   VARIANT_D_FILLER     = $A8;  // variable trailer, advance N+7 (conservative)
+  VARIANT_D_FILLER_2   = $E8;  // dcc64: the same, for a record or an object with a managed field
+  VARIANT_PLAIN_FILLER = $88;  // the layout of D: a record without a managed field, and every type without members
   VARIANT_E_FILLER_1   = $20;  // no $1E/$1F suffix, advance N+10
   VARIANT_E_FILLER_2   = $40;
   VARIANT_E_FILLER_3   = $60;   // dcc64: a record or an object with a managed field

@@ -225,6 +225,20 @@ type
     /// <returns>False when no loaded format has its signature.</returns>
     function  TryGetRoutineResult(Rva: UInt64; out Info: TRoutineResult): Boolean;
     function  GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+    /// <summary>The values an integer type declared by the program can have
+    /// (ITypeSizeProvider); an unnamed one is `low..high` itself.</summary>
+    /// <param name="TypeName">The declared name.</param>
+    /// <param name="MinValue">The lowest value.</param>
+    /// <param name="MaxValue">The highest one.</param>
+    /// <returns>False when no provider knows the type as an integer.</returns>
+    function  TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
+    /// <summary>A value of an integer type declared by the program, from the bytes its
+    /// variable starts with: a neighbour's bytes left out, the sign carried.</summary>
+    /// <param name="TypeName">The declared name.</param>
+    /// <param name="Raw">What was read at the variable.</param>
+    /// <param name="Value">The value.</param>
+    /// <returns>False when no provider knows the type as an integer.</returns>
+    function  TryIntegerOfRange(const TypeName: string; Raw: UInt64; out Value: Int64): Boolean;
     // Delphi TTypeKind of what a POINTER type id leads to; 0 when unknown or
     // not a pointer. The only way to separate a dynamic array from a plain
     // pointer, since TD32 renders both as `^Element`.
@@ -299,6 +313,7 @@ implementation
 
 uses
   Winapi.Windows,   // GetTickCount64 / Sleep for the indexing-retry bound
+  DelphiRtti,       // IsRtlStringAlias
   DapProtocol;
 
 const
@@ -1603,6 +1618,10 @@ end;
 
 function TDebugInfoSet.LookupEnumInfo(const TypeName: string;
   out Info: TRsmEnumInfo): Boolean;
+const
+  UNNAMED_SET_LABEL = 'set of ';
+  ENUMERATION_KIND  = 3;
+  SET_KIND          = 6;
 var
   Tmp: TRsmEnumInfo;
 begin
@@ -1626,7 +1645,11 @@ begin
   for var P in FEnumProviders do
     if P.LookupEnumInfo(TypeName, Info) then
       Exit(True);
-  Result := False;
+  // An unnamed set: its label names the element type.
+  if not TypeName.StartsWith(UNNAMED_SET_LABEL) then
+    Exit(False);
+  Result := LookupEnumInfo(TypeName.Substring(Length(UNNAMED_SET_LABEL)), Info) and (Info.Kind = ENUMERATION_KIND);
+  Info.Kind := SET_KIND;
 end;
 
 // RTL aliases declared as `TName = type string`. A `type string` is a DISTINCT
@@ -1642,10 +1665,8 @@ function RtlStringAliasKind(const TypeName: string): Byte;
 const
   TK_USTRING_ = 18; // System.TypInfo.tkUString
 begin
-  for var N in ['TCaption', 'TTranslateString', 'TFileName',
-                'TComponentName', 'TFontName'] do
-    if SameText(TypeName, N) then
-      Exit(TK_USTRING_);
+  if IsRtlStringAlias(TypeName) then
+    Exit(TK_USTRING_);
   Result := 0;
 end;
 
@@ -1785,6 +1806,46 @@ begin
       Exit(True);
 end;
 
+// What the compiler stores a value of the range in.
+function BytesOfRange(MinValue, MaxValue: Int64): Integer;
+begin
+  if (MinValue >= 0) and (MaxValue <= High(Byte)) or (MinValue >= Low(ShortInt)) and (MaxValue <= High(ShortInt)) then
+    Exit(1);
+  if (MinValue >= 0) and (MaxValue <= High(Word)) or (MinValue >= Low(SmallInt)) and (MaxValue <= High(SmallInt)) then
+    Exit(2);
+  if (MinValue >= 0) and (MaxValue <= High(Cardinal)) or (MinValue >= Low(Integer)) and (MaxValue <= High(Integer)) then
+    Exit(4);
+  Result := 8;
+end;
+
+function TDebugInfoSet.TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
+begin
+  MinValue := 0;
+  MaxValue := 0;
+  if TypeName = '' then
+    Exit(False);
+  var Dots := TypeName.IndexOf('..');
+  if Dots > 0 then
+    Exit(TryStrToInt64(TypeName.Substring(0, Dots), MinValue) and TryStrToInt64(TypeName.Substring(Dots + 2), MaxValue));
+  for var P in FSizeProviders do
+    if P.TryIntegerRange(TypeName, MinValue, MaxValue) then
+      Exit(True);
+  Result := False;
+end;
+
+function TDebugInfoSet.TryIntegerOfRange(const TypeName: string; Raw: UInt64; out Value: Int64): Boolean;
+begin
+  Value := 0;
+  var MinValue, MaxValue: Int64;
+  if not TryIntegerRange(TypeName, MinValue, MaxValue) then
+    Exit(False);
+  var UnusedBits := 64 - 8 * BytesOfRange(MinValue, MaxValue);
+  Value := Int64(Raw shl UnusedBits shr UnusedBits);
+  if (MinValue < 0) and (UnusedBits > 0) and (Value shr (63 - UnusedBits) <> 0) then
+    Value := Value - Int64(1) shl (64 - UnusedBits);
+  Result := True;
+end;
+
 function TDebugInfoSet.GetTypeSize(const TypeName: string;
   out Size: Integer): Boolean;
 begin
@@ -1819,6 +1880,10 @@ begin
   for var P in FSizeProviders do
     if P.GetTypeSize(TypeName, Size) and (Size > 0) then
       Exit(True);
+  var MinValue, MaxValue: Int64;
+  Result := TryIntegerRange(TypeName, MinValue, MaxValue);
+  if Result then
+    Size := BytesOfRange(MinValue, MaxValue);
 end;
 
 function TDebugInfoSet.PointeeKindById(TypeId: Cardinal): Byte;

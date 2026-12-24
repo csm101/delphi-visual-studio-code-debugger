@@ -5196,7 +5196,56 @@ with its engine.
       an object (`BareMethodNames_AreCalledOnSelf`).
 
 Not proven here: a VCL form (`Self^.lblVersion^.Caption`) and Delphi 11, both
-measured by hand on both bitnesses; Delphi 2007, not available.
+measured by hand on both bitnesses; Delphi 2007, for which see BF.
+
+## BF. Declared types without TD32, and what the comparison found (0.10.3)
+
+`GlobalTypesTests.pas` on `GlobalTypesSample.exe`, both bitnesses, "Debug" and "RsmOnly"
+builds. In brackets what 0.10.2 answers without TD32.
+
+- [x] **The program of the report** (`FormVariable_ReadsByItsDeclaredType`): a form
+      variable, bare, `FrmMain.FCount`, qualified with the unit, one that is nil,
+      `Self` in a method [refused].
+- [x] **Every kind of named type** (`GlobalsOfEveryNamedType_ReadRight`): class,
+      interface, record, `object`, enumeration, set, subrange, `type Integer`.
+      `LocalsAndParameters_ReadRight`: the same as locals, by value, `const`, `var`, `out`.
+- [x] **What the `.rsm` does not say** is refused with the reason
+      (`WhatTheRsmDoesNotSay_IsRefusedWithTheReason`): pointers, arrays, unnamed types.
+- [x] **Width** (`NarrowTypes_ReadTheirOwnBytesOnly`): the variable after a narrow one is
+      no part of it. `LargeOffsets_AreReadWhole`: a local and a field three bytes away.
+- [x] Controls: `AnIntegerHoldingAnObject_IsNotAnObject`;
+      `Fixture_HasOneByteTypeIds`, without which the fixture proves nothing.
+- [x] **A symbol file of another format** (`ForeignRsm_IsRefusedAtOnce`): not waited for.
+
+`ShortVmtHeaderTests.pas`, a synthetic image and no program: `EitherHeader_IsReadFromItsOwnSlots`,
+`ShortHeader_HasNoExtendedFields`, `AnsiStringNamedString_IsReportedAsAnsi`, and the control
+`NoSelfPointer_IsNoInstance`. It covers the VMT header and the string kinds. The bare
+names of globals in Delphi 2007's TD32 and a whole program of that compiler are not in
+the suite; both were measured by hand on two programs.
+
+`EvalComparisonTests.pas` on `TestTarget.exe` and `ParameterSample.exe`, both bitnesses,
+"Debug" and the same executable with its TD32 alone:
+
+- [x] `IntegerTypes_HaveTheirWidthAndSign`: `Cardinal`, `LongWord`, `ShortInt`.
+- [x] `AbstractGetter_RunsTheOverride`: `SL.Strings[0]`, `SL[0]` [`EAbstractError`; right in
+      0.10.0].
+- [x] `VariantArrays_ReadOnBothBitnesses` [an exception on x86].
+- [x] `WideSet_HasEveryElement`: `in` past the width of a register, with elements that
+      are not there.
+- [x] `VarParameters_WithTd32Alone` [the address of the caller's variable, x86].
+- [x] `LiteralArguments_TakeTheDeclaredType`: `Single`, `Extended`, `Int64`, `Currency`.
+- [x] `OldFloats_Compute`: `Real48` and the 80-bit `Extended` in an operator.
+- [x] `ReferenceToNoObject_ShowsWhatItHolds` [the address of the variable, with fields];
+      control: the object itself.
+- [x] Control: `HashOfALongName_IsNoParameter`: the eight parameters a cut name
+      states, and none from its hash.
+
+Each fails with the engine of 0.10.2, and so do those of `GlobalTypesTests` but
+`Fixture_HasOneByteTypeIds`. With `VmtShortHeaderShift` at 0 the first two of
+`ShortVmtHeaderTests` fail.
+
+`DevTools\ExprDiffProbe` is the wide net: about 4200 expressions over the evaluation
+fixtures, compared between versions before a release. A defect it finds gets a test here.
 
 ## What the suite does NOT prove (2026-08-08)
 

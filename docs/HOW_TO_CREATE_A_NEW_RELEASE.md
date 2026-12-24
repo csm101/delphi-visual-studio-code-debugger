@@ -63,6 +63,27 @@ cmd /c "C:\Athens\GitHub\Win64Debugger\install\extension-tests\run.bat"
 A healthy full run is around 400 seconds and ends with `Tests Failed : 0`. Only
 one suite may run at a time on a machine.
 
+Then compare the build with the releases before it. The suite knows only the
+expressions somebody thought of; the comparison asks the same few thousand of every
+version and lists what an older one answered right and this one does not. Not
+beside a running suite: both load the machine.
+
+Unpack each older release into a folder of its own (`DelphiDebuggerMcp.exe` with the
+extension folder beside it, as in the release's archive), then:
+
+```powershell
+DevTools\Win64\Debug\ExprDiffProbe.exe C:\Temp\compare -table C:\Temp\compare.txt `
+  0.10.1=C:\Temp\v0.10.1\DelphiDebuggerMcp.exe `
+  0.10.2=C:\Temp\v0.10.2\DelphiDebuggerMcp.exe `
+  tree=MCPDebugger\Win64\Debug\DelphiDebuggerMcp.exe,VisualStudioCodeDelphiDebugger\Win64\Debug\VisualStudioCodeDelphiDebugger.exe
+```
+
+About a minute and a half. The version to be released comes last, built by
+`scripts\build_mcp.bat` and `scripts\build_dap.bat`; the programs are those the suite
+built. Exit code 0 is the condition for going on: a line under REGRESSIONS or WRONG
+VALUES is either fixed or, when the refusal is meant, given its reason in the case
+file (`! builds: reason`). See `DevTools\README.md`, ExprDiffProbe.
+
 ---
 
 ## 3. Commit and push

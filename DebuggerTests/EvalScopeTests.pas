@@ -235,21 +235,17 @@ begin
       Run.ExpectRefusal('NoSuchUnit.GShared', 'not found');
       Run.ExpectRefusal('EvalScopePkgUnit.GShared', 'not found');
     end);
-  // A class the .rsm does not describe has a symbol all the same, its VMT: not
-  // a routine to call.
-  OnEveryBuild([bRsmOnly], '',
+  // A class nothing describes has a symbol all the same, its VMT: not a routine
+  // to call.
+  OnEveryBuild([bMapOnly], '',
     procedure(Run: TScopeRun)
     begin
       Run.RunTo('EvalScopeSample.dpr', 'MAIN');
-      var Undescribed := 0;
       for var ClassName in ['TRegGroups', 'TPersistent'] do begin
         var Members: TArray<TClassMember>;
-        if Run.Session.DebugInfo.GetClassMembers(ClassName, Members) then
-          Continue;
-        Inc(Undescribed);
+        Run.Check(not Run.Session.DebugInfo.GetClassMembers(ClassName, Members), ClassName + ' is described');
         Run.ExpectRefusal(ClassName + '(5)', 'is a class, not a procedure');
       end;
-      Run.Check(Undescribed > 0, 'every class is described, nothing was tried');
     end);
 end;
 

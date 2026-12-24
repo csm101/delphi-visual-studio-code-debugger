@@ -380,7 +380,9 @@ begin
   end;
 end;
 
-function MangledParametersX86(const Mangled: string): TArray<TMangledPassing>;
+// A name that ends inside the type of a parameter still says how it is passed:
+// that comes first. Only the length of a cut one is unknown.
+function ParametersInX86Name(const Mangled: string; IsCut: Boolean): TArray<TMangledPassing>;
 var
   At: Integer;   // 0-based position in Mangled
   Parameters: TArray<TMangledPassing>;
@@ -470,11 +472,25 @@ begin
   // `$` starts the result type of a generic routine.
   while (At < Mangled.Length) and (Current <> '$') do begin
     var Passing: TMangledPassing;
-    if not ReadParameter(Passing) then
+    if not ReadParameter(Passing) then begin
+      if IsCut and (At >= Mangled.Length) and (Passing = mpByReference) then
+        Parameters := Parameters + [Passing];
       Break;
+    end;
     Parameters := Parameters + [Passing];
   end;
   Result := Parameters;
+end;
+
+function MangledParametersX86(const Mangled: string): TArray<TMangledPassing>;
+const
+  // A longer name is cut there, and its last characters are a hash of the whole.
+  LONGEST_NAME = 253;
+  HASH_LENGTH  = 22;
+begin
+  if Mangled.Length < LONGEST_NAME then
+    Exit(ParametersInX86Name(Mangled, False));
+  Result := ParametersInX86Name(Mangled.Substring(0, Mangled.Length - HASH_LENGTH), True);
 end;
 
 type

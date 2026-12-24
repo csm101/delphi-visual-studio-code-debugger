@@ -1,0 +1,199 @@
+# Locals of every simple type, fields and properties read by a field or by a
+# getter of every kind of result, methods with arguments, Variants, sets.
+@sample TestTarget
+@stop TestTargetCore.pas PRIMITIVE_DISPLAY builds=full,td32
+VInteger => -123456789
+VLongInt => 987654321
+VCardinal => 4000000000
+VLongWord => 3221225472
+VByte => 234
+VShortInt => -77
+VWord => 60001
+VSmallInt => -30001
+VInt64 => -1234567890123456789
+VUInt64 => 17293822569102704640
+VSingle => 1?5
+VDouble => -2?25
+VCurrency => 12?34
+VCurrency * 2 => 24?68
+VBoolean => True
+VAnsiChar => *A*
+VWideChar => *Z*
+VAnsiStr => 'ansi-content'
+VUniStr => 'unicode-content'
+VInteger + 1 => -123456788
+VByte + 1 => 235
+Abs(VShortInt) => 77
+VSingle + VDouble => -0?75
+VCardinal > 0 => True
+Word(VShortInt) => 65459
+Byte(VInteger) => 235
+Integer(VAnsiChar) => 65
+Trunc(VDouble) => -2
+Round(VSingle) => 2
+UpperCase(VUniStr) => 'UNICODE-CONTENT'
+Copy(VUniStr, 1, 3) => 'uni'
+Pos('code', VUniStr) => 4
+local VCurrency => 12?34
+local VUniStr => 'unicode-content'
+@stop TestTargetCore.pas EVAL_BODY builds=full,td32
+Caption => 'Hello'
+Caption[2] => *e*
+Scores => [10, 20, 30]
+Scores[1] => 20
+Length(Scores) => 3
+High(Scores) => 2
+Low(Scores) => 0
+Mode => wmRunning
+Modes => [wmRunning, wmPaused]
+wmPaused in Modes => True
+wmError in Modes => False
+W => $* (TWidget)
+W.Name => 'hello'
+W.FName => 'hello'
+W.Value => 42
+W.Active => True
+W.Child => nil (TWidget)
+W.Score => 84
+W.AsInt64 => 1234605616436508552
+W.AsCard => 3735928559
+W.AsBool => True
+W.AsEnum => wmPaused
+W.AsSet => [wmRunning, wmPaused]
+W.AsChar => *Z*
+W.AsClass => $* (TWidget)
+W.AsPtr => 42
+W.AsSingle => 1?5
+W.AsDouble => 3?25
+W.AsDate => *2023*
+W.AsCurr => 19?95
+W.AsReal => 6?75
+W.AsExt => 2?5
+W.AsUStr => 'u_hello'
+W.AsAStr => 'a_hello'
+W.AsWStr => 'w_hello'
+W.AsUTF8 => '8_hello'
+W.AsRBS => 'r_hello'*
+W.AsDyn[1] => 20
+W.AsVar => *142*
+W.AsSmall.B => 11
+W.AsBig.Y => 2?5
+W.AsBoom => <refused>
+W.Mult(3, 5) => 57
+W.Sum5(1, 2, 3, 4, 5) => 12345
+W.Scale(1.5) => 3?5
+W.DayOfDate(EvalDate) => 723
+W.Greet('world') => 'hi_world!_hello'
+W.GetSelf.Value => 42
+W.Items(3) => 45
+W.GetSlot(3) => 423
+W.Slot[3] => 423
+W[3] => 423
+W.FPt.X => 1?5
+W.FArgCur => 2
+W.FBigHandle => 48358647703819896
+W.ClassName => 'TWidget'
+W.SumArgs(1, W.ArgD, 2, W.ArgS, W.ArgE, W.ArgI64, W.ArgCur) => 127
+W.SumArgs(1, 0.5, 3, 0.25, 0.125, 4, 2.0) => 129
+TObject(W).ClassName => 'TWidget'
+S.PubCount => 7
+S.PrivCount => 7
+S.PrivLabel => '<tag>'
+S.PubMode => wmPaused
+S.PubPoint.Z => 3?5
+S.PubTriple[1] => 20?5
+S.PubBump => 8
+S.FLabel + '!' => 'tag!'
+CapAlias => 'World'
+CapAlias[2] => *o*
+NVarLocal => *1234*
+IntStore => 12345
+ByRefVar => *12345*
+GetFortyTwo => 42
+TripleValue(5) => 15
+GetFortyTwo + TripleValue(2) => 48
+Integer(Mode) => 1
+TWorkMode(2) => wmPaused
+@IntStore = nil => False
+PInteger(@IntStore)^ => 12345
+! full: the .rsm names the pointer type without its target
+! td32: the name is not in TD32
+local Caption => 'Hello'
+local Mode => wmRunning
+expand W / FValue => 42
+expand W / FPt / X => 1?5
+expand W / Name => 'hello'
+expand S / FLabel => 'tag'
+expand Scores / [2] => 30
+! full,td32: an array gets no rows from an expression, its text has the elements
+@stop TestTargetCore.pas EXPR_SEMANTICS builds=full,td32
+Greeting = GreetingCopy => True
+Greeting <> 'Nope' => True
+Blank = '' => True
+Narrow = 'Hello' => True
+Initial = 'H' => True
+Flags and Mask = 0 => True
+Flags or Mask => 255
+Flags xor Mask => 255
+Flags shl 4 => 240
+Mask shr 4 => 15
+Flags mod 4 => 3
+Flags / 2 => 7?5
+1 + 2 * 3 => 7
+Absent = nil => True
+Present <> nil => True
+Present.Name => 'present'
+(Present as TWidget).FValue => 1
+Greeting + ' ' + Greeting => 'Hello Hello'
+@stop TestTargetCore.pas COMPUTE_BODY builds=full,td32
+Self => $* (TWidget)
+FValue => 42
+Factor => 84
+FName => 7
+Self.FName => 'hello'
+Value => 42
+AResult => 0
+FPt.Y => 2?5
+Mult(2, 3) => 48
+expand Self / FValue => 42
+@stop TestTargetCore.pas COMPUTE_BODY builds=full via=dap
+assign Factor := 90 => 90
+assign FName := 8 => 8
+assign AResult := 5 => 5
+assign Self / FValue := 43 => 43
+assign Self / FActive := False => False
+@stop TestTargetCore.pas PRIMITIVE_DISPLAY builds=full,td32 via=dap
+assign VInteger := -5 => -5
+assign VByte := 9 => 9
+assign VShortInt := -9 => -9
+assign VInt64 := -77 => -77
+assign VDouble := 4.5 => 4?5
+assign VSingle := 0.5 => 0?5
+assign VCurrency := 7.25 => 7?25
+assign VBoolean := False => False
+assign VUniStr := 'new' => 'new'
+! td3232: the RTL helper is not found by its TD32 name
+@stop TestTargetCore.pas COMPUTE_BODY builds=full,td32 condition="FValue = 42"
+stopped => yes
+Factor => 84
+@stop TestTargetCore.pas VARIANT_BODY builds=full,td32
+V => *99*
+Arr1D[1] => *20*
+Mat[2, 3] => *7?25*
+@stop TestTargetCore.pas REAL_SCENARIO builds=full,td32 args="--run-real-scenario"
+W.Name => 'real'
+S.PubCount => 5
+SL.Count => 1
+SL[0] => 'HELLO_VAROUT'
+SL.Strings[0] => 'HELLO_VAROUT'
+SL.Text => 'HELLO_VAROUT*'
+InlineLocal => 31337
+@stop TestTargetCore.pas NESTED_INC builds=full,td32
+Ext1 => 2?75
+R48 => 3?5
+Ext1 + R48 => 6?25
+local Ext1 => 2?75
+local R48 => 3?5
+@stop TestTargetCore.pas INNER_BODY builds=full
+Ext1 => 2?75
+R48 => 3?5

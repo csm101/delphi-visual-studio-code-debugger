@@ -1,0 +1,562 @@
+# Parameters by value, const, var, out, [ref] const, and pointers.
+@sample ParameterSample
+# Const_TR1
+@stop ParameterSample.dpr PARAM#1 builds=full,td32
+V.X => 11
+Tail => 77
+expand V / X => 11
+# Value_TR1
+@stop ParameterSample.dpr PARAM#2 builds=full,td32
+V.X => 11
+Tail => 77
+expand V / X => 11
+# Const_TR2
+@stop ParameterSample.dpr PARAM#3 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR2
+@stop ParameterSample.dpr PARAM#4 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR3
+@stop ParameterSample.dpr PARAM#5 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR3
+@stop ParameterSample.dpr PARAM#6 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR4
+@stop ParameterSample.dpr PARAM#7 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR4
+@stop ParameterSample.dpr PARAM#8 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR5
+@stop ParameterSample.dpr PARAM#9 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR5
+@stop ParameterSample.dpr PARAM#10 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR6
+@stop ParameterSample.dpr PARAM#11 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR6
+@stop ParameterSample.dpr PARAM#12 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR7
+@stop ParameterSample.dpr PARAM#13 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR7
+@stop ParameterSample.dpr PARAM#14 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR8
+@stop ParameterSample.dpr PARAM#15 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR8
+@stop ParameterSample.dpr PARAM#16 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR9
+@stop ParameterSample.dpr PARAM#17 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR9
+@stop ParameterSample.dpr PARAM#18 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR12
+@stop ParameterSample.dpr PARAM#19 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR12
+@stop ParameterSample.dpr PARAM#20 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR16
+@stop ParameterSample.dpr PARAM#21 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR16
+@stop ParameterSample.dpr PARAM#22 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR40
+@stop ParameterSample.dpr PARAM#23 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR40
+@stop ParameterSample.dpr PARAM#24 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TRStr
+@stop ParameterSample.dpr PARAM#25 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TRStr
+@stop ParameterSample.dpr PARAM#26 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Leaf_TR3
+@stop ParameterSample.dpr PARAM#27 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Leaf_TR4
+@stop ParameterSample.dpr PARAM#28 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Leaf_TR8
+@stop ParameterSample.dpr PARAM#29 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Leaf_TR16
+@stop ParameterSample.dpr PARAM#30 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR5_stdcall
+@stop ParameterSample.dpr PARAM#31 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR5_stdcall
+@stop ParameterSample.dpr PARAM#32 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR8_stdcall
+@stop ParameterSample.dpr PARAM#33 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR8_stdcall
+@stop ParameterSample.dpr PARAM#34 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR16_stdcall
+@stop ParameterSample.dpr PARAM#35 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR16_stdcall
+@stop ParameterSample.dpr PARAM#36 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR5_cdecl
+@stop ParameterSample.dpr PARAM#37 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR5_cdecl
+@stop ParameterSample.dpr PARAM#38 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR8_cdecl
+@stop ParameterSample.dpr PARAM#39 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR8_cdecl
+@stop ParameterSample.dpr PARAM#40 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR16_cdecl
+@stop ParameterSample.dpr PARAM#41 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR16_cdecl
+@stop ParameterSample.dpr PARAM#42 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR5_safecall
+@stop ParameterSample.dpr PARAM#43 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR5_safecall
+@stop ParameterSample.dpr PARAM#44 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR8_safecall
+@stop ParameterSample.dpr PARAM#45 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR8_safecall
+@stop ParameterSample.dpr PARAM#46 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR16_safecall
+@stop ParameterSample.dpr PARAM#47 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR16_safecall
+@stop ParameterSample.dpr PARAM#48 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR5_pascal
+@stop ParameterSample.dpr PARAM#49 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR5_pascal
+@stop ParameterSample.dpr PARAM#50 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR8_pascal
+@stop ParameterSample.dpr PARAM#51 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR8_pascal
+@stop ParameterSample.dpr PARAM#52 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TR16_pascal
+@stop ParameterSample.dpr PARAM#53 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TR16_pascal
+@stop ParameterSample.dpr PARAM#54 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TOwn4
+@stop ParameterSample.dpr PARAM#55 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TOwn4
+@stop ParameterSample.dpr PARAM#56 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TOwn8
+@stop ParameterSample.dpr PARAM#57 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TOwn8
+@stop ParameterSample.dpr PARAM#58 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_THolder
+@stop ParameterSample.dpr PARAM#59 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_THolder
+@stop ParameterSample.dpr PARAM#60 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TOwn4_stdcall
+@stop ParameterSample.dpr PARAM#61 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TOwn4_stdcall
+@stop ParameterSample.dpr PARAM#62 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_TOwn8_stdcall
+@stop ParameterSample.dpr PARAM#63 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_TOwn8_stdcall
+@stop ParameterSample.dpr PARAM#64 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Const_THolder_stdcall
+@stop ParameterSample.dpr PARAM#65 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# Value_THolder_stdcall
+@stop ParameterSample.dpr PARAM#66 builds=full,td32
+V.X => 11
+V.Z => 13
+Tail => 77
+expand V / X => 11
+# var
+@stop ParameterSample.dpr VAR_SIMPLE#1 args="-var" builds=full,td32
+XInteger => 41
+XByte => 42
+XInt64 => 43
+XBoolean => True
+XChar => *k*
+XSingle => 1?5
+XDouble => 2?5
+XCurrency => 3?5
+! td32: TD32 writes the parameter as an untyped pointer
+XNative => 44
+XLevel => lvMiddle
+XLevels => [lvLow, lvHigh]
+XInteger + XByte => 83
+local XInteger => 41
+local XLevel => lvMiddle
+@stop ParameterSample.dpr VAR_LARGER#1 args="-var" builds=full,td32
+XText => 'caller'
+XAnsi => 'ansi'
+XPointer^ => 41
+XPair.X => 11
+XPair.Z => 13
+XFive[4] => 50
+XNumbers[1] => 8
+Length(XNumbers) => 3
+! full,td32: an array may be an open one, which has no length
+XObject.FLast => 45
+XObject => $* (TReceiver)
+XIntf <> nil => True
+@XIntf = @GIntf => True
+XVariant => *1234*
+local XText => 'caller'
+# out
+@stop ParameterSample.dpr VAR_SIMPLE#2 args="-var" builds=full,td32
+XInteger => 41
+XByte => 42
+XInt64 => 43
+XBoolean => True
+XChar => *k*
+XSingle => 1?5
+XDouble => 2?5
+XCurrency => 3?5
+! td32: TD32 writes the parameter as an untyped pointer
+XNative => 44
+XLevel => lvMiddle
+XLevels => [lvLow, lvHigh]
+XInteger + XByte => 83
+local XInteger => 41
+local XLevel => lvMiddle
+@stop ParameterSample.dpr VAR_LARGER#2 args="-var" builds=full,td32
+XText => 'caller'
+XAnsi => 'ansi'
+XPointer^ => 41
+XPair.X => 11
+XPair.Z => 13
+XFive[4] => 50
+XNumbers[1] => 8
+Length(XNumbers) => 3
+! full,td32: an array may be an open one, which has no length
+XObject.FLast => 45
+XObject => $* (TReceiver)
+XIntf <> nil => True
+@XIntf = @GIntf => True
+XVariant => *1234*
+local XText => 'caller'
+# [ref] const
+@stop ParameterSample.dpr VAR_SIMPLE#3 args="-var" builds=full,td32
+XInteger => 41
+XByte => 42
+XInt64 => 43
+XBoolean => True
+XChar => *k*
+XSingle => 1?5
+XDouble => 2?5
+XCurrency => 3?5
+! full,td32: TD32 writes the parameter as an untyped pointer
+XNative => 44
+XLevel => lvMiddle
+XLevels => [lvLow, lvHigh]
+XInteger + XByte => 83
+local XInteger => 41
+local XLevel => lvMiddle
+@stop ParameterSample.dpr VAR_LARGER#3 args="-var" builds=full,td32
+XText => 'caller'
+XAnsi => 'ansi'
+XPointer^ => 41
+XPair.X => 11
+XPair.Z => 13
+XFive[4] => 50
+XNumbers[1] => 8
+Length(XNumbers) => 3
+! full,td32: an array may be an open one, which has no length
+XObject.FLast => 45
+XObject => $* (TReceiver)
+XIntf <> nil => True
+@XIntf = @GIntf => True
+XVariant => *1234*
+local XText => 'caller'
+# const without [ref]
+@stop ParameterSample.dpr VAR_CONSTANTS args="-var" builds=full,td32
+ZText => 'caller'
+ZAnsi => 'ansi'
+ZPointer^ => 41
+ZNumbers[2] => 9
+Length(ZNumbers) => 3
+! full64,td32: an array may be an open one, which has no length
+ZObject.FLast => 45
+ZIntf <> nil => True
+ZOpen[1] => 22
+# pointers by value
+@stop ParameterSample.dpr VAR_POINTERS args="-var" builds=full,td32
+YInteger^ => 41
+YByte^ => 42
+YText^ => 'caller'
+YPair^.Z => 13
+YObject^.FLast => 45
+YNumbers^[0] => 7
+@stop ParameterSample.dpr PARAM_CONST_SHAPES args="-shapes" builds=full,td32
+Numbers[4] => 50
+w39 in Wide => True
+w4 in Wide => False
+Any => *1234*
+Tail => 77
+Small[2] => 7
+Text => 'short'
+Short => 'seven'
+! full,td32: TD32 names string[7] without its length
+Precise => 2?5
+@stop ParameterSample.dpr PARAM_VALUE_SHAPES args="-shapes" builds=full,td32
+Numbers[4] => 50
+w39 in Wide => True
+w4 in Wide => False
+Any => *1234*
+Tail => 77
+Small[2] => 7
+Text => 'short'
+Short => 'seven'
+! full,td32: TD32 names string[7] without its length
+Precise => 2?5
+@stop ParameterSample.dpr PARAM_CONST_SHAPES_STDCALL args="-shapes" builds=full,td32
+Numbers[4] => 50
+w39 in Wide => True
+w4 in Wide => False
+Any => *1234*
+Tail => 77
+@stop ParameterSample.dpr PARAM_VALUE_SHAPES_STDCALL args="-shapes" builds=full,td32
+Numbers[4] => 50
+w39 in Wide => True
+w4 in Wide => False
+Any => *1234*
+Tail => 77
+@stop ParameterSample.dpr PARAM_REFERENCES args="-shapes" builds=full,td32
+Changed.X => 11
+Filled.Z => 13
+Seen.X => 31
+Numbers[4] => 50
+w39 in Wide => True
+Text => 'short'
+! full,td32: TD32 writes the parameter as an untyped pointer
+@stop ParameterSample.dpr PARAM_STACK args="-shapes" builds=full,td32
+A => 1
+D => 4
+V.X => 21
+Copied.Z => 24
+Tail => 77

@@ -267,6 +267,9 @@ absurdly.
   resets before it cares about the outcome. Production code must never call
   `ZydisResetForTests`.
 
+- **`Int64Var := Cardinal(IntegerVar)` keeps the sign on dcc64.** Compiled and run
+  (36.0): with -1 it gives -1, not 4294967295. `IntegerVar and $FFFFFFFF`, on an
+  Int64, is right. It made every `Cardinal` one byte wide, from a range `0..-1`.
 - **A change to what the `.rsm` parser finds needs a new sidecar magic**
   (`RsmFileReader.pas`, `'RSIx'`). The `.rsm.idx` beside a program is otherwise read as
   it was: a corrected parser gives the old answer on every program that has been
@@ -417,6 +420,9 @@ absurdly.
   shows the comparison can fail at all (the part without its first line
   record: 11 differences) -- and what the fixtures cannot show goes to a
   large image (`BreakpointPlanProbe -compare`).
+- **A script that drives the DAP adapter launches with `stopAtEntry: true`.** The
+  adapter does not hold the program until `configurationDone`: a small fixture is
+  over before its breakpoints arrive, and the session waits for its timeout.
 - **When asserting a recovered stack frame, assert the LINE as well as the routine
   name.** An earlier unsound attempt produced the right routine at the `finally`
   line (81) instead of the call line (79).

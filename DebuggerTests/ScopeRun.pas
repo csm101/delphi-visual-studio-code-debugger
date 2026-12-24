@@ -1,7 +1,7 @@
 ﻿unit ScopeRun;
 
 // One session on one build of an evaluation fixture, for the tests that compare
-// many expressions at one stop (EvalScopeTests, OldObjectTests).
+// many expressions at one stop (EvalScopeTests, OldObjectTests, ...).
 
 interface
 
@@ -9,8 +9,9 @@ uses
   DebugSessionTypes, DebugSession;
 
 type
-  /// <summary>With every kind of debug information, or a .map and a .rsm alone.</summary>
-  TBuild = (bFull, bRsmOnly);
+  /// <summary>With every kind of debug information; a .map and a .rsm alone; the
+  /// executable of the first with its TD32 alone; that of the second with its .map.</summary>
+  TBuild = (bFull, bRsmOnly, bTd32Only, bMapOnly);
 
   /// <summary>A session on one build of a fixture. Problems are collected, so that
   /// one run reports every wrong answer.</summary>
@@ -20,11 +21,13 @@ type
     FBuild:    TBuild;
     FSession:  TDebugSession;
     FProblems: string;
+    FOwnDir:   string;   // of a build that is copied
     procedure Pump;
   public
     constructor Create(const SampleName: string; Is64: Boolean; Build: TBuild; const Args: string = '');
     destructor Destroy; override;
-    /// <summary>Runs to the line with <c>{BP:Marker}</c>.</summary>
+    /// <summary>Runs to the line with <c>{BP:Marker}</c>; to the second of several
+    /// with <c>Marker#2</c>.</summary>
     procedure RunTo(const SourceName, Marker: string);
     /// <summary>The value without the hexadecimal echo or the address, or the reason in angle brackets.</summary>
     function  Value(const Expr: string): string;
@@ -62,12 +65,13 @@ procedure OnEveryBuild(const SampleName: string; const Builds: array of TBuild; 
 implementation
 
 uses
-  System.SysUtils, System.Classes, Winapi.Windows,
-  DUnitX.TestFramework, DebugTarget, ExceptionRules;
+  System.SysUtils, System.Classes, System.IOUtils, Winapi.Windows,
+  DUnitX.TestFramework, DebugTarget, ExceptionRules, TestTempDirs;
 
 const
   STOP_TIMEOUT_MS = 30000;
-  BUILD_DIR: array[TBuild] of string = ('Debug', 'RsmOnly');
+  BUILD_DIR: array[TBuild] of string = ('Debug', 'RsmOnly', 'Debug', 'RsmOnly');
+  BUILD_NAME: array[TBuild] of string = ('Debug', 'RsmOnly', 'Td32Only', 'MapOnly');
 
 function TargetDir: string;
 begin
@@ -78,7 +82,7 @@ constructor TScopeRun.Create(const SampleName: string; Is64: Boolean; Build: TBu
 begin
   inherited Create;
   FBuild   := Build;
-  FCaption := BITNESS_NAME[Is64] + ' ' + BUILD_DIR[Build];
+  FCaption := BITNESS_NAME[Is64] + ' ' + BUILD_NAME[Build];
   var Options := Default(TLaunchOptions);
   Options.ExePath             := TargetDir + BITNESS_NAME[Is64] + '\' + BUILD_DIR[Build] + '\' + SampleName + '.exe';
   Options.MapPath             := ChangeFileExt(Options.ExePath, '.map');
@@ -89,6 +93,19 @@ begin
   Options.ExceptionFilters    := Default(TExceptionFilters);
   Options.ExceptionFiltersSet := True;
   Assert.IsTrue(FileExists(Options.ExePath), 'fixture missing at ' + Options.ExePath + ' -- run build_and_run.bat');
+  if Build in [bTd32Only, bMapOnly] then begin
+    FOwnDir := MakeTestScratchDir('onebuild_');
+    var Copied := FOwnDir + '\' + SampleName + '.exe';
+    TFile.Copy(Options.ExePath, Copied);
+    Options.ExePath := Copied;
+    Options.RsmPath := '';
+    var Map := Options.MapPath;
+    Options.MapPath := '';
+    if Build = bMapOnly then begin
+      Options.MapPath := ChangeFileExt(Copied, '.map');
+      TFile.Copy(Map, Options.MapPath);
+    end;
+  end;
   FSession := TDebugSession.Create;
   FSession.Launch(Options);
   Pump;
@@ -99,6 +116,8 @@ begin
   if (FSession <> nil) and not FSession.HasExited then
     FSession.Terminate;
   FSession.Free;
+  if FOwnDir <> '' then
+    DeleteTempDirWithRetry(FOwnDir);
   inherited;
 end;
 
@@ -111,13 +130,22 @@ end;
 
 procedure TScopeRun.RunTo(const SourceName, Marker: string);
 begin
+  var Name   := Marker;
+  var Wanted := 1;
+  if Marker.Contains('#') then begin
+    Name   := Marker.Substring(0, Marker.IndexOf('#'));
+    Wanted := StrToInt(Marker.Substring(Marker.IndexOf('#') + 1));
+  end;
   var Spec := Default(TBpLineSpec);
   var Lines := TStringList.Create;
   try
     Lines.LoadFromFile(TargetDir + SourceName);
     for var I := 0 to Lines.Count - 1 do
-      if Lines[I].Contains('{BP:' + Marker + '}') then
-        Spec.Line := I + 1;
+      if Lines[I].Contains('{BP:' + Name + '}') then begin
+        Dec(Wanted);
+        if Wanted = 0 then
+          Spec.Line := I + 1;
+      end;
   finally
     Lines.Free;
   end;

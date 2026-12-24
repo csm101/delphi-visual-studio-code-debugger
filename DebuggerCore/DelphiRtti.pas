@@ -176,6 +176,11 @@ type
     function IsValidVmt(VmtAddr: UInt64): Boolean;
     function VmtLayoutShift(VmtAddr: UInt64): Integer;
     function ReadVmtSlot(VmtAddr: UInt64; Offset: Integer; out V: UInt64): Boolean;
+    /// <summary>Whether the class was compiled with a TObject that has no Equals,
+    /// GetHashCode and ToString, which puts the slots below the VMT address closer to
+    /// it and leaves out the extended field table.</summary>
+    /// <param name="VmtAddr">The VMT.</param>
+    function HasShortHeader(VmtAddr: UInt64): Boolean;
     // One TARGET pointer at Addr. Same read as a VMT slot, named for the many
     // places that are walking an RTTI record rather than a VMT.
     function ReadTargetPointer(Addr: UInt64; out V: UInt64): Boolean;
@@ -301,6 +306,14 @@ type
     /// <param name="DeclClass">The class CodeVA was resolved for.</param>
     /// <param name="CodeVA">The method of that class.</param>
     /// <returns>The address to call.</returns>
+    /// <summary>Whether a method is abstract where it is declared. Its symbol is then a
+    /// jump to the routine that raises EAbstractError, which the VMT of the declaring
+    /// class names directly, once per abstract method: the slot does not say which
+    /// method it is.</summary>
+    /// <param name="Implementations">What the object's own VMT has in those slots: one
+    /// of them is the override, and only its name says which.</param>
+    function IsAbstractMethod(ObjAddr: UInt64; const DeclClass: string; CodeVA: UInt64;
+      out Implementations: TArray<UInt64>): Boolean;
     function ResolveOverride(ObjAddr: UInt64; const DeclClass: string; CodeVA: UInt64): UInt64;
 
     // Enumerates the published properties of the class at ObjAddr and all
@@ -341,6 +354,10 @@ type
   end;
 
 function TypeKindIsExpandable(Kind: Byte): Boolean; inline;
+
+/// <summary>Whether the RTL or the VCL declares the name as <c>type string</c>.</summary>
+/// <param name="TypeName">The name.</param>
+function IsRtlStringAlias(const TypeName: string): Boolean;
 
 implementation
 
@@ -438,6 +455,14 @@ begin
     Addr := Addr + 1 + Len;
 end;
 
+function IsRtlStringAlias(const TypeName: string): Boolean;
+begin
+  for var Known in ['TCaption', 'TTranslateString', 'TFileName', 'TComponentName', 'TFontName'] do
+    if SameText(TypeName, Known) then
+      Exit(True);
+  Result := False;
+end;
+
 function TDelphiRtti.SkipAttrData(var Addr: UInt64): Boolean;
 var
   Len: Word;
@@ -457,15 +482,30 @@ end;
 // A VMT slot holds one TARGET pointer, so it is 4 bytes wide on a 32-bit
 // target. Reading 8 there splices the adjacent slot into the high half and
 // yields a plausible-looking address that points nowhere.
+// An offset below the VMT address is one of FLayout's, and is moved when this
+// class has the shorter header.
 function TDelphiRtti.ReadVmtSlot(VmtAddr: UInt64; Offset: Integer; out V: UInt64): Boolean;
 var
   R: SIZE_T;
 begin
   V := 0;
+  if (Offset < 0) and HasShortHeader(VmtAddr) then
+    Inc(Offset, FLayout.VmtShortHeaderShift);
   var Addr := OffsetTargetAddress(VmtAddr, Offset);
   Result := (FProcess <> 0) and (Addr > 4096) and
     ReadProcessMemory(FProcess, Pointer(Addr), @V, FLayout.PointerSize, R) and
     (R = FLayout.PointerSize);
+end;
+
+function TDelphiRtti.HasShortHeader(VmtAddr: UInt64): Boolean;
+begin
+  if (FLayout.VmtShortHeaderShift = 0) or (VmtAddr < 65536) then
+    Exit(False);
+  var SelfPtr: UInt64;
+  if ReadTargetPointer(OffsetTargetAddress(VmtAddr, FLayout.VmtSelfPtr), SelfPtr) and (SelfPtr = VmtAddr) then
+    Exit(False);
+  Result := ReadTargetPointer(OffsetTargetAddress(VmtAddr, FLayout.VmtSelfPtr + FLayout.VmtShortHeaderShift), SelfPtr) and
+    (SelfPtr = VmtAddr);
 end;
 
 function TDelphiRtti.ReadTargetPointer(Addr: UInt64; out V: UInt64): Boolean;
@@ -574,6 +614,10 @@ begin
   if not ReadU8(TypeInfoAddr, Kind) then Exit;
   if not ReadShortStr(TypeInfoAddr + 1, TypeName, Consumed) then Exit;
   TypeDataAddr := TypeInfoAddr + 1 + UInt64(Consumed);
+  // `string` and its aliases were ANSI before there was a UTF-16 string, and
+  // everything that goes by the name takes them for UTF-16.
+  if (Kind = TK_LSTRING) and (SameText(TypeName, 'string') or IsRtlStringAlias(TypeName)) then
+    TypeName := 'AnsiString';
   Result := True;
 end;
 
@@ -589,6 +633,8 @@ begin
   // classes (-160 corresponds to vmtAutoTable in user code and to
   // vmtFieldTable after the -24 CPP_ABI shift -- and what we read at -160
   // for user code is actually field-table-compatible data in practice).
+  if HasShortHeader(VmtAddr) then
+    Exit;   // what follows the published fields is not the extended table
   if not ReadVmtSlot(VmtAddr, FLayout.VmtFieldTable, FieldTablePtr) then Exit;
   if FieldTablePtr = 0 then Exit;
 
@@ -1030,8 +1076,11 @@ function TDelphiRtti.InstanceSizeOfVmt(VmtAddr: UInt64): Integer;
 begin
   Result := 0;
   var Size: Cardinal;
-  if ReadU32(OffsetTargetAddress(VmtAddr, FLayout.VmtTypeInfo + FLayout.VmtInstanceSizeFromTypeInfo), Size) and
-     (Size < MAX_INSTANCE_SIZE) then
+  var Slot: UInt64;
+  if not ReadVmtSlot(VmtAddr, FLayout.VmtTypeInfo + FLayout.VmtInstanceSizeFromTypeInfo, Slot) then
+    Exit;
+  Size := Cardinal(Slot and High(Cardinal));
+  if Size < MAX_INSTANCE_SIZE then
     Result := Integer(Size);
 end;
 
@@ -1089,9 +1138,10 @@ begin
   end;
 end;
 
-function TDelphiRtti.FindVmtSlotOf(VmtAddr, CodeVA: UInt64): Integer;
 const
   MAX_VIRTUAL_METHODS = 2048;
+
+function TDelphiRtti.FindVmtSlotOf(VmtAddr, CodeVA: UInt64): Integer;
 begin
   // The virtual methods start AT the VMT address and what follows them is the
   // class's other tables. A slot that does not point into a mapped image cannot
@@ -1143,6 +1193,34 @@ begin
       Result := 0;
     Exit;
   end;
+end;
+
+function TDelphiRtti.IsAbstractMethod(ObjAddr: UInt64; const DeclClass: string; CodeVA: UInt64;
+  out Implementations: TArray<UInt64>): Boolean;
+const
+  OP_JMP_REL32 = $E9;
+begin
+  Implementations := nil;
+  var Opcode: Byte;
+  var Distance: Cardinal;
+  if not ReadU8(CodeVA, Opcode) or (Opcode <> OP_JMP_REL32) or not ReadU32(CodeVA + 1, Distance) then
+    Exit(False);
+  var RaisesTheError: UInt64 := UInt64(Int64(CodeVA) + 5 + Int32(Distance));
+  var Levels := GetClassLevels(ObjAddr);
+  for var Level in Levels do begin
+    if not SameText(Level.Name, DeclClass) then
+      Continue;
+    for var Slot := 0 to MAX_VIRTUAL_METHODS - 1 do begin
+      var Declared, Target: UInt64;
+      if not ReadVmtSlot(Level.VmtAddr, Slot * FLayout.PointerSize, Declared) or (Declared < 65536) then
+        Break;
+      if (Declared = RaisesTheError) and ReadVmtSlot(Levels[0].VmtAddr, Slot * FLayout.PointerSize, Target) and
+         (Target <> RaisesTheError) then
+        Implementations := Implementations + [Target];
+    end;
+    Break;
+  end;
+  Result := Implementations <> nil;
 end;
 
 function TDelphiRtti.ResolveOverride(ObjAddr: UInt64; const DeclClass: string;

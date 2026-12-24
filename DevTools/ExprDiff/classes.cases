@@ -1,0 +1,239 @@
+# Classes, old-style objects, references and pointers, hidden members, indexed
+# and default properties, operators and calls.
+@sample OldObjectSample
+@stop OldObjectSample.dpr MAIN builds=full,td32,rsm
+GItem => $* (TGadget)
+GItem.ClassName => 'TGadget'
+GItem.FTag => 'own tag'
+TBaseItem(GItem).FTag => 5
+GItem.FName => 'item'
+GItem^.FName => 'item'
+GItem.FPt.X => 7
+GItem.FPt.Y => 8
+GItem.Title => 'title item'
+GItem.Cells[2] => 25
+GItem.Echo(3) => 8
+GItem.FNext.FName => 'next'
+GItem.FNext.FNext = nil => True
+GItem.FObj.Valore => 61
+GItem.FObj.Doubled => 122
+GItem.FObjs[1].Nome => 'field element 1'
+! rsm: array types are not read from the .rsm
+GItem.FPtr^.Valore => 22
+! td32: the alias of a pointer to an object is not followed
+GItemPtr^.FName => 'item'
+! rsm: the .rsm names the pointer type without its target
+GItemPtr^^.FName => 'item'
+! rsm: the .rsm names the pointer type without its target
+GItem is TBaseItem => True
+(GItem as TBaseItem).FName => 'item'
+GNilItem => nil (TGadget)
+GNilItem.FName => <refused>
+GNilItem = nil => True
+Assigned(GItem) => True
+GPlain.Valore => 22
+GPlain.Nome => 'plain'
+GPlain.Doubled => 44
+GPlain.Direct => 22
+GPlain.Scaled[3] => 66
+GPlain.Sum(4) => 26
+GPlainPtr.Valore => 22
+! rsm: the .rsm names the pointer type without its target
+GPlainPtr^.Nome => 'plain'
+! rsm: the .rsm names the pointer type without its target
+GPlainPtr^.Sum(1) => 23
+! rsm: the .rsm names the pointer type without its target
+GPlainPtr = @GPlain => True
+GChild.Extra => 32
+GChild.Valore => 31
+! rsm: the .rsm does not record the ancestors of an object
+GChild.Doubled => 62
+! rsm: the .rsm does not record the ancestors of an object
+GChildPtr^.Nome => 'child'
+! rsm: the .rsm names the pointer type without its target
+GVirtual.Number => 41
+GVirtual.Kind => 1
+! rsm: the .rsm does not record where the object keeps its VMT
+GVirtChild.Kind => 2
+! rsm: the .rsm does not record where the object keeps its VMT
+GVirtChild.Letters => 'virtual child'
+! rsm: the .rsm does not record the ancestors of an object
+GVirtPtr.KindSeen => 2
+! rsm: the .rsm names the pointer type without its target
+GVirtPtr^.Number => 42
+! rsm: the .rsm names the pointer type without its target
+GTiny.Only => 51
+GTinyPtr^.Only => 51
+! rsm: the .rsm names the pointer type without its target
+GHolder.Item.FName => 'item'
+GHolder.Count => 81
+GHolderPtr^.Item.FPt.Y => 8
+! rsm: the .rsm names the pointer type without its target
+GRec.A => 11
+GRec.B => 'rec'
+GRec.Twice => 22
+GRec.Inner.Nome => 'in a record'
+GRecPtr^.Inner.Valore => 12
+! rsm: the .rsm names the pointer type without its target
+GStatic[1].Nome => 'static 1'
+! rsm: array types are not read from the .rsm
+GDynamic[1].Valore => 96
+Length(GDynamic) => 2
+GItems[1].FName => 'next'
+! rsm: array types are not read from the .rsm
+GItemList[0].FPt.X => 7
+GItemList[1].FName => 'next'
+GOver.Value => 54
+Length(GItem.Title) => 10
+GItem.FPt.X * 2 + 1 => 15
+expand GItem / FName => 'item'
+expand GItem / FPt / Y => 8
+expand GPlain / Nome => 'plain'
+expand GRec / Inner / Valore => 12
+expand GItem / FNext / FName => 'next'
+@stop OldObjectSample.dpr LOCALS builds=full,td32,rsm
+Mine.Valore => 71
+Mine.Nome => 'local'
+MyTiny.Only => 72
+MyVirtual.Number => 73
+! rsm: the .rsm does not record the ancestors of an object
+MyVirtual.Tail => 74
+MyVirtual.Kind => 2
+! rsm: the .rsm does not record where the object keeps its VMT
+Pointed^.Valore => 71
+! rsm: the .rsm names the pointer type without its target
+Pointed.Nome => 'local'
+! rsm: the .rsm names the pointer type without its target
+MyItem.FName => 'item'
+MyItem.Title => 'title item'
+local MyItem => $* (TGadget)
+expand Mine / Nome => 'local'
+@stop OldObjectSample.dpr BY_VALUE builds=full,td32,rsm
+Given.Valore => 22
+Given.Nome => 'plain'
+GivenTiny.Only => 51
+@stop OldObjectSample.dpr BY_REFERENCE builds=full,td32,rsm
+Shared.Valore => 22
+Shared.Nome => 'plain'
+Fixed.Valore => 91
+Fixed.Nome => 'static 1'
+Item.FName => 'item'
+@stop OldObjectSample.dpr IN_OBJECT builds=full,td32,rsm
+Valore => 22
+Self.Nome => 'plain'
+Nome => 'plain'
+Doubled => 44
+Sum(3) => 25
+@stop OldObjectSample.dpr IN_CHILD builds=full,td32,rsm
+Extra => 32
+Self.Valore => 31
+! rsm: the .rsm does not record the ancestors of an object
+Nome => 'child'
+! rsm: the .rsm does not record the ancestors of an object
+@stop OldObjectSample.dpr IN_VIRTUAL builds=full,td32,rsm
+Number => 42
+Letters => 'virtual child'
+Self.Kind => 2
+! rsm: the .rsm does not record where the object keeps its VMT
+@stop OldObjectSample.dpr IN_ITEM builds=full,td32,rsm
+FPt.X => 7
+Self.FName => 'item'
+FName => 'item'
+FTag => 'own tag'
+Title => 'title item'
+Echo(3) => 8
+Self.ClassName => 'TGadget'
+Cells[1] => 15
+local Self => $* (TGadget)
+expand Self / FName => 'item'
+@stop OldObjectSample.dpr IN_ITEM builds=full,rsm condition="FPt.X = 7"
+stopped => yes
+@stop OldObjectSample.dpr IN_ITEM builds=full via=dap
+assign Self / FTag := 'changed' => 'changed'
+
+@sample EvalScopeSample
+@stop EvalScopeSample.dpr MAIN builds=full,td32,rsm
+GHiding.FTag => 3
+GHiding.Tag => 1003
+GHiding.FMark => 'own mark'
+GHiding.Mark => 'own mark'
+GHiding.Title => 'own title'
+GHiding.Describe() => 2
+TMarked(GHiding).FMark => 100
+TMarked(GHiding).Mark => 100
+GHiding.ComponentCount => 0
+Root.Table[1].Name => 'element-1'
+Root.Table.Slots[0].Name => 'element-0'
+Root.Table.Entries[1].Name => 'element-1'
+Root.Table.Count => 2
+Single[0].Name => 'single-0'
+Single.Items[0].Name => 'single-0'
+Single.GetItem(0).Name => 'single-0'
+Generic[0].Name => 'generic-0'
+Generic.Items[0].Name => 'generic-0'
+Generic.Count => 1
+EvalScopeUnitA.GShared => 11
+EvalScope.Dotted.GShared => 22
+EvalScope.Dotted.GOnlyInDotted + 1 => 2201
+EvalScopeUnitA.GOnlyInA => 'only A'
+GText + '!' => 'some text!'
+GText + GChar => 'some textc'
+GAnsi + GText => 'ansisome text'
+GText = 'some text' => True
+Length(GText) => 9
+GText[1] => 's'
+GCount + 1 => 42
+GCount - 1.5 => 39?5
+GCount div 2 => 20
+GReal * 2 => 3
+GReal > 1 => True
+-GCount => -41
+not GFlag => False
+GFlag and (GCount = 41) => True
+(GCount shl 1) or 1 => 83
+GLevel => lvMiddle
+Ord(GLevel) => 1
+GLevel > lvLow => True
+GNumbers[2] => 300
+! rsm: array types are not read from the .rsm
+GInteger^ => 100
+! rsm: the .rsm names the pointer type without its target
+PInteger(GInteger)^ => 100
+! full,rsm: the .rsm names the pointer type without its target
+! td32: the name is not in TD32
+GChars => 'some text'*
+GBytes^ => 115
+! rsm: the .rsm names the pointer type without its target
+SizeOf(GCount) => 4
+ReturnTwoWords(7).Low => 7
+ReturnTwoWords(7).High => 8
+ReturnThreeBytes(7).Third => 9
+ReturnTwoIntegers(7).Right => 8
+ReturnText(7) => 'text 7'
+ReturnNamed(7).Name => 'named 7'
+ReturnFourBytes(7)[2] => 9
+! rsm: array types are not read from the .rsm
+ReturnPointer(1)^ => 200
+! rsm: the .rsm names the pointer type without its target
+ReturnPointer(1) - GInteger => 4
+IntToStr(5) => '5'
+! rsm: the .rsm does not record what a routine returns
+GHiding + 1 => <refused>
+NoSuchName => <refused>
+EvalScopeUnitA.GOnlyInDotted => <refused>
+@stop EvalScopeSample.dpr IN_DESCENDANT builds=full,td32,rsm
+FTag => 3
+Self.FTag => 3
+FMark => 'own mark'
+Mark => 'own mark'
+Title => 'own title'
+Tag => 1003
+@stop EvalScopeSample.dpr IN_ANCESTOR builds=full,td32,rsm
+FMark => 100
+Self.FMark => 100
+Mark => 100
+Title => 'ancestor title'
+FNote => ''
+@stop EvalScopeUnitA.pas LOCAL_NAMED_LIKE_UNIT builds=full,td32,rsm
+EvalScope.Dotted.GShared => 22
+GShared => 11

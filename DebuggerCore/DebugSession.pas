@@ -5201,8 +5201,11 @@ begin
                         (Length(Members) > 0);
       var IsClassInst := FExpander.Readers.IsDeclaredObject(Val.TypeHint, Kind, Val.RawValue);
       if IsExpandableTKind(Kind) or HasMembers or IsClassInst then begin
+        // A reference that leads to no object (freed, never assigned) is still what
+        // the variable holds. Its own address is neither the value nor an object.
+        var IsDeadReference := (Kind = TK_CLASS) and not IsClassInst;
         var DisplayAddr: UInt64;
-        if IsClassInst then
+        if IsClassInst or IsDeadReference then
           DisplayAddr := Val.RawValue
         else
           DisplayAddr := Val.Address;
@@ -5228,7 +5231,7 @@ begin
           Display := Format('nil (%s)', [DisplayType])
         else
           Display := Format('$%x (%s)', [DisplayAddr, DisplayType]);
-        if (DisplayAddr >= 65536) and (HasMembers or IsClassInst) then
+        if (DisplayAddr >= 65536) and (HasMembers or IsClassInst) and not IsDeadReference then
           ExpHandle := FExpander.MakeClassExpansion(DisplayAddr, Val.TypeHint, Expr);
       end;
     end;

@@ -24,12 +24,8 @@ function ClassMember_FindRecordEnd(Data: PByte; DataSize: Int64;
 function ClassMember_ReadTypeIdVLE(Data: PByte; DataSize, At: Int64;
   out TypeId, BytesUsed: Integer): Boolean;
 
-// LSB-VLE field offset at At (same encoding as local-var RBP offsets):
-//   byte0 LSB = 0 -> 1 byte,  value = byte0 shr 1            (offset <= 127)
-//   byte0 LSB = 1 -> 2 bytes, value = (byte0|byte1 shl 8) shr 2
-// Field offsets are non-negative, so the SAR collapses to a logical shift.
-// The old single-byte `div 2` truncated any field past offset 127 (which
-// the compiler emits in the 2-byte form) to garbage.
+// The offset of a field, a variable-length number (Rsm_ReadVle): one byte up to
+// 127, two up to 16383, three beyond.
 function ClassMember_ReadOffsetVLE(Data: PByte; DataSize, At: Int64;
   out Offset, BytesUsed: Integer): Boolean;
 
@@ -41,6 +37,17 @@ function ClassMember_ReadOffsetVLE(Data: PByte; DataSize, At: Int64;
 /// <param name="Value">The number.</param>
 /// <returns>False when it is longer than five bytes or runs past the end.</returns>
 function Rsm_ReadVle(Data: PByte; DataSize: Int64; var At: Int64; out Value: UInt64): Boolean;
+
+/// <summary>Reads a variable-length number that has a sign, such as the offset of a
+/// local in its frame: <c>Rsm_ReadVle</c>, the highest of its bits being the
+/// sign.</summary>
+/// <param name="Data">The file.</param>
+/// <param name="DataSize">Its size.</param>
+/// <param name="At">Where the number starts.</param>
+/// <param name="Value">The number.</param>
+/// <param name="BytesUsed">Its length.</param>
+/// <returns>As <c>Rsm_ReadVle</c>.</returns>
+function Rsm_ReadSignedVle(Data: PByte; DataSize, At: Int64; out Value, BytesUsed: Integer): Boolean;
 
 // Decode one $2C/$2E/$31 record at Off. Returns False on shape mismatch.
 function ClassMember_TryDecode(Data: PByte; DataSize, Off: Int64;
@@ -103,6 +110,26 @@ begin
   Result := True;
 end;
 
+function Rsm_ReadSignedVle(Data: PByte; DataSize, At: Int64; out Value, BytesUsed: Integer): Boolean;
+const
+  VALUE_BITS_PER_BYTE = 7;
+begin
+  Value     := 0;
+  BytesUsed := 0;
+  var Start := At;
+  var Bits: UInt64;
+  if not Rsm_ReadVle(Data, DataSize, At, Bits) then
+    Exit(False);
+  BytesUsed := Integer(At - Start);
+  var Range := Int64(1) shl (VALUE_BITS_PER_BYTE * BytesUsed);
+  var Signed := Int64(Bits);
+  if Signed >= Range div 2 then
+    Signed := Signed - Range;
+  Result := (Signed >= Low(Integer)) and (Signed <= High(Integer));
+  if Result then
+    Value := Integer(Signed);
+end;
+
 function ClassMember_IsMemberTag(B: Byte): Boolean;
 begin
   Result := (B = $2C) or (B = $2E) or (B = $31);
@@ -161,18 +188,13 @@ end;
 function ClassMember_ReadOffsetVLE(Data: PByte; DataSize, At: Int64;
   out Offset, BytesUsed: Integer): Boolean;
 begin
-  Result := False;
-  if At >= DataSize then Exit;
-  var B := Data[At];
-  if (B and 1) = 0 then begin
-    Offset    := B shr 1;
-    BytesUsed := 1;
-  end else begin
-    if At + 1 >= DataSize then Exit;
-    Offset    := (B or (Integer(Data[At + 1]) shl 8)) shr 2;
-    BytesUsed := 2;
-  end;
-  Result := True;
+  var Start := At;
+  var Value: UInt64;
+  Result := Rsm_ReadVle(Data, DataSize, At, Value) and (Value <= High(Integer));
+  if not Result then
+    Exit;
+  Offset    := Integer(Value);
+  BytesUsed := Integer(At - Start);
 end;
 
 function ClassMember_TryDecode(Data: PByte; DataSize, Off: Int64;

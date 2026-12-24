@@ -1229,6 +1229,10 @@ begin
   end;
   Console('Loading RSM type info: ' + FRsmPath);
   FMainRsm.LoadFromFile(FRsmPath);
+  if not FMainRsm.Loaded then begin
+    Console('RSM not used: it is not in the format of Delphi 11 or later: ' + FRsmPath);
+    Exit;
+  end;
   AddMainProvider(FMainRsm, 'rsm');
   Console('RSM loaded');
 end;
@@ -1658,6 +1662,11 @@ begin
   end;
   var RsmObj := TRsmFile.Create;
   RsmObj.LoadFromFile(Module.RsmPath);
+  if not RsmObj.Loaded then begin
+    RsmObj.Free;
+    Log('DLL RSM not used, its format is not a known one: ' + Module.Name);
+    Exit;
+  end;
   Module.RsmIface := RsmObj as IInterface;
   AddModuleProvider(Module, RsmObj);
   Log('DLL RSM loaded: ' + Module.Name);

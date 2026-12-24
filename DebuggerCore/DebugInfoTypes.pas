@@ -53,6 +53,17 @@ type
     dpByReference
   );
 
+  /// <summary>Whether a parameter that is not the caller's variable was declared
+  /// <c>const</c>.</summary>
+  TDeclaredForm = (
+    /// <summary>No format says, or it is not such a parameter.</summary>
+    dfUnstated,
+    /// <summary><c>const</c>: the routine has no copy of its own.</summary>
+    dfConst,
+    /// <summary>By value.</summary>
+    dfValue
+  );
+
   TLocalSymbol = record
     Name:            string;
     RbpOffset:       Integer;    // signed offset from RBP; may be negative (locals) or positive (parameters)
@@ -86,6 +97,9 @@ type
     // describe the variable, not the pointer the record has, and SlotContent is
     // spPointer.
     DeclaredPassing: TDeclaredPassing;
+    // Whether it is a parameter declared `const` or one passed by value, the two
+    // forms a record's slot is ambiguous for. Stated by the .rsm.
+    DeclaredForm:    TDeclaredForm;
     Kind:            TLocalKind;
     TypeHint:        string;     // optional type name, empty if unknown
     UseDirectOffset: Boolean;    // True for TYPEREF_MARKER_MAIN ($46) locals: RbpOffset is the direct RBP slot, not RSM-encoded (no div-2/FrameSize)
@@ -680,8 +694,16 @@ type
   // Used to compute dynamic-array element stride when the array is a
   // local whose TD32 type is `^Element` (no RTTI dyn-array TypeInfo).
   ITypeSizeProvider = interface
-    ['{6E2D9A14-7C53-4B8E-9F21-3A5D0C8E1B47}']
+    ['{A1C7E0B3-52D4-4F6B-8E19-6B0F4D2C7A58}']
     function GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+    /// <summary>The values an integer type declared by the program can have: a subrange
+    /// (`TPercent = 0..100`) or a type of its own (`TMeters = type Integer`). The range is
+    /// what says how wide a variable of it is and whether it has a sign.</summary>
+    /// <param name="TypeName">The declared name.</param>
+    /// <param name="MinValue">The lowest value.</param>
+    /// <param name="MaxValue">The highest one.</param>
+    /// <returns>False when the type is not one the provider knows as an integer.</returns>
+    function TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
   end;
 
   /// <summary>A method of a type stored in place, a record or an old-style object.</summary>

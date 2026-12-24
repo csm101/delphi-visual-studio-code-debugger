@@ -22,7 +22,7 @@ Build a single tool:
 
 ```bat
 DevTools\build_one.bat StepPerf
-DevTools\build_one.bat StepPerf X:\Temp\privatebuild
+DevTools\build_one.bat StepPerf %TEMP%\privatebuild
 ```
 
 The optional second argument is the output directory (default
@@ -402,6 +402,27 @@ a leaf").
 DevTools\Win64\Debug\Td32ClassLeafProbe.exe DebuggerTests\TestTarget\Win64\Debug\OldObjectSample.exe TPlainObj TVirtualObj
 DevTools\Win64\Debug\Td32ClassLeafProbe.exe <pe-file> -census
 ```
+
+#### ExprDiffProbe
+Asks several versions of the debugger the same expressions at the same stops, and lists
+what an older one answered right and the last one refuses or answers differently. Run
+before a release (`docs/HOW_TO_CREATE_A_NEW_RELEASE.md`, section 2).
+
+```powershell
+DevTools\Win64\Debug\ExprDiffProbe.exe <workDir> [-cases F] [-jobs N] [-only TEXT] [-table F] <name>=<server.exe>[,<adapter.exe>] ...
+```
+
+The last version is the one under examination. The cases are in
+`DevTools\ExprDiff\*.cases`: the evaluation fixtures of the suite, both bitnesses, with
+TD32 and `.rsm`, with TD32 alone, with the `.rsm` alone and with a `.map` alone. They cover
+evaluation, the list of the locals, expansion, assignment and conditional breakpoints
+(the format is in the head of `ExprDiffProbe.dpr`). An answer is right or wrong by the value
+the case states, which is read from the SOURCE of the program and never taken from a
+version. A refusal that is meant has its reason on the line below the case.
+
+Every session runs its own copy of the program, in `<workDir>\ExprDiff`, which is emptied
+first. The fixtures must have been built (`DebuggerTests\build_and_run.bat`). Exit code 0
+nothing to look at, 1 something listed, 2 the sweep failed.
 
 #### Td32ProcNesting
 

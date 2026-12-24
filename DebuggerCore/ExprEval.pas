@@ -195,6 +195,7 @@ type
                 out Ordinal: Integer; out EnumTypeName: string): Boolean;
     function  LooksLikeSetLiteral: Boolean;
     function  ParseSetLiteral: TExprValue;
+    function  IsMember(Element: UInt64; const SetValue: TExprValue): TExprValue;
     function  IsKnownTypeName(const Name: string): Boolean;
     function  ApplyCast(const TypeName: string; const V: TExprValue): TExprValue;
     function  IsBuiltinIntrinsic(const Name: string): Boolean;
@@ -247,6 +248,12 @@ type
     function  TryBindInPlaceMethod(const Base: TExprValue; const DeclType, MethodName: string; ArgCount: Integer;
                 NonVirtual: Boolean; out FullName: string; out FuncVA: UInt64; out PassesSelf: Boolean;
                 out Refusal: string): Boolean;
+    // From the declared method to the one the object runs. False when the method is
+    // abstract and nothing names its implementation: FuncVA would only raise.
+    function  TryBindOverride(ObjAddr: UInt64; const DeclClass, MethodName: string; var FuncVA: UInt64): Boolean;
+    // A number as the parameter it is passed to stores it: `2.0` for a Currency
+    // is not the bits of a Double. Anything else comes back unchanged.
+    function  AsParameter(const Arg: TExprValue; const DeclaredType: string): TExprValue;
     // The routine that reads a property the debug information binds by hash.
     function  GetterNameOf(const Prop: TClassMember; const Members: TArray<TClassMember>): string;
     function  TryFindInPlaceProperty(const Base: TExprValue; const Name: string; out Prop: TInstanceMember): Boolean;
@@ -396,8 +403,12 @@ type
 implementation
 
 uses
+  System.Generics.Collections, System.StrUtils,
   DelphiValueReaders;   // WideFloatByteSize / ReadValueSlotRaw for the float
                         // types that do not fit the 8-byte value slot
+
+const
+  ABSTRACT_REFUSAL = '<%s: not called, it is abstract and its implementation has no symbol in the loaded debug information>';
 
 // The RTL finalizer family of a value a call returned through its hidden result
 // slot (IDebugTarget.RetainCallResult), or False when the engine does not
@@ -671,6 +682,19 @@ end;
 function TExprEvaluator.UntypedValue(const V: TExprValue): TExprValue;
 // The bytes are there and what they mean is not known. Only a cast or `@` can
 // use such a value; everything else would be computing with a guess.
+
+  // The address of an object says what is there and not what the variable is: an
+  // integer can hold one. The way to read it is offered, never taken.
+  function ObjectFoundThere(const Name: string): string;
+  begin
+    if (V.UntypedBytes = '') or (FRtti = nil) or not FRtti.IsClassInstance(V.RawValue) then
+      Exit('');
+    var ClassFound := FRtti.GetInstanceClassName(V.RawValue);
+    if ClassFound = '' then
+      Exit('');
+    Result := Format(', the address of a %s object: %0:s(%s) reads it as one', [ClassFound, Name]);
+  end;
+
 begin
   var Name := V.Origin;
   if Name = '' then
@@ -680,7 +704,7 @@ begin
   var Reason := 'its type is not in the loaded debug information';
   if FDebugInfo <> nil then
     Reason := FDebugInfo.WhyTypeIsUnknown;
-  Result := InvalidValue(Format('<%s: %s%s>', [Name, Reason, V.UntypedBytes]));
+  Result := InvalidValue(Format('<%s: %s%s%s>', [Name, Reason, V.UntypedBytes, ObjectFoundThere(Name)]));
 end;
 
 function TExprEvaluator.LocalToExpr(const L: TLocalValue): TExprValue;
@@ -1520,6 +1544,53 @@ begin
             (Length(GetterParams) > 0);
 end;
 
+function TExprEvaluator.TryBindOverride(ObjAddr: UInt64; const DeclClass, MethodName: string; var FuncVA: UInt64): Boolean;
+begin
+  var Implementations: TArray<UInt64>;
+  if not FRtti.IsAbstractMethod(ObjAddr, DeclClass, FuncVA, Implementations) then begin
+    FuncVA := FRtti.ResolveOverride(ObjAddr, DeclClass, FuncVA);
+    Exit(True);
+  end;
+  for var Level in FRtti.GetClassLevels(ObjAddr) do begin
+    if SameText(Level.Name, DeclClass) then
+      Break;
+    var Candidate: UInt64;
+    if FDebugger.TryResolveSymbolVA(Level.Name + '.' + MethodName, Candidate) and
+       TArray.Contains<UInt64>(Implementations, Candidate) then begin
+      FuncVA := Candidate;
+      Exit(True);
+    end;
+  end;
+  Result := False;
+end;
+
+function TExprEvaluator.AsParameter(const Arg: TExprValue; const DeclaredType: string): TExprValue;
+begin
+  Result := Arg;
+  if SameText(Arg.TypeHint, DeclaredType) and not Arg.IsIntLiteral then
+    Exit;
+  var IsNumber := Arg.IsIntLiteral or IsFloatHint(Arg.TypeHint) or
+    MatchText(Arg.TypeHint, ['Integer', 'Cardinal', 'Int64', 'UInt64', 'SmallInt', 'Word', 'ShortInt', 'Byte']);
+  if not IsNumber then
+    Exit;
+  Result.IsIntLiteral := False;
+  Result.TypeHint     := DeclaredType;
+  if SameText(DeclaredType, 'Single') then begin
+    var Narrow: Single := AsDouble(Arg);
+    Result.RawValue := PCardinal(@Narrow)^;
+  end
+  else if SameText(DeclaredType, 'Currency') then begin
+    var Scaled: Currency := AsDouble(Arg);
+    Result.RawValue := PUInt64(@Scaled)^;
+  end
+  else if MatchText(DeclaredType, ['Double', 'Extended', 'Real', 'TDateTime']) then begin
+    var Wide: Double := AsDouble(Arg);
+    Result.RawValue := PUInt64(@Wide)^;
+  end
+  else if not (MatchText(DeclaredType, ['Int64', 'UInt64']) and not IsFloatHint(Arg.TypeHint)) then
+    Result := Arg;
+end;
+
 function TExprEvaluator.GetterAddressByLinkName(const Prop: TClassMember): UInt64;
 begin
   Result := 0;
@@ -1659,14 +1730,7 @@ end;
 
 // Accesses an element of a Delphi VarArray Variant.
 // Indices must match the array's DimCount exactly.
-// TVarArray layout (Win64, default alignment -- NOT packed):
-//   +0  DimCount    Word
-//   +2  Flags       Word
-//   +4  ElementSize Integer
-//   +8  LockCount   Integer
-//   +12 padding (4 bytes -- Pointer needs 8-byte alignment)
-//   +16 Data        Pointer
-//   +24 Bounds[0..DimCount-1]: each TVarArrayBound = 2 x Integer (8 bytes)
+// The TVarArray layout is in TTargetLayout; each TVarArrayBound is 2 x Integer.
 function TExprEvaluator.IsStaticArrayHint(const H: string): Boolean;
 begin
   // `array[` => static array (with bounds). `array of` => dynamic (handled
@@ -1807,7 +1871,8 @@ begin
   var BaseElemType := VTypeWord and $0FFF;
 
   // TVarData.Data (offset +8) holds the PVarArray pointer
-  if not ReadU64(Base.Address + 8, DataField) then
+  DataField := 0;
+  if not FDebugger.ReadProcessMemoryAt(Base.Address + 8, @DataField, FDebugger.TargetLayout.PointerSize) then
     Exit(InvalidValue('<cannot read VarArray pointer>'));
   VarArrPtr := DataField;
   if VarArrPtr = 0 then
@@ -1827,7 +1892,9 @@ begin
   if ElemSize <= 0 then
     Exit(InvalidValue('<VarArray: invalid ElementSize>'));
 
-  if not ReadU64(VarArrPtr + 16, DataPtr) then
+  DataPtr := 0;
+  if not FDebugger.ReadProcessMemoryAt(VarArrPtr + UInt64(FDebugger.TargetLayout.VarArrayDataOffset), @DataPtr,
+           FDebugger.TargetLayout.PointerSize) then
     Exit(InvalidValue('<cannot read VarArray Data>'));
   if DataPtr = 0 then
     Exit(InvalidValue('<VarArray data is nil (locked?)>'));
@@ -1841,7 +1908,7 @@ begin
   //
   // Concretely, for Mat declared [1..3, 1..4], `Mat[i,j]` is stored at:
   //   linear = (i - LB_i)  +  (j - LB_j) * EC_i
-  BoundsBase := VarArrPtr + 24;
+  BoundsBase := VarArrPtr + UInt64(FDebugger.TargetLayout.VarArrayBoundsOffset);
   LinearOff  := 0;
   var Stride: Int64 := 1;
   for var I := 0 to DimCount - 1 do begin
@@ -2363,7 +2430,8 @@ begin
     Exit(InvalidValue(Format('<%s: not called, it is a method and there is no object to call it on>', [MethodName])));
   // A virtual or dynamic method runs its override, as the call in the source does.
   if (not IsFreeProc) and (not IsInPlace) and (not ForceClassMethod) and (not NonVirtual) then
-    FuncVA := FRtti.ResolveOverride(Base.RawValue, ClassName, FuncVA);
+    if not TryBindOverride(Base.RawValue, ClassName, FullName.Substring(FullName.LastIndexOf('.') + 1), FuncVA) then
+      Exit(InvalidValue(Format(ABSTRACT_REFUSAL, [FullName])));
 
   // A bare name that is actually a DATA global (a unit `var`, e.g. SampleApp's
   // cross-binary `Globals` in libSharedFormsD29.bpl) must be READ, not invoked.
@@ -2596,9 +2664,18 @@ begin
   // architectures need different things from it: x64 uses it only to choose the
   // register file, x86 to decide whether the argument competes for a register
   // slot at all and how many stack bytes it occupies.
+  var Declaration: TArray<TMethodParam>;
+  var DeclaresSelf: Boolean;
+  if (Args = nil) or IsFreeProc or
+     not FDebugInfo.TryGetMethodParams(ClassName, MethodName, Declaration, DeclaresSelf) or
+     (Length(Declaration) <> Length(Args)) then
+    Declaration := nil;
   for var I := 0 to High(Args) do begin
-    Vals  := Vals  + [Args[I].RawValue];
-    Kinds := Kinds + [SyntheticArgKindOf(Args[I])];
+    var Arg := Args[I];
+    if Declaration <> nil then
+      Arg := AsParameter(Arg, Declaration[I].TypeName);
+    Vals  := Vals  + [Arg.RawValue];
+    Kinds := Kinds + [SyntheticArgKindOf(Arg)];
   end;
 
   if (Slot <> 0) and SlotGoesLast then begin
@@ -3058,8 +3135,8 @@ type
     end
     else if not FDebugger.TryResolveSymbolVA(ClassName + '.' + MethodMember.Name, FuncVA) then
       Exit(InvalidValue(Format('<getter %s.%s not in MAP>', [ClassName, MethodMember.Name])))
-    else if IsInstance(Base) then
-      FuncVA := FRtti.ResolveOverride(ObjAddr, ClassName, FuncVA);
+    else if IsInstance(Base) and not TryBindOverride(ObjAddr, ClassName, MethodMember.Name, FuncVA) then
+      Exit(InvalidValue(Format(ABSTRACT_REFUSAL, [ClassName + '.' + MethodMember.Name])));
     P.GetValue := FuncVA;
     Result := InvokeGetter(FuncVA, ObjAddr, P);
   end;
@@ -3680,6 +3757,8 @@ begin
         // The result's TypeHint is the inner type (strip leading `^`).
         // For `^Primitive`, the inner type drives the read size below.
         Inc(FPos);
+        if not Result.IsValid then
+          Exit;
         Result := WithPointeeSpelledOut(Result);
         var Pointed: TExprValue;
         if TryFollowPointer(Result, Pointed) then begin
@@ -3756,7 +3835,9 @@ begin
   Result := SameText(H, 'Double') or SameText(H, 'Single') or
             SameText(H, 'Extended') or SameText(H, 'TDateTime') or
             SameText(H, 'TDate') or SameText(H, 'TTime') or
-            SameText(H, 'Real') or SameText(H, 'Currency');
+            SameText(H, 'Real') or SameText(H, 'Currency') or
+            // Read as Double by ReadValueSlotRaw.
+            SameText(H, 'Real48') or SameText(H, 'Extended80');
 end;
 
 // Local var reads always return 8 raw bytes from the RBP slot. For sub-8
@@ -3799,6 +3880,8 @@ begin
         Result := Int64(V and $FFFFFFFF);
       Exit;
     end;
+    if (FDebugInfo <> nil) and FDebugInfo.TryIntegerOfRange(T, V, Result) then
+      Exit;
     Result := Int64(V);
   end;
 end;
@@ -3900,6 +3983,33 @@ begin
   end;
 end;
 
+// Whether the bit of the element is set, in the target when the set is a variable:
+// one wider than a register has its value in memory alone, whole.
+function TExprEvaluator.IsMember(Element: UInt64; const SetValue: TExprValue): TExprValue;
+const
+  LAST_ORDINAL = 255;
+begin
+  if Element > LAST_ORDINAL then
+    Exit(MakeBool(False));
+  var TypeSize := SetValue.Size;
+  if FDebugInfo <> nil then begin
+    var Declared: Integer;
+    if FDebugInfo.GetTypeSize(SetValue.TypeHint, Declared) then
+      TypeSize := Declared;
+  end;
+  if (SetValue.Address <> 0) and (TypeSize > FDebugger.TargetLayout.PointerSize) then begin
+    if Element >= UInt64(TypeSize) * 8 then
+      Exit(MakeBool(False));
+    var Bits: Byte;
+    if not FDebugger.ReadProcessMemoryAt(SetValue.Address + Element div 8, @Bits, 1) then
+      Exit(InvalidValue('<the set cannot be read>'));
+    Exit(MakeBool(Bits shr (Element mod 8) and 1 = 1));
+  end;
+  if Element >= 64 then
+    Exit(InvalidValue('<set element ordinal too large for 64-bit mask>'));
+  Result := MakeBool((SetValue.RawValue shr Element) and 1 = 1);
+end;
+
 // Builds a Pascal set bitmask. Each element resolves through
 // TryResolveEnumLiteral; bit `ordinal` of the byte mask is set. All
 // elements should belong to the same enum type (Pascal source rule);
@@ -3974,6 +4084,9 @@ begin
   // Module-local enum or set type known to the RSM.
   if (FDebugInfo <> nil) and FDebugInfo.LookupEnumInfo(Name, EnumInfo) then
     Exit(True);
+  var MinValue, MaxValue: Int64;
+  if (FDebugInfo <> nil) and (FDebugInfo.TryIntegerRange(Name, MinValue, MaxValue) or (FDebugInfo.LookupTypeKind(Name) = TK_POINTER)) then
+    Exit(True);
   // Module-local class type -- recognised by presence of $2C/$2E/$31
   // member records under that name in the RSM class-member table.
   if (FDebugInfo <> nil) and FDebugInfo.GetClassMembers(Name, Members) then
@@ -4040,8 +4153,9 @@ begin
   end else if not IsFloatHint(TypeName) and IsFloatHint(V.TypeHint) then
     Result.RawValue := UInt64(Trunc(AsDouble(V)))
   else
-    // Same numeric class or pointer -- keep raw bits, mask to target width.
-    Result.RawValue := UInt64(MaskByType(V.RawValue, TypeName));
+    // Same numeric class or pointer: the operand at its own width, else the
+    // variables beside a Byte or an enumeration came along, then the target's.
+    Result.RawValue := UInt64(MaskByType(UInt64(MaskByType(V.RawValue, V.TypeHint)), TypeName));
 end;
 
 function TExprEvaluator.IsBuiltinIntrinsic(const Name: string): Boolean;
@@ -4847,9 +4961,7 @@ begin
   if MatchKeyword('in') then begin
     Rhs := ParseAdd;
     if not Rhs.IsValid then Exit(Rhs);
-    if Lhs.RawValue >= 64 then
-      Exit(InvalidValue('<set element ordinal too large for 64-bit mask>'));
-    Exit(MakeBool(((Rhs.RawValue shr Lhs.RawValue) and 1) = 1));
+    Exit(IsMember(Lhs.RawValue, Rhs));
   end;
   if not TryReadCompareOp(Op) then Exit(Lhs);
   Rhs := ParseAdd;

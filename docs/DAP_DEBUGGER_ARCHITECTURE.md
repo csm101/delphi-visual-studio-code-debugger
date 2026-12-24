@@ -7605,6 +7605,24 @@ object pointer, and the class found at that address was named. Only a variable
 declared as a class or as an untyped pointer is looked at that way now. A cast
 (`TFoo(X)`) and `@X` still work on such a name, since they supply what is missing.
 
+The declared type comes from TD32 or from the `.rsm`, and it serves a variable that
+is nil as well. A `.rsm` names the types a unit declares in the id sequence of its
+imports (`RSM_RECORD_TYPES.md`). It does not say what a pointer points to, what an
+array holds or what an unnamed type is: a variable of those is refused.
+
+**The object at that address is not the answer.** When a variable has no type and
+what it holds is the address of a live instance, the class found there is named in
+the reason, with the cast that reads it: `TThing(GThing) reads it as one`
+(`TExprEvaluator`, `ObjectFoundThere`). It is not used as the type. An integer, a
+`Pointer` or a slot nobody wrote can hold the address of an object and pass every
+check an object variable passes, so the value would be right most of the time and
+invented the rest, with nothing to tell the two apart. Whoever reads the reason
+knows the program; the debugger does not.
+
+**A reference that leads to no object**, freed or never assigned, is shown as what it
+holds, `$1234 (TWidget)`, and has no fields. An evaluation used to show the address of
+the variable in that form, and offered the bytes there as the object's fields.
+
 A class symbol is not a routine. The MAP names the VMT and the start of the class
 data, both in the code section, so `TFoo(X)` with a class the debug information
 does not describe used to CALL those bytes. A cast to the object's own class or an
@@ -7640,12 +7658,42 @@ last row is paid by programs with a `.rsm` alone: there a procedure cannot be to
 from a function whose `Result` has no record, so a call with arguments to either
 (`IntToStr(5)` included) is refused. With TD32 both are known.
 
+**An abstract getter.** `TStrings.Get`, which `Strings` names, is abstract: its symbol
+is a jump to `System.@AbstractError`, and the VMT slot of the declaring class holds
+that routine directly, the same for every abstract method, so the slot does not say
+which method it is. `IsAbstractMethod` recognises the jump and gives what the
+object's own VMT has in those slots; the one with the getter's name is called
+(`TryBindOverride`). When there is not exactly one, the call is refused, never made:
+it would raise `EAbstractError` in the program.
+
+**A number becomes what the parameter is.** An argument of a method is converted to
+the declared type (`AsParameter`): a literal `2.0` for a `Currency` is 20000, one for
+a `Single` has four bytes. It was passed as the `Double` or `Integer` the expression
+had.
+
 The labelled text is `TExprValue.NoValue`: it is shown, and any operator, cast or
 member applied to it is refused.
 
 A record, a set or a static array of 1, 2 or 4 bytes (and 8 on x64) comes back in
 the register (`FitsAResultRegister`); its bytes are written to the scratch buffer
 so that its fields read like those of any other.
+
+### Classes compiled with an older TObject
+
+`TObject` had no `Equals`, `GetHashCode` and `ToString` in Delphi 2007. The slots below
+the VMT address are three pointers closer to it (`VmtShortHeaderShift`, 12 bytes, x86
+only), and there is no table of extended fields after the published ones. Which
+header a class has is read from the class: its VMT self pointer is in one place or
+the other (`TDelphiRtti.HasShortHeader`), and with neither it is no VMT. The version of
+the compiler is not looked at. Before, no object of such a program passed the check
+of a live instance and class variables were refused. `string`, `TCaption` and the other
+aliases of it are ANSI there, which their RTTI says (`tkLString`).
+
+### Variant arrays
+
+The header (`TVarArray`) contains a pointer, so its data pointer and bounds are at 16
+and 24 on x64, 12 and 16 on x86 (`TTargetLayout.VarArrayDataOffset`,
+`VarArrayBoundsOffset`).
 
 ## setVariable
 

@@ -99,9 +99,14 @@ ends at the first byte that is not a valid local-var record start.
 | 2+LEN+1     | u1    | Reserved     | `0x00` — rejected if non-zero          |
 | 2+LEN+2     | u1    | FormatFlag   | `0x00` for classic                     |
 | 2+LEN+3     | u1    | TypeId       | Index encoding (= 2 × position in user type table) |
-| 2+LEN+4     | i1    | RbpOffset    | Signed byte; address = `(RbpOffset div 2) + FrameSize` from RBP |
+| 2+LEN+4     | VLE   | RbpOffset    | Signed; address = `(RbpOffset div 2) + FrameSize` from RBP |
 
-Total: `2 + LEN + 5` bytes.
+Total: `2 + LEN + 5` bytes when every number takes one.
+
+`TypeMarker`, `TypeId` and `RbpOffset` are variable-length numbers, of any length.
+The offset has a sign, the highest bit of its bytes (`Rsm_ReadSignedVle`). Three
+bytes are needed in a routine with a buffer of a few kilobytes: read as one or two,
+the locals beyond it were at another address (`GlobalTypesSample`, `IN_LARGE_FRAME`).
 
 ## Local variable, inline format (tag 0x20)
 
@@ -115,7 +120,7 @@ Total: `2 + LEN + 5` bytes.
 | 2+LEN+2     | u1    | FormatFlag   | `0x01` for inline                      |
 | 2+LEN+3     | u1    | ?            | Unknown byte; parser ignores it        |
 | 2+LEN+4     | u1    | TypeId       | Same encoding as classic               |
-| 2+LEN+5     | i1    | RbpOffset    | Signed byte                            |
+| 2+LEN+5     | VLE   | RbpOffset    | Signed, as in the classic format       |
 
 Total: `2 + LEN + 6` bytes.
 
@@ -304,7 +309,7 @@ back to their class.
 | 2+LEN+1    | u1   | Visibility    | `$00` private / `$02` public / `$0A` published |
 | 2+LEN+2    | u1   | Reserved      | `$00`                                       |
 | 2+LEN+3    | 1–2  | TypeId        | VLE-encoded: LSB=0 → 1-byte typeId; LSB=1 → 2-byte typeId LE. Low byte alone is **not** sufficient. |
-| 2+LEN+3+T  | u1   | OffsetByte    | `actualOffset × 2`; halve to recover offset (`T` = typeId byte width, 1 or 2) |
+| 2+LEN+3+T  | VLE  | OffsetByte    | The offset; one byte (`actualOffset × 2`) up to 127, two up to 16383, then three. What follows moves (`T` = typeId byte width) |
 | 2+LEN+4+T  | 2    | Marker        | `9C 09` for fields with a 1-byte TypeId, `9C 01` for fields with a 2-byte TypeId |
 | 2+LEN+6+T  | u2   | FieldHash16   | Per-record hash (LE); referenced by `$31`   |
 | 2+LEN+8+T  | ...  | Opaque tail   | Several bytes ending in `08 <classHash> FF` |
@@ -343,6 +348,15 @@ The records are copies of the RTTI behind a prefix of one pointer:
 `TTypeKind` (u1), the name (length and text) and the type data. That of a record
 or an old-style `object` (kinds 14 and 22) starts with its size (i4). A dcc32 file
 was read with the dcc64 prefix, which left every kind at 0.
+
+The type data of an ordinal (kinds 1, 2, 3, 9) is `OrdType(1) MinValue(i4) MaxValue(i4)`.
+It is where the width and the sign of a declared integer come from (`TPercent =
+0..100` is one byte, `TMeters = type Integer` four): `TryIntegerRange`. The bounds
+of an unsigned 32-bit type are stored as signed ones. A set names its base type;
+the reader takes an enumeration of a matching name.
+
+Not every type has the record: an enumeration with explicit values, a pointer and
+an array have none, and so no kind.
 
 ## Class constructor record (tag 0x2F)
 

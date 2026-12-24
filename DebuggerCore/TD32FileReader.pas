@@ -153,6 +153,7 @@ type
                         // type id. Resolves to parmCount for free-function arity.
                         // 0 when the record was too short to carry it.
     NameIdx:  Cardinal; // The mangled name, for how it states each parameter.
+    LinkerName: PByte;  // Length and name; nil when the record has none.
   end;
 
   // What an LF_PROCEDURE / LF_MFUNCTION record says about a routine.
@@ -512,6 +513,7 @@ type
     function  FinalizationOf(TypeId: Cardinal; Depth: Integer = 0): TFinalization;
     function  ResultPassingOf(TypeId: Cardinal): TResultPassing;
     function  ResultPassingOfLocal(Rva: UInt64; ResultTypeId: Cardinal): TResultPassing;
+    function  MangledNameOf(const Proc: TTD32ProcRange): string;
     procedure StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
     // The shape and size the passing rule asks for, through type aliases.
     function  PassedShapeOf(TypeId: Cardinal; out Size: Cardinal): TPassedShape;
@@ -582,6 +584,7 @@ type
     // name path handles them without loss (and drives float-in-XMM correctly).
     function  TypeKindById(TypeId: Cardinal; Depth: Integer = 0): Byte;
     function  TypeSizeById(TypeId: Cardinal): Integer;
+    function  TryRangeOf(const Rec: TTD32TypeRecord; out MinValue, MaxValue: Int64): Boolean;
     // True for the array descriptor a DYNAMIC array's pointer leads to.
     function  IsDynArrayDescriptor(const Rec: TTD32TypeRecord): Boolean;
     procedure HandleBpRel32(Payload: PByte; PayloadEnd: PByte;
@@ -721,6 +724,7 @@ type
     function    PointeeKindById(TypeId: Cardinal): Byte;
     // ITypeSizeProvider
     function    GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+    function    TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
     // IClassHierarchyProvider
     function    GetParentClassName(const ClassName: string; out Parent: string): Boolean;
     // Diagnostic: human-readable kind/size/base chain for a type id.
@@ -934,6 +938,57 @@ begin
 end;
 
 { ------------------------- TTD32FileReader ------------------------- }
+
+function ReadNumericLeaf(Payload: PByte; Len: Integer; var At: Integer; out Value: Int64): Boolean;
+// Variable numeric leaf: bare WORD when value < $8000, otherwise
+// tag prefix indicating the storage width.
+begin
+  Result := False;
+  if At + 2 > Len then Exit;
+  var W := PWord(Payload + At)^;
+  if W < $8000 then begin
+    Value := W;
+    Inc(At, 2);
+    Exit(True);
+  end;
+  // Tagged numeric leaf. dcc32 and dcc64 write a negative value as $8003 and
+  // four bytes, and one of 32768..65535 as $8002 and two.
+  case W of
+    $8000: begin // LF_CHAR (signed 8-bit)
+      if At + 3 > Len then Exit;
+      Value := ShortInt(Payload[At + 2]);
+      Inc(At, 3);
+    end;
+    $8001: begin // LF_SHORT
+      if At + 4 > Len then Exit;
+      Value := SmallInt(PWord(Payload + At + 2)^);
+      Inc(At, 4);
+    end;
+    $8002: begin // LF_USHORT
+      if At + 4 > Len then Exit;
+      Value := PWord(Payload + At + 2)^;
+      Inc(At, 4);
+    end;
+    $8003: begin // LF_LONG
+      if At + 6 > Len then Exit;
+      Value := Integer(PCardinal(Payload + At + 2)^);
+      Inc(At, 6);
+    end;
+    $8004: begin // LF_ULONG
+      if At + 6 > Len then Exit;
+      Value := PCardinal(Payload + At + 2)^;
+      Inc(At, 6);
+    end;
+    $8009, $800A: begin // LF_QUADWORD, LF_UQUADWORD
+      if At + 10 > Len then Exit;
+      Value := PInt64(Payload + At + 2)^;
+      Inc(At, 10);
+    end;
+  else
+    Exit; // unsupported numeric leaf
+  end;
+  Result := True;
+end;
 
 constructor TTD32FileReader.Create;
 begin
@@ -2365,6 +2420,8 @@ end;
 procedure TTD32FileReader.HandleProcRecord(Payload: PByte; PayloadEnd: PByte;
   IsGlobal: Boolean; out NewProcName: string; out NewProcRva: UInt64;
   OwningModIndex: Integer);
+const
+  LINKER_NAME_OFFSET = 44;
 begin
   NewProcName := '';
   NewProcRva  := 0;
@@ -2394,11 +2451,14 @@ begin
   end else
     Friendly := Mangled;
   if Friendly = '' then Exit;
-  var R: TTD32ProcRange;
+  var R := Default(TTD32ProcRange);
   R.StartRva := Rva;
   R.EndRva   := Rva + ProcLen;
   R.Name     := Friendly;
   R.NameIdx  := NameIdx;
+  if (PayloadEnd - Payload > LINKER_NAME_OFFSET) and
+     (LINKER_NAME_OFFSET + 1 + Payload[LINKER_NAME_OFFSET] <= PayloadEnd - Payload) then
+    R.LinkerName := Payload + LINKER_NAME_OFFSET;
   // GPROC32/LPROC32 proctype (LF_PROCEDURE type id) sits at +32: Seg(+28,u16),
   // then 2 pad bytes, then the u32 typind, then NameIdx(+36). Kept for
   // free-function arity. (Verified empirically: the u32 at +30 reads 2 bytes low.)
@@ -2577,7 +2637,13 @@ begin
   G.RVA      := Rva;
   G.TypeId   := Integer(TypeIdx);
   G.TypeHint := GetTypeName(TypeIdx);
-  NoteUnitGlobal(Mangled, G);
+  // An older compiler writes the bare name: the unit is the module's.
+  var ModuleUnit: string;
+  if (LinkNamePath(Mangled) = '') and (OwningModIndex >= 0) and (Mangled = Friendly) and
+     FModIndexUnit.TryGetValue(Word(OwningModIndex), ModuleUnit) and (ModuleUnit <> '') then
+    NoteUnitGlobal('@' + ModuleUnit + '@' + Mangled, G)
+  else
+    NoteUnitGlobal(Mangled, G);
   var Key := AnsiLowerCase(Friendly);
 
   // Unit-scoped attribution (from ALIGN_SYMBOLS, which carry a ModIndex). Must
@@ -3809,6 +3875,19 @@ begin
   Result := SlotContentX64(Symbol);
 end;
 
+function TTD32FileReader.MangledNameOf(const Proc: TTD32ProcRange): string;
+// A global routine of dcc32 has its bare name in the names table and the mangled
+// one, which states the parameters, in the record itself.
+begin
+  Result := ResolveNameByIndex(Proc.NameIdx);
+  if FPe32Plus or (Proc.LinkerName = nil) or (Result = '') then
+    Exit;
+  var LinkerName: AnsiString;
+  SetString(LinkerName, PAnsiChar(Proc.LinkerName + 1), Proc.LinkerName^);
+  if string(LinkerName).StartsWith(Result + '$') then
+    Result := string(LinkerName);
+end;
+
 procedure TTD32FileReader.StateSlotContents(ProcRva: UInt64; var Locals: TArray<TLocalSymbol>);
 const
   BOOLEAN_TYPE        = $0030;
@@ -4023,7 +4102,7 @@ begin
   var HasSignature := TryGetSignature(ProcIdx, Signature);
   if HasSignature then begin
     ReadDeclaredTypes;
-    var Name := ResolveNameByIndex(FProcs[ProcIdx].NameIdx);
+    var Name := MangledNameOf(FProcs[ProcIdx]);
     if FPe32Plus then
       Mangled := MangledParametersX64(Name)
     else
@@ -4686,55 +4765,6 @@ var
   Pos: Integer;
   M:   TTD32TypeMember;
 
-  function ReadNumericLeaf(var At: Integer; out Value: Int64): Boolean;
-  // Variable numeric leaf: bare WORD when value < $8000, otherwise
-  // tag prefix indicating the storage width.
-  begin
-    Result := False;
-    if At + 2 > Len then Exit;
-    var W := PWord(Payload + At)^;
-    if W < $8000 then begin
-      Value := W;
-      Inc(At, 2);
-      Exit(True);
-    end;
-    // Tagged numeric leaf
-    case W of
-      $8001: begin // LF_CHAR (signed 8-bit)
-        if At + 3 > Len then Exit;
-        Value := ShortInt(Payload[At + 2]);
-        Inc(At, 3);
-      end;
-      $8002: begin // LF_SHORT
-        if At + 4 > Len then Exit;
-        Value := SmallInt(PWord(Payload + At + 2)^);
-        Inc(At, 4);
-      end;
-      $8003: begin // LF_USHORT
-        if At + 4 > Len then Exit;
-        Value := PWord(Payload + At + 2)^;
-        Inc(At, 4);
-      end;
-      $8004: begin // LF_LONG
-        if At + 6 > Len then Exit;
-        Value := Integer(PCardinal(Payload + At + 2)^);
-        Inc(At, 6);
-      end;
-      $8005: begin // LF_ULONG
-        if At + 6 > Len then Exit;
-        Value := PCardinal(Payload + At + 2)^;
-        Inc(At, 6);
-      end;
-      $800A: begin // LF_QUADWORD
-        if At + 10 > Len then Exit;
-        Value := Int64(PUInt64(Payload + At + 2)^);
-        Inc(At, 10);
-      end;
-    else
-      Exit; // unsupported numeric leaf
-    end;
-    Result := True;
-  end;
 
   procedure SkipPadding;
   begin
@@ -4774,7 +4804,7 @@ begin
         M.Name := DecodeFriendlyTypeName(ResolveNameByIndex(NameIdxLocal));
         var CursorAfterPrefix := Pos + 16;
         var OffsetValue: Int64;
-        if not ReadNumericLeaf(CursorAfterPrefix, OffsetValue) then
+        if not ReadNumericLeaf(Payload, Len, CursorAfterPrefix, OffsetValue) then
           Break;
         M.Offset := Cardinal(OffsetValue);
         // Walk modifier / property chains so the surfaced TypeName is
@@ -4887,7 +4917,7 @@ begin
         M.Name := DecodeFriendlyTypeName(ResolveNameByIndex(NameIdxLocal));
         var Cursor := Pos + 12;
         var EnumValue: Int64;
-        if not ReadNumericLeaf(Cursor, EnumValue) then Break;
+        if not ReadNumericLeaf(Payload, Len, Cursor, EnumValue) then Break;
         M.Offset := Cardinal(EnumValue);
         Owner.Members := Owner.Members + [M];
         Pos := Cursor;
@@ -5217,6 +5247,7 @@ function PrimitiveTypeName(TypeId: Cardinal): string;
 begin
   case TypeId of
     $0004: Result := 'Currency';
+    $0010: Result := 'ShortInt';
     $0020: Result := 'Byte';
     $0030: Result := 'Boolean';
     $0040: Result := 'Single';
@@ -5325,6 +5356,9 @@ begin
 end;
 
 function TTD32FileReader.GetTypeName(TypeId: Cardinal): string;
+const
+  NO_TYPE_ID = 0;
+  VOID_ID    = 3;
 var
   Idx, TgtIdx: Integer;
 begin
@@ -5361,6 +5395,9 @@ begin
   // of the raw `@[rbp+N]` placeholder.
   if (Result = '') and (FTypes[Idx].Kind = tkMethodPtr) then
     Exit('procedure of object');
+  var MinValue, MaxValue: Int64;
+  if (Result = '') and TryRangeOf(FTypes[Idx], MinValue, MaxValue) then
+    Exit(Format('%d..%d', [MinValue, MaxValue]));
   // Unnamed set -- compose `set of <Element>` from the base type.
   if (Result = '') and (FTypes[Idx].Kind = tkSet) then begin
     var Elem := GetTypeName(FTypes[Idx].BaseTypeId);
@@ -5421,6 +5458,8 @@ begin
     // without a leading `^`. Pointers to records / primitives keep the
     // `^TName` shape per the Delphi syntax for pointer types.
     var Target := GetTypeName(FTypes[Idx].BaseTypeId);
+    if (Target = '') and (FTypes[Idx].BaseTypeId in [NO_TYPE_ID, VOID_ID]) then
+      Exit('Pointer');
     if Target <> '' then begin
       var IsClassRef := False;
       if FTypeIdToRecord.TryGetValue(FTypes[Idx].BaseTypeId, TgtIdx)
@@ -5491,6 +5530,38 @@ begin
   Payload := FTypes[Idx].PayloadPtr;
   Len     := FTypes[Idx].PayloadLen;
   Result  := (Payload <> nil) and (Len > 0);
+end;
+
+function TTD32FileReader.TryRangeOf(const Rec: TTD32TypeRecord; out MinValue, MaxValue: Int64): Boolean;
+// $0031: base(u32) | name(u32) | low | high | size(u16), the bounds as numeric
+// leaves. A subrange of an enumeration or of a character is not an integer.
+const
+  LF_DELPHI_SUBRANGE = $0031;
+  FIRST_BOUND        = 8;
+  FIRST_INTEGER_ID   = $0072;   // SmallInt .. UInt64
+  LAST_INTEGER_ID    = $0077;
+  BYTE_ID            = $0020;
+  SHORTINT_ID        = $0010;
+begin
+  MinValue := 0;
+  MaxValue := 0;
+  if (Rec.LeafCode <> LF_DELPHI_SUBRANGE) or (Rec.PayloadPtr = nil) then
+    Exit(False);
+  if not (Rec.BaseTypeId in [SHORTINT_ID, BYTE_ID, FIRST_INTEGER_ID..LAST_INTEGER_ID]) then
+    Exit(False);
+  var At := FIRST_BOUND;
+  Result := ReadNumericLeaf(Rec.PayloadPtr, Rec.PayloadLen, At, MinValue) and
+    ReadNumericLeaf(Rec.PayloadPtr, Rec.PayloadLen, At, MaxValue) and (MinValue <= MaxValue);
+end;
+
+function TTD32FileReader.TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
+begin
+  MinValue := 0;
+  MaxValue := 0;
+  var Idx: Integer;
+  if not FNameToTypeIdx.TryGetValue(AnsiLowerCase(TypeName), Idx) or (Idx < 0) or (Idx >= Length(FTypes)) then
+    Exit(False);
+  Result := TryRangeOf(FTypes[Idx], MinValue, MaxValue);
 end;
 
 function TTD32FileReader.GetTypeSize(const TypeName: string;

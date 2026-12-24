@@ -964,6 +964,12 @@ begin
   var BaseType := VType and varTypeMask;
   var ByRef    := (VType and varByRef) <> 0;
 
+  // Of a pointer only the target's width is the variant's own.
+  if (Debugger.TargetLayout.PointerSize = 4) and
+     (ByRef or ((VType and varArray) <> 0) or
+      (BaseType in [varOleStr, varDispatch, varUnknown]) or (BaseType = varString) or (BaseType = varUString)) then
+    Data := Data and $FFFFFFFF;
+
   // VarArray: Data field is a PVarArray pointer; display shape and element type.
   if ((VType and varArray) <> 0) and not ByRef then begin
     var VarArrPtr := Data;
@@ -975,10 +981,9 @@ begin
     var DimCount := Integer(DimWord);
     if (DimCount < 1) or (DimCount > 16) then
       Exit(Format('<VarArray: invalid DimCount=%d>', [DimCount]));
-    // Win64 TVarArray: +0 DimCount(W) +2 Flags(W) +4 ElementSize(I) +8 LockCount(I)
-    //   +12 pad +16 Data(P) +24 Bounds[]: each 2 x Integer (ElementCount, LowBound)
+    // Bounds[]: each 2 x Integer (ElementCount, LowBound).
     // Bounds stored in REVERSE user-declaration order.
-    var BoundsBase := VarArrPtr + 24;
+    var BoundsBase := VarArrPtr + UInt64(Debugger.TargetLayout.VarArrayBoundsOffset);
     var TotalElems: Int64 := 1;
     var Parts: TArray<string>;
     SetLength(Parts, DimCount);
@@ -1153,6 +1158,8 @@ begin
   // varArray bit: the 8-byte payload at +8 is a pointer to a TVarArray header.
   if (VType and varArray) <> 0 then begin
     var VarArrPtr := PUInt64(@Buf[8])^;
+    if Debugger.TargetLayout.PointerSize = 4 then
+      VarArrPtr := VarArrPtr and $FFFFFFFF;
     if VarArrPtr = 0 then
       Exit(True);
     var DimWord: Word;
@@ -1454,6 +1461,10 @@ function TDelphiValueReader.FormatLocalValue(const V: TLocalValue): string;
       if DisplayName = '' then DisplayName := '<class>';
       Exit(Format('$%x (%s)', [Raw, DisplayName]));
     end;
+
+    var Declared: Int64;
+    if (Kind in [0, TK_INTEGER]) and (DebugInfo <> nil) and DebugInfo.TryIntegerOfRange(TypeName, Raw, Declared) then
+      Exit(Format('%d  (0x%x)', [Declared, Declared]));
 
     case Kind of
       TK_INTEGER: begin

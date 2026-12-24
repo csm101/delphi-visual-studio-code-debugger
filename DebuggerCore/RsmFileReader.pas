@@ -29,6 +29,13 @@ type
         Offset: Int64;
         TypeId: Word;     // what its members and the symbols of the unit refer to
       end;
+
+      // What the type information (TTypeInfo) in the file says, by type name.
+      TTypeInfoTables = record
+        Kinds: TDictionary<string, Byte>;
+        Sizes: TDictionary<string, Integer>;
+        Enums: TDictionary<string, TRsmEnumInfo>;
+      end;
   private
     // Memory-mapped file handles
     FFileHandle:     THandle;
@@ -67,7 +74,9 @@ type
     // ParseClassMemberSection register members under each.
     FClassHashCandidates: TDictionary<Word, TArray<string>>;
 
-    // Enum/set metadata parsed from embedded Delphi TypeInfo records in the RSM.
+    // Enum/set metadata parsed from embedded Delphi TypeInfo records in the RSM,
+    // and the range of an integer type (INTEGER_KIND), which only
+    // TryIntegerRange hands out.
     FEnumInfoByName: TDictionary<string, TRsmEnumInfo>;
 
     // TKind byte (Delphi's TTypeKind) for every type that appears in a
@@ -179,10 +188,11 @@ type
     procedure ParseUserTypeTable;
     procedure ParsePerUnitImports;
     procedure ParseTypeDeclarationSection;
+    procedure ScanTypeDeclarations(PlainTypes: TDictionary<string, TTypeDecl>);
     procedure ParseTypeInfoSection;
     // Fills the kinds and sizes of a dcc64 file; those of a dcc32 one, whose
     // records have a shorter prefix, go to the arguments.
-    procedure ScanTypeInfo(ShortKinds: TDictionary<string, Byte>; ShortSizes: TDictionary<string, Integer>);
+    procedure ScanTypeInfo(const ShortPrefixed: TTypeInfoTables);
     procedure IndexClassMemberRecords;
     procedure DecodeClassMembers(const ClassName: string;
                 out Members: TArray<TClassMember>);
@@ -373,6 +383,7 @@ type
     /// <param name="Size">Its size in bytes.</param>
     /// <returns>False for any other type, and for one without RTTI in the file.</returns>
     function    GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+    function    TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
     function    TryResolveEnumLiteral(const Name: string;
                   out Ordinal: Integer; out EnumTypeName: string;
                   const ScopeClass: string = ''): Boolean;
@@ -409,6 +420,8 @@ threadvar
   GInteractiveDeadlineTicks: UInt64;
 
 const
+  INTEGER_KIND = 1;   // tkInteger
+
   // Bumping this invalidates every stale .idx cache, which is the ONLY way a
   // corrected index reaches a machine that already has sidecars on disk.
   // 'RSID' -> 'RSIE': the two-wave build fixed a LOSSY index. The previous flat
@@ -423,7 +436,9 @@ const
   // name that looks like one.
   // 'RSIH' -> 'RSII': the kinds of the types of a dcc32 file, the sizes of
   // records, and the members of a dcc64 record that has a managed field.
-  RSM_SIDECAR_MAGIC: UInt32 = $52534949; // 'RSII'
+  // 'RSII' -> 'RSIJ': units that import no type, and units that share the last
+  // part of their name, each with a section of its own.
+  RSM_SIDECAR_MAGIC: UInt32 = $5253494A; // 'RSIJ'
   // A unit-level variable, and one with an initial value.
   RSM_VARIABLE_TAGS = [$20, $27];
   // Local-record tag bytes -- the bare-form sibling of TAG_LOCAL_VAR etc.
@@ -729,7 +744,9 @@ procedure TRsmFile.LoadFromFile(const Path: string);
 begin
   FRsmPath     := Path;
   FLoaded      := False;
-  FIndexReady  := False;
+  // Nothing is being read until a file turns out to be one of ours. A file of
+  // another format would otherwise be waited for by every lookup.
+  FIndexReady  := True;
   FProcOffsets.Clear;
   FProcLocals.Clear;
   FProvisionalLocals.Clear;
@@ -777,6 +794,7 @@ begin
     CloseMappedFile;
     Exit;
   end;
+  FIndexReady := False;
 
   // Sidecar fast-path: if a valid `.idx` exists alongside the .rsm and is
   // at least as new, load the entire parser state from it and skip every
@@ -1086,6 +1104,9 @@ begin
           Locals[J].Kind := TLocalKind(KindByte);
           F.ReadBuffer(DirectByte, 1);
           Locals[J].UseDirectOffset := DirectByte <> 0;
+          F.ReadBuffer(Locals[J].DeclaredPassing, SizeOf(TDeclaredPassing));
+          F.ReadBuffer(Locals[J].DeclaredForm, SizeOf(TDeclaredForm));
+          F.ReadBuffer(Locals[J].ParamStatus, SizeOf(TSymbolParamStatus));
         end;
         FProcLocals.AddOrSetValue(ProcName, Locals);
       end;
@@ -1325,6 +1346,9 @@ begin
             F.WriteBuffer(KindByte, 1);
             var DirectByte: Byte := Ord(L.UseDirectOffset);
             F.WriteBuffer(DirectByte, 1);
+            F.WriteBuffer(L.DeclaredPassing, SizeOf(TDeclaredPassing));
+            F.WriteBuffer(L.DeclaredForm, SizeOf(TDeclaredForm));
+            F.WriteBuffer(L.ParamStatus, SizeOf(TSymbolParamStatus));
           end;
         end;
         // FUserTypes
@@ -1557,38 +1581,6 @@ end;
 
 procedure TRsmFile.CollectMainBlockLocals;
 
-  // Mirrors ReadVleOffset in TryParseProcedureAt; kept duplicated to avoid a
-  // shared nested-helper hoist while CollectMainBlockLocals is still scanning
-  // the RSM independently of the procedure index.
-  function ReadVleOffset(Off: Int64; out Decoded, BytesUsed: Integer): Boolean;
-  var
-    B1, B2: Byte;
-    V8:     ShortInt;
-    V16:    SmallInt;
-  begin
-    Result := False;
-    if Off >= FDataSize then Exit;
-    B1 := FData[Off];
-    if (B1 and 1) = 0 then begin
-      V8 := ShortInt(B1);
-      if V8 >= 0 then
-        Decoded := V8 shr 1
-      else
-        Decoded := -((-V8 + 1) shr 1);
-      BytesUsed := 1;
-    end else begin
-      if Off + 1 >= FDataSize then Exit;
-      B2  := FData[Off + 1];
-      V16 := SmallInt(B1 or (B2 shl 8));
-      if V16 >= 0 then
-        Decoded := V16 shr 2
-      else
-        Decoded := -((-V16 + 3) shr 2);
-      BytesUsed := 2;
-    end;
-    Result := True;
-  end;
-
   function ProgramMainName: string;
   begin
     Result := '';
@@ -1628,7 +1620,7 @@ begin
            (FData[TypeRefPos + 2] = 1) then begin
           var VarName: string;
           if TryReadIdent(Off + 2, VarNameLen, VarName) then begin
-            var Sym: TLocalSymbol;
+            var Sym := Default(TLocalSymbol);
             Sym.Name := VarName;
             Sym.Kind := lkLocal;
             // Record tail, measured on TestTarget (x64):
@@ -1642,7 +1634,7 @@ begin
             end;
             var OffsetPos: Int64 := TypeRefPos + 4 + TypeIdBytes;
             var Decoded, OffBytes: Integer;
-            if ReadVleOffset(OffsetPos, Decoded, OffBytes) then begin
+            if Rsm_ReadSignedVle(FData, FDataSize, OffsetPos, Decoded, OffBytes) then begin
               Sym.RbpOffset := Decoded;
               var OUnit: string;
               var OImports: TArray<string>;
@@ -1838,8 +1830,23 @@ end;
 procedure TRsmFile.ParsePerUnitImports;
 var
   Off: Int64;
+  FirstWithLastPart: TDictionary<string, string>;
 
+  // The unit whose section starts at the anchor. Two units can differ in what
+  // comes before the last dot alone (`System.Classes`, `Soap.Classes`): the
+  // first is known by its last part, as a frame's source file names it, and any
+  // other by its whole name, so that each keeps its own import list.
   function ExtractUnitName(AnchorOff: Int64): string;
+
+    function DistinctName(const FullName: string): string;
+    begin
+      Result := FullName.Substring(FullName.LastIndexOf('.') + 1);
+      var First: string;
+      if not FirstWithLastPart.TryGetValue(LowerCase(Result), First) then
+        FirstWithLastPart.Add(LowerCase(Result), FullName)
+      else if not SameText(First, FullName) then
+        Result := FullName;
+    end;
 
     function IsPasOrDpr(SuffixStart: Int64): Boolean;
     begin
@@ -1883,10 +1890,7 @@ var
               SlashPos := Result.LastIndexOf('/');
             if SlashPos >= 0 then
               Result := Result.Substring(SlashPos + 1);
-            var DotPos: Integer := Result.LastIndexOf('.');
-            if DotPos >= 0 then
-              Result := Result.Substring(DotPos + 1);
-            Exit;
+            Exit(DistinctName(Result));
           end;
         end;
       end;
@@ -2162,7 +2166,8 @@ var
       end;
       Inc(Cur, 2 + NameLen + 4);
     end;
-    if TypesList.Count = 0 then Exit;
+    // A unit that imports no type is still a unit: its records would otherwise
+    // be read with the import list of the one before it.
     var Types := TypesList.ToArray;
     FLock.Acquire;
     try
@@ -2191,6 +2196,8 @@ var
   end;
 
 begin
+  FirstWithLastPart := TDictionary<string, string>.Create;
+  try
   Off := 0;
   while Off + 12 < FDataSize do begin
     // Match either `$64 06 System 00 00 00` (per-unit import area) or
@@ -2230,6 +2237,9 @@ begin
   end;
   // Keep anchors sorted by offset for binary-search lookup.
   // FUnitAnchors is already sorted: CollectImportsAt inserts in position.
+  finally
+    FirstWithLastPart.Free;
+  end;
 end;
 
 function TRsmFile.DiagLookupTypeName(TypeId: Integer): string;
@@ -2328,25 +2338,21 @@ function TRsmFile.ResolveTypeIdInUnit(const UnitName: string;
   const UnitImports: TArray<string>; ATypeId: Integer): string;
 begin
   Result := '';
-  if UnitName <> '' then begin
-    Result := ResolveTypeNameForUnit(UnitName, ATypeId, UnitImports, FUserTypes);
-    // Multi-byte typeIds carry bit0=1 (the VLE width marker); the even import
-    // index is the raw value shr 1. Mirrors GetClassMembers.
-    if (Result = '') and ((ATypeId and 1) = 1) then
-      Result := ResolveTypeNameForUnit(UnitName, ATypeId shr 1, UnitImports, nil);
-    // Not an import: a type of the unit's own.
-    if Result = '' then
-      Result := TypeDeclaredInUnit(UnitName, ATypeId);
-    // Same reasoning as ResolveTypeNameForUnit: when the unit HAS an import
-    // list and the id resolved to nothing in it, the id is out of that list's
-    // range, and the by-id global map is a different table indexed the same
-    // way. Falling through to it is how a wrong-but-plausible type name is
-    // produced. Say nothing instead, and let TD32 answer.
-    if (Result = '') and (Length(UnitImports) > 0) then
-      Exit;
-  end;
+  if UnitName = '' then
+    Exit(LookupTypeName(ATypeId));
+  // The types of a unit are numbered from 1: the imported ones in the order of
+  // the import list, then its own. One table answers for each; when neither
+  // does, the by-id global map is a different table indexed the same way, and
+  // falling through to it is how a wrong-but-plausible type name is produced.
+  // Say nothing instead, and let TD32 answer.
+  Result := ResolveTypeNameForUnit(UnitName, ATypeId, UnitImports, nil);
+  // Multi-byte typeIds carry bit0=1 (the VLE width marker); the even import
+  // index is the raw value shr 1. Mirrors GetClassMembers.
+  if (Result = '') and ((ATypeId and 1) = 1) then
+    Result := ResolveTypeNameForUnit(UnitName, ATypeId shr 1, UnitImports, nil);
+  // Not an import: a type of the unit's own.
   if Result = '' then
-    Result := LookupTypeName(ATypeId);
+    Result := TypeDeclaredInUnit(UnitName, ATypeId);
 end;
 
 procedure TRsmFile.OwningUnitContext(StartOff: Int64; out UnitName: string;
@@ -2367,46 +2373,25 @@ end;
 function TRsmFile.TryParseProcedureAt(StartOff: Int64; out NextOff: Int64;
   out ProcName: string; out Locals: TArray<TLocalSymbol>): Boolean;
 
-  // Reads a Delphi-style variable-length signed offset:
-  //   * If the LSB of byte[0] is 0  ->  single-byte encoding,
-  //     decoded value = SAR(Int8(byte[0]), 1).
-  //   * If the LSB of byte[0] is 1  ->  two-byte encoding,
-  //     decoded value = SAR(Int16(byte[0] | byte[1] shl 8), 2).
-  //     This appears when the actual RBP offset doesn't fit in 7 signed bits
-  //     after the LSB flag is reserved (e.g. Variants past the second managed
-  //     local in `RunVariantTests`).
-  // Returns the decoded offset and the number of bytes consumed (1 or 2).
-  function ReadVleOffset(Off: Int64; out Decoded, BytesUsed: Integer): Boolean;
-  var
-    B1, B2: Byte;
-    V8:     ShortInt;
-    V16:    SmallInt;
+  // The marker of a variable (RsmTags, VAR_FLAG_*). FlagsPos is moved to its last
+  // byte.
+  function TryReadVarFlags(var FlagsPos: Int64; out Flags: Byte): Boolean;
+  const
+    KNOWN_FLAGS = VAR_FLAGS_SET or VAR_FLAG_NOT_CONST or VAR_FLAG_FRAME_CODED or VAR_FLAG_NOT_STACKED or VAR_FLAG_OUT;
   begin
-    Result := False;
-    if Off >= FDataSize then Exit;
-    B1 := FData[Off];
-    if (B1 and 1) = 0 then begin
-      V8 := ShortInt(B1);
-      if V8 >= 0 then
-        Decoded := V8 shr 1
-      else
-        Decoded := -((-V8 + 1) shr 1);  // arithmetic right shift by 1
-      BytesUsed := 1;
-    end else begin
-      if Off + 1 >= FDataSize then Exit;
-      B2  := FData[Off + 1];
-      V16 := SmallInt(B1 or (B2 shl 8));
-      if V16 >= 0 then
-        Decoded := V16 shr 2
-      else
-        Decoded := -((-V16 + 3) shr 2);  // arithmetic right shift by 2
-      BytesUsed := 2;
-    end;
-    Result := True;
+    Flags := 0;
+    var At := FlagsPos;
+    var Value: UInt64;
+    if not Rsm_ReadVle(FData, FDataSize, At, Value) or (Value > High(Byte)) or (At + 3 >= FDataSize) then
+      Exit(False);
+    Flags    := Byte(Value);
+    FlagsPos := At - 1;
+    Result := (Flags and not KNOWN_FLAGS = 0) and (Flags and VAR_FLAGS_SET <> 0) and
+      (Flags and (VAR_FLAG_FRAME_CODED or VAR_FLAG_NOT_STACKED) <> 0);
   end;
 
   function IsLocalVarRecord(Off: Int64; out OutSize, OutTypeId, OutOffsetByte: Integer;
-    out OutDirectOffset: Boolean): Boolean;
+    out OutDirectOffset: Boolean; out OutFlags: Byte): Boolean;
   var
     VarName: string;
   begin
@@ -2420,10 +2405,8 @@ function TRsmFile.TryParseProcedureAt(StartOff: Int64; out NextOff: Int64;
     if Off + 2 + VarNameLen + 5 > FDataSize then Exit;
     if not TryReadIdent(Off + 2, VarNameLen, VarName) then Exit;
     var TypeRefPos := Off + 2 + VarNameLen;
-    var TRM := FData[TypeRefPos];
-    if ((TRM <> TYPEREF_MARKER) and (TRM <> TYPEREF_MARKER_MAIN) and
-        (TRM <> TYPEREF_MARKER_CONST)) or
-       (FData[TypeRefPos + 1] <> 0) then Exit;
+    if not TryReadVarFlags(TypeRefPos, OutFlags) or (FData[TypeRefPos + 1] <> 0) then
+      Exit;
     OutDirectOffset := False;
     var FormatFlag := FData[TypeRefPos + 2];
     var OffsetPos: Int64;
@@ -2435,28 +2418,46 @@ function TRsmFile.TryParseProcedureAt(StartOff: Int64; out NextOff: Int64;
         OffsetPos := TypeRefPos + 4;
       end else begin
         // Odd typeId: 2-byte TypeId at +3..+4, offset starts at +5
-        if Off + 2 + VarNameLen + 6 > FDataSize then Exit;
+        if TypeRefPos + 6 > FDataSize then Exit;
         OutTypeId := OutTypeId or (Integer(FData[TypeRefPos + 4]) shl 8);
         OffsetPos := TypeRefPos + 5;
       end;
     end else if FormatFlag = 1 then begin
       // Inline format: TypeId at +4 (one byte if even, two if odd)
-      if Off + 2 + VarNameLen + 6 > FDataSize then Exit;
+      if TypeRefPos + 6 > FDataSize then Exit;
       OutTypeId := FData[TypeRefPos + 4];
       if (OutTypeId and 1) = 0 then
         OffsetPos := TypeRefPos + 5
       else begin
-        if Off + 2 + VarNameLen + 7 > FDataSize then Exit;
+        if TypeRefPos + 7 > FDataSize then Exit;
         OutTypeId := OutTypeId or (Integer(FData[TypeRefPos + 5]) shl 8);
         OffsetPos := TypeRefPos + 6;
       end;
     end else
       Exit;
-    if not ReadVleOffset(OffsetPos, Decoded, OffBytes) then Exit;
+    if not Rsm_ReadSignedVle(FData, FDataSize, OffsetPos, Decoded, OffBytes) then Exit;
     if Off + (OffsetPos - Off) + OffBytes > FDataSize then Exit;
     OutOffsetByte := Decoded;
     OutSize       := Integer(OffsetPos - Off) + OffBytes;
     Exit(True);
+  end;
+
+  // `flags 00 00 [hash] address size` follows the name. The scan for the locals
+  // ends at a $63, which any byte of these numbers can be: a routine at an
+  // address with one had no parameters at all.
+  function AfterAddressAndSize(AfterName: Int64): Int64;
+  const
+    HAS_NAME_HASH = $80;
+  begin
+    Result := AfterName;
+    if (AfterName + 3 >= FDataSize) or (FData[AfterName + 1] <> 0) or (FData[AfterName + 2] <> 0) then
+      Exit;
+    var At := AfterName + 3;
+    if (FData[AfterName] and HAS_NAME_HASH) <> 0 then
+      Inc(At, 4);
+    var Address, CodeSize: UInt64;
+    if Rsm_ReadVle(FData, FDataSize, At, Address) and Rsm_ReadVle(FData, FDataSize, At, CodeSize) then
+      Result := At;
   end;
 
 begin
@@ -2482,10 +2483,11 @@ begin
     Exit;
 
   var AfterName    := StartOff + HeaderLen + NameLen;
-  var Off          := AfterName;
+  var Off          := AfterAddressAndSize(AfterName);
   var ScanEnd      := AfterName + MAX_METADATA_SCAN;
   var RecSize, TypeId, OffByte: Integer;
   var DirectOffset: Boolean;
+  var VarFlags: Byte;
   var LastLocalEnd := -1;
 
   // Owning unit + its import list, for per-unit local-type resolution below.
@@ -2503,7 +2505,7 @@ begin
     // overrun into the next procedure's metadata when the cap was raised.
     if FData[Off] = TAG_SYM_CATEGORY then
       Break;
-    if IsLocalVarRecord(Off, RecSize, TypeId, OffByte, DirectOffset) then begin
+    if IsLocalVarRecord(Off, RecSize, TypeId, OffByte, DirectOffset, VarFlags) then begin
       var VarNameLen := FData[Off + 1];
       var VarName: string;
       SetString(VarName, PAnsiChar(FData + Off + 2), VarNameLen);
@@ -2518,6 +2520,11 @@ begin
         $20, $21: Local.DeclaredPassing := dpByValue;
         $22:      Local.DeclaredPassing := dpByReference;
       end;
+      if FData[Off] = $21 then
+        if VarFlags and VAR_FLAG_NOT_CONST = 0 then
+          Local.DeclaredForm := dfConst
+        else
+          Local.DeclaredForm := dfValue;
       if Local.DeclaredPassing = dpByReference then
         Local.Kind := lkVarParam
       else
@@ -3260,6 +3267,45 @@ end;
 // Scans for $2A type-declaration records that map odd module-local typeIds to
 // type names. Format per record: $2A [nameLen] [name] [3 filler] [typeId_lo] [typeId_hi] [00].
 procedure TRsmFile.ParseTypeDeclarationSection;
+begin
+  var PlainTypes := TDictionary<string, TTypeDecl>.Create;
+  try
+    ScanTypeDeclarations(PlainTypes);
+    FLock.Acquire;
+    try
+      // A class of the same name has the members that are asked for.
+      for var Plain in PlainTypes do
+        if not FClassDeclarationOffsets.ContainsKey(Plain.Key) then begin
+          FClassDeclarationOffsets.Add(Plain.Key, Plain.Value.Offset);
+          FClassNameToHash.AddOrSetValue(Plain.Key, [Plain.Value.TypeId]);
+        end;
+    finally
+      FLock.Release;
+    end;
+  finally
+    PlainTypes.Free;
+  end;
+end;
+
+procedure TRsmFile.ScanTypeDeclarations(PlainTypes: TDictionary<string, TTypeDecl>);
+
+  // Whether such a type is a record only its members say: noted, and looked up
+  // like a class.
+  procedure NotePlainType(DeclOff: Int64; NameLen: Integer);
+  const
+    ID_AFTER_THE_NAME = 7;   // flags(3) and a hash(4)
+  begin
+    var Decl := Default(TTypeDecl);
+    var TypeId, IdBytes: Integer;
+    if not ClassMember_ReadTypeIdVLE(FData, FDataSize, DeclOff + 2 + NameLen + ID_AFTER_THE_NAME, TypeId, IdBytes) then
+      Exit;
+    var Name: string;
+    SetString(Name, PAnsiChar(FData + DeclOff + 2), NameLen);
+    Decl.Offset := DeclOff;
+    Decl.TypeId := Word(TypeId and $FFFF);
+    PlainTypes.TryAdd(LowerCase(Name.Substring(Name.IndexOf('}') + 1)), Decl);
+  end;
+
 var
   Off: Int64;
 begin
@@ -3304,7 +3350,7 @@ begin
     //   Variant A (simple types):       filler=$20, +N+7=$1E. Advance N+10.
     //   Variant B (generic insts):      +N+5=$00.            Advance N+8.
     //   Variant C (classes $M+):        filler=$20, +N+7=$1F. Advance N+10.
-    //   Variant D (large VCL classes):  filler=$A8.          Variable trailer; conservative N+7.
+    //   Variant D (large VCL classes):  filler=$A8 or $E8.   Variable trailer; conservative N+7.
     //   Variant E (generic classes, records and objects with a managed field):
     //                                   filler in {$20,$40,$60}, +N+5<>$00, +N+7 not $1E/$1F. Advance N+10.
     //   Variant F (type-alias):         filler=$18.          Variable trailer; conservative N+7.
@@ -3318,12 +3364,13 @@ begin
     var Marker5: Byte := FData[Off + 2 + NameLen + 5];
     var Marker7: Byte := FData[Off + 2 + NameLen + 7];
     var IsVarA, IsVarB, IsVarC, IsVarD, IsVarE, IsVarF: Boolean;
-    IsVarB := Marker5 = $00;
+    // With bit $80 the bytes after the flags are a hash, where a zero says nothing.
+    IsVarB := (Marker5 = $00) and (Filler and $80 = 0);
     IsVarA := (not IsVarB) and (Marker7 = VARIANT_A_SUFFIX);
     IsVarC := (not IsVarB) and (not IsVarA) and (Marker7 = VARIANT_C_SUFFIX);
     var FillerZeroTail: Boolean := (Filler1 = 0) and (Filler2 = 0);
     IsVarD := (not IsVarB) and (not IsVarA) and (not IsVarC) and
-              (Filler = VARIANT_D_FILLER) and FillerZeroTail;
+              (Filler in [VARIANT_D_FILLER, VARIANT_D_FILLER_2]) and FillerZeroTail;
     IsVarE := (not IsVarB) and (not IsVarA) and (not IsVarC) and (not IsVarD) and
               (Filler in [VARIANT_E_FILLER_1, VARIANT_E_FILLER_2, VARIANT_E_FILLER_3]) and
               FillerZeroTail;
@@ -3331,6 +3378,8 @@ begin
               (not IsVarE) and
               (Filler = VARIANT_F_FILLER) and FillerZeroTail;
     if not (IsVarA or IsVarB or IsVarC or IsVarD or IsVarE or IsVarF) then begin
+      if (Filler = VARIANT_PLAIN_FILLER) and FillerZeroTail then
+        NotePlainType(Off, NameLen);
       Inc(Off);
       Continue;
     end;
@@ -3466,28 +3515,47 @@ end;
 // name, and type-specific data (see Delphi TypInfo for layout).
 procedure TRsmFile.ParseTypeInfoSection;
 begin
-  var ShortKinds := TDictionary<string, Byte>.Create;
-  var ShortSizes := TDictionary<string, Integer>.Create;
+  var ShortPrefixed: TTypeInfoTables;
+  ShortPrefixed.Kinds := TDictionary<string, Byte>.Create;
+  ShortPrefixed.Sizes := TDictionary<string, Integer>.Create;
+  ShortPrefixed.Enums := TDictionary<string, TRsmEnumInfo>.Create;
   try
-    ScanTypeInfo(ShortKinds, ShortSizes);
+    ScanTypeInfo(ShortPrefixed);
     // A file has records of one width; what looks like the other is chance.
-    if ShortKinds.Count <= FTypeKindByName.Count then
+    if ShortPrefixed.Kinds.Count <= FTypeKindByName.Count then
       Exit;
     FRecordSizeByName.Clear;
-    for var Pair in ShortKinds do
+    FEnumInfoByName.Clear;
+    for var Pair in ShortPrefixed.Kinds do
       FTypeKindByName.AddOrSetValue(Pair.Key, Pair.Value);
-    for var Pair in ShortSizes do
+    for var Pair in ShortPrefixed.Sizes do
       FRecordSizeByName.AddOrSetValue(Pair.Key, Pair.Value);
+    for var Pair in ShortPrefixed.Enums do
+      FEnumInfoByName.AddOrSetValue(Pair.Key, Pair.Value);
   finally
-    ShortSizes.Free;
-    ShortKinds.Free;
+    ShortPrefixed.Enums.Free;
+    ShortPrefixed.Sizes.Free;
+    ShortPrefixed.Kinds.Free;
   end;
 end;
 
-procedure TRsmFile.ScanTypeInfo(ShortKinds: TDictionary<string, Byte>; ShortSizes: TDictionary<string, Integer>);
+procedure TRsmFile.ScanTypeInfo(const ShortPrefixed: TTypeInfoTables);
 const
-  TK_RECORD  = 14;
-  TK_MRECORD = 22;
+  TK_INTEGER   = 1;
+  TK_CHAR      = 2;
+  TK_ENUM      = 3;
+  TK_FLOAT     = 4;
+  TK_SET       = 6;
+  TK_CLASS     = 7;
+  TK_WCHAR     = 9;
+  TK_RECORD    = 14;
+  TK_INTERFACE = 15;
+  TK_DYNARRAY  = 17;
+  TK_CLASSREF  = 19;
+  TK_POINTER   = 20;
+  TK_MRECORD   = 22;
+  OT_ULONG     = 5;   // the last System.TypInfo.TOrdType
+  FT_CURR      = 4;   // the last TFloatType
 
   // The size comes first in the type data of a record.
   procedure NoteRecordSize(const TypeName: string; Kind: Integer; DataOff: Int64; Sizes: TDictionary<string, Integer>);
@@ -3499,35 +3567,99 @@ const
       Sizes.AddOrSetValue(LowerCase(TypeName), Size);
   end;
 
-  // dcc32 writes a 4-byte prefix, too little to go by alone: every byte of the
-  // name is checked, and only the kinds that say how a variable of the type is
-  // stored are taken.
-  procedure TakeShortPrefixed(Off: Int64; Kinds: TDictionary<string, Byte>; Sizes: TDictionary<string, Integer>);
-  const
-    TK_CLASS     = 7;
-    TK_INTERFACE = 15;
-    TK_DYNARRAY  = 17;
-    TK_CLASSREF  = 19;
-    TK_POINTER   = 20;
+  // OrdType(1) | MinValue(4) | MaxValue(4), the type data of every ordinal.
+  function TryReadRange(DataOff: Int64; out Info: TRsmEnumInfo): Boolean;
   begin
-    var Kind := FData[Off + 4];
-    if not (Kind in [TK_CLASS, TK_RECORD, TK_INTERFACE, TK_DYNARRAY, TK_CLASSREF, TK_POINTER, TK_MRECORD]) then
-      Exit;
-    var TypeName: string;
-    if TryReadIdent(Off + 6, FData[Off + 5], TypeName) then begin
-      Kinds.AddOrSetValue(TypeName, Kind);
-      NoteRecordSize(TypeName, Kind, Off + 6 + Length(TypeName), Sizes);
-    end;
+    Info := Default(TRsmEnumInfo);
+    if DataOff + 9 > FDataSize then
+      Exit(False);
+    Info.MinValue := PInteger(FData + DataOff + 1)^;
+    Info.MaxValue := PInteger(FData + DataOff + 5)^;
+    Result := FData[DataOff] <= OT_ULONG;
   end;
 
-var
-  Off:    Int64;
-  I:      Integer;
+  // The range, the base type (a pointer) and one short string per value.
+  function TryReadEnumeration(DataOff: Int64; PointerBytes: Integer; out Info: TRsmEnumInfo): Boolean;
+  const
+    MOST_NAMES   = 256;
+    LONGEST_NAME = 63;
+  begin
+    if not TryReadRange(DataOff, Info) then
+      Exit(False);
+    var NameCount := Int64(Info.MaxValue) - Int64(Info.MinValue) + 1;
+    if (NameCount <= 0) or (NameCount > MOST_NAMES) then
+      Exit(False);
+    SetLength(Info.Names, Integer(NameCount));
+    var At := DataOff + 9 + PointerBytes;
+    for var I := 0 to High(Info.Names) do begin
+      if At >= FDataSize then
+        Exit(False);
+      var NameLen := Integer(FData[At]);
+      if (NameLen = 0) or (NameLen > LONGEST_NAME) or (At + 1 + NameLen > FDataSize) then
+        Exit(False);
+      SetString(Info.Names[I], PAnsiChar(FData + At + 1), NameLen);
+      Inc(At, 1 + NameLen);
+    end;
+    Info.Kind    := TK_ENUM;
+    Info.IsValid := True;
+    Result := True;
+  end;
+
+  // What the type data of an ordinal or a set say of it. False when they cannot
+  // be such data.
+  function TryNoteOrdinal(const TypeName: string; Kind: Integer; DataOff: Int64; PointerBytes: Integer;
+    Enums: TDictionary<string, TRsmEnumInfo>): Boolean;
+  begin
+    var Info: TRsmEnumInfo;
+    case Kind of
+      TK_ENUM:
+        if not TryReadEnumeration(DataOff, PointerBytes, Info) then
+          Exit(False);
+      TK_INTEGER: begin
+        if not TryReadRange(DataOff, Info) or
+           ((Info.MinValue > Info.MaxValue) and (FData[DataOff] <> OT_ULONG)) then
+          Exit(False);
+        Info.Kind    := TK_INTEGER;
+        Info.IsValid := True;
+      end;
+    else
+      Info := Default(TRsmEnumInfo);
+      if (DataOff + 1 + PointerBytes > FDataSize) or (FData[DataOff] > OT_ULONG) then
+        Exit(False);
+      Info.Kind    := TK_SET;
+      Info.IsValid := True;
+    end;
+    Enums.AddOrSetValue(TypeName, Info);
+    Result := True;
+  end;
+
+  // dcc32 writes a 4-byte prefix, too little to go by alone: every byte of the
+  // name is checked, only the kinds that say how a variable of the type is
+  // stored are taken, and type data that can be checked are.
+  procedure TakeShortPrefixed(Off: Int64);
+  begin
+    var Kind := FData[Off + 4];
+    if not (Kind in [TK_INTEGER, TK_ENUM, TK_FLOAT, TK_SET, TK_CLASS, TK_RECORD, TK_INTERFACE, TK_DYNARRAY,
+                     TK_CLASSREF, TK_POINTER, TK_MRECORD]) then
+      Exit;
+    var TypeName: string;
+    if not TryReadIdent(Off + 6, FData[Off + 5], TypeName) then
+      Exit;
+    var DataOff := Off + 6 + Length(TypeName);
+    if (Kind = TK_FLOAT) and ((DataOff >= FDataSize) or (FData[DataOff] > FT_CURR)) then
+      Exit;
+    if (Kind in [TK_INTEGER, TK_ENUM, TK_SET]) and
+       not TryNoteOrdinal(TypeName, Kind, DataOff, SizeOf(Cardinal), ShortPrefixed.Enums) then
+      Exit;
+    ShortPrefixed.Kinds.AddOrSetValue(TypeName, Kind);
+    NoteRecordSize(TypeName, Kind, DataOff, ShortPrefixed.Sizes);
+  end;
+
 begin
-  Off := 0;
+  var Off: Int64 := 0;
   while Off + 12 < FDataSize do begin
     if PCardinal(FData + Off)^ = $00000004 then
-      TakeShortPrefixed(Off, ShortKinds, ShortSizes);
+      TakeShortPrefixed(Off);
     // One unaligned 64-bit compare instead of a chain of eight byte compares.
     // On .dcp input the byte $08 is common, so the chain was entered
     // constantly and executed several compares per byte; the single load is
@@ -3545,79 +3677,21 @@ begin
     // need the TKind data to drive class/record decoration decisions
     // for non-enum types too (e.g. `type T = type Integer` is tkInteger,
     // not tkClass, even though the name capitalisation looks classy).
-    if (Kind < 1) or (Kind > 22) or (NameLen < 1) or (NameLen > 63) then begin
-      Inc(Off);
-      Continue;
-    end;
-    if Off + 10 + NameLen > FDataSize then begin
-      Inc(Off);
-      Continue;
-    end;
-    if not IsIdentStart(FData[Off + 10]) then begin
+    if (Kind < TK_INTEGER) or (Kind > TK_MRECORD) or (NameLen < 1) or (NameLen > 63) or
+       (Off + 10 + NameLen > FDataSize) or not IsIdentStart(FData[Off + 10]) then begin
       Inc(Off);
       Continue;
     end;
     var TypeName: string;
     SetString(TypeName, PAnsiChar(FData + Off + 10), NameLen);
-    FTypeKindByName.AddOrSetValue(TypeName, Byte(Kind));
-    NoteRecordSize(TypeName, Kind, Off + 10 + NameLen, FRecordSizeByName);
-    if (Kind <> 3) and (Kind <> 6) then begin
-      // Other kinds carry kind-specific TypeData we don't fully decode;
-      // advance one byte and let the outer scan re-sync at the next
-      // `$08 00 ...` prefix.
-      Inc(Off);
-      Continue;
-    end;
     var DataOff := Off + 10 + NameLen;
-
-    if Kind = 3 then begin // tkEnumeration
-      // OrdType(1) + MinValue(4) + MaxValue(4) + BaseType(8) = 17 bytes before NameList
-      if DataOff + 17 > FDataSize then begin
-        Inc(Off);
-        Continue;
-      end;
-      var Info: TRsmEnumInfo;
-      Info := Default(TRsmEnumInfo);
-      Info.Kind     := 3;
-      Info.MinValue := Integer(FData[DataOff + 1]) or (Integer(FData[DataOff + 2]) shl 8) or
-                       (Integer(FData[DataOff + 3]) shl 16) or (Integer(FData[DataOff + 4]) shl 24);
-      Info.MaxValue := Integer(FData[DataOff + 5]) or (Integer(FData[DataOff + 6]) shl 8) or
-                       (Integer(FData[DataOff + 7]) shl 16) or (Integer(FData[DataOff + 8]) shl 24);
-      var NameCount := Int64(Info.MaxValue) - Int64(Info.MinValue) + 1;
-      if (NameCount > 0) and (NameCount <= 256) then begin
-        var NC := Integer(NameCount);
-        SetLength(Info.Names, NC);
-        var NamesOff := DataOff + 17; // skip OrdType+MinValue+MaxValue+BaseType
-        var Ok := True;
-        for I := 0 to NC - 1 do begin
-          if NamesOff >= FDataSize then begin Ok := False; Break; end;
-          var NLen := Integer(FData[NamesOff]);
-          Inc(NamesOff);
-          if (NLen = 0) or (NLen > 63) or (NamesOff + NLen > FDataSize) then begin
-            Ok := False;
-            Break;
-          end;
-          SetString(Info.Names[I], PAnsiChar(FData + NamesOff), NLen);
-          Inc(NamesOff, NLen);
-        end;
-        if Ok then begin
-          Info.IsValid := True;
-          FEnumInfoByName.AddOrSetValue(TypeName, Info);
-        end;
-      end;
-      Inc(Off, 10 + NameLen);
-    end else if Kind = 6 then begin // tkSet
-      if DataOff + 9 > FDataSize then begin
-        Inc(Off);
-        Continue;
-      end;
-      var Info: TRsmEnumInfo;
-      Info := Default(TRsmEnumInfo);
-      Info.Kind    := 6;
-      Info.IsValid := True;
-      FEnumInfoByName.AddOrSetValue(TypeName, Info);
-      Inc(Off, 10 + NameLen);
-    end else
+    FTypeKindByName.AddOrSetValue(TypeName, Byte(Kind));
+    NoteRecordSize(TypeName, Kind, DataOff, FRecordSizeByName);
+    if (Kind in [TK_INTEGER, TK_ENUM, TK_SET]) and
+       TryNoteOrdinal(TypeName, Kind, DataOff, SizeOf(UInt64), FEnumInfoByName) and (Kind <> TK_INTEGER) then
+      Inc(Off, 10 + NameLen)
+    else
+      // The outer scan finds the next prefix by itself.
       Inc(Off);
   end;
 end;
@@ -3729,6 +3803,11 @@ begin
     FLock.Release;
   end;
 
+  // Such a declaration is a record only when it has members, and the small ids of
+  // a type of the compiler, which belong to no unit (Real48), are those of any
+  // unit's first types.
+  if (UnitName = '') and (DeclOff > 0) and (FData[DeclOff + 2 + FData[DeclOff + 1]] = VARIANT_PLAIN_FILLER) then
+    Hashes := nil;
   Members := MembersInUnit(Hashes, UnitName, ClassName);
 
   FLock.Acquire;
@@ -3749,19 +3828,7 @@ function TRsmFile.MembersInUnit(const Hashes: TArray<Word>; const UnitName, Proc
     // indexed by ImportTypeId (raw VLE shr 1 for multi-byte ids). Local
     // class references (e.g. Exception) are not in the import list and
     // fall back to the class-hash / module typeId map via the raw TypeId.
-    M.TypeName := ResolveTypeNameForUnit(UnitName, M.TypeId, UnitImports, FUserTypes);
-    // Multi-byte typeIds carry bit0=1 (the VLE width marker), so the raw
-    // value is odd; ResolveTypeNameForUnit (which needs an even id) above
-    // rejected it. For those the even ImportTypeId = raw shr 1 is the
-    // per-unit import index: resolve it against the owning unit's imports
-    // BEFORE any global lookup (the raw odd id is not a valid key for the
-    // module type map, so LookupTypeName would mis-type it).
-    if (M.TypeName = '') and (M.ImportTypeId <> M.TypeId) then
-      M.TypeName := ResolveTypeNameForUnit(UnitName, M.ImportTypeId, UnitImports, nil);
-    if M.TypeName = '' then
-      M.TypeName := TypeDeclaredInUnit(UnitName, M.TypeId);
-    if M.TypeName = '' then
-      M.TypeName := LookupTypeName(M.TypeId);
+    M.TypeName := ResolveTypeIdInUnit(UnitName, UnitImports, M.TypeId);
   end;
 
 begin
@@ -3917,7 +3984,7 @@ begin
     var Off: Int64 := 0;
     while Off < FDataSize - 16 do begin
       var Decl: TTypeDecl;
-      if (FData[Off] = $2A) and CharInSet(Char(FData[Off + 2]), ['{', '_', 'A'..'Z', 'a'..'z']) and
+      if (FData[Off] = $2A) and CharInSet(Char(FData[Off + 2]), ['{', ':', '_', 'A'..'Z', 'a'..'z']) and
          TryReadAt(Off, Decl) then begin
         var Known: TArray<TTypeDecl>;
         if not FTypeDeclsById.TryGetValue(Decl.TypeId, Known) then
@@ -3966,7 +4033,7 @@ function TRsmFile.TypeDeclaredInUnit(const UnitName: string; TypeId: Integer): s
 
 begin
   Result := '';
-  if (UnitName = '') or (TypeId and 1 = 0) then
+  if UnitName = '' then
     Exit;
   EnsureTypeDeclarations;
   FLock.Acquire;
@@ -3978,6 +4045,9 @@ begin
       if not SameText(FindOwningUnit(FUnitAnchors, Decl.Offset), UnitName) then
         Continue;
       var Name := DeclaredName(Decl.Offset);
+      // `:3`, what the compiler calls a type that has RTTI and no name.
+      if Name.StartsWith(':') then
+        Exit('');
       if Name.StartsWith('{') then
         Name := Name.Substring(Name.IndexOf('}') + 1);
       Name := WithArrayOfItemSpelledOut(Name);
@@ -4060,8 +4130,9 @@ begin
   WaitForIndex;
   FLock.Acquire;
   try
+    // Cached as empty too: a type without members has none the second time either.
     if FClassMembers.TryGetValue(LowerCase(ClassName), Members) then
-      Exit(True);
+      Exit(Length(Members) > 0);
   finally
     FLock.Release;
   end;
@@ -4094,10 +4165,29 @@ begin
     Size := 0;
 end;
 
+function TRsmFile.TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
+begin
+  WaitForIndex;
+  var Info: TRsmEnumInfo;
+  FLock.Acquire;
+  try
+    Result := FEnumInfoByName.TryGetValue(TypeName, Info) and Info.IsValid and (Info.Kind = INTEGER_KIND);
+  finally
+    FLock.Release;
+  end;
+  MinValue := Info.MinValue;
+  MaxValue := Info.MaxValue;
+  // The type data of an unsigned 32-bit type. Not Cardinal(Info.MaxValue): dcc64
+  // extends the sign all the same when the target is an Int64.
+  if MaxValue < MinValue then
+    MaxValue := MaxValue and $FFFFFFFF;
+end;
+
 function TRsmFile.LookupEnumInfo(const TypeName: string; out Info: TRsmEnumInfo): Boolean;
 begin
-  Result := FEnumInfoByName.TryGetValue(TypeName, Info) and Info.IsValid;
-  if not Result then Exit;
+  Result := FEnumInfoByName.TryGetValue(TypeName, Info) and Info.IsValid and (Info.Kind <> INTEGER_KIND);
+  if not Result then
+    Exit;
   // For sets, resolve the base enum type name lazily (strip trailing 's').
   if (Info.Kind = 6) and (Info.BaseTypeName = '') then begin
     var BaseName := TypeName;

@@ -1083,6 +1083,7 @@ type
       const ScopeClass: string = ''): Boolean;
     function LookupTypeKind(const TypeName: string): Byte;
     function GetTypeSize(const TypeName: string; out Size: Integer): Boolean;
+    function TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
   end;
 
 constructor TFakeLocalProvider.Create(const ALocals: TArray<TLocalSymbol>;
@@ -1180,6 +1181,13 @@ end;
 function TFakeEnumSizeProvider.LookupTypeKind(const TypeName: string): Byte;
 begin
   if SameText(TypeName, FTypeName) then Result := FInfo.Kind else Result := 0;
+end;
+
+function TFakeEnumSizeProvider.TryIntegerRange(const TypeName: string; out MinValue, MaxValue: Int64): Boolean;
+begin
+  MinValue := 0;
+  MaxValue := 0;
+  Result   := False;
 end;
 
 function TFakeEnumSizeProvider.GetTypeSize(const TypeName: string;

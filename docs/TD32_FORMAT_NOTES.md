@@ -601,6 +601,19 @@ have come from an older compiler. The reader does not depend on which one
 it is -- it accepts the whole `$0030..$003A` range as a descriptor -- so
 this is a documentation correction, not a behavioural one.
 
+#### `$0031` integer subrange payload
+
+`base(u32) name(u32) low high size(u16)`, the bounds as numeric leaves. The name
+is 0 for a subrange without one. The base says which kind of ordinal it is; only
+an integer one gives a range (`TryIntegerRange`). The size is that of a variable
+of the type, 1 for `0..100`: read as its base, it took in the three bytes after it.
+
+Numeric leaves follow the CodeView standard: a u16 below `$8000` is the value,
+otherwise a tag says how it is stored: `$8000` i8, `$8001` i16, `$8002` u16,
+`$8003` i32, `$8004` u32, `$8009` i64, `$800A` u64. dcc32 and dcc64 write every
+negative number as `$8003` with four bytes, so with the tag read as anything else a
+range or an array bound below 0 is wrong.
+
 #### `$0035` property descriptor payload (22 bytes)
 
 | Offset | Size | Meaning                                                     |
@@ -726,6 +739,23 @@ after the `len`+`kind` u16 pair):
 | `+28`  | u16  | segment                                                    |
 | `+32`  | u32  | **proctype** — the `LF_PROCEDURE` ($0008) type id          |
 | `+36`  | u32  | name index (into `SST_NAMES`)                              |
+| `+44`  | str  | linker name, length-prefixed; dcc32, `S_GPROC32` only      |
+
+A dcc32 global routine has its bare name in `SST_NAMES`
+(`@Testtargetcore@TWidget@Compute`); the mangled name, the only statement of how
+each parameter is passed, is the linker name (`@Testtargetcore@TWidget@Compute$qqrri`).
+A local routine (`S_LPROC32`) has the mangled name in `SST_NAMES`.
+
+dcc32 cuts a mangled name at 253 characters, the last 22 of which are a base64
+hash. The parameters end where the hash starts; read on, its letters are taken for
+passing modes. The one that is cut inside its type still says how it is passed, the
+`r` coming first (`MangledParametersX86`).
+
+Primitive `$0010` is `ShortInt`.
+
+An older compiler (Delphi 2007) writes the bare name of a global variable, with no
+unit in it: the unit is that of the module subsection. Its records otherwise have
+the same shape as today's.
 
 The layout is Borland's, NOT Microsoft's S_GPROC32 (which puts `typind` at
 `+24`). The `proctype` offset was pinned empirically: a u32 read at `+30`

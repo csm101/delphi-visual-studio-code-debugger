@@ -54,6 +54,12 @@ type
     DynArrayLengthSize:     Byte;
     DynArrayRefCountOffset: Integer;  // signed, relative to the data pointer
 
+    // TVarArray, the header of a Variant array: DimCount(Word), Flags(Word),
+    // ElementSize(Integer), LockCount(Integer), Data(pointer), Bounds. The
+    // pointer is aligned to its own size.
+    VarArrayDataOffset:   Integer;
+    VarArrayBoundsOffset: Integer;
+
     // Bytes consumed by one `push` of a general-purpose register, used when
     // accounting for a function prologue's saved registers.
     PushSlotSize: Byte;
@@ -108,6 +114,14 @@ type
     // measured as 0 on Win32 and 24 on Win64.
     VmtCppAbiShift: Integer;
 
+    // How much closer to the VMT address every slot of the header is in a class
+    // whose TObject has no Equals, GetHashCode and ToString: three virtual slots.
+    // Such a binary has no extended field table either. Which header a VMT has is
+    // read from the VMT itself, its self pointer being in one place or the other.
+    // Measured on dcc32 output (30 VMTs of 30); zero on Win64, where no compiler
+    // wrote that header.
+    VmtShortHeaderShift: Integer;
+
     class function For32Bit: TTargetLayout; static;
     class function For64Bit: TTargetLayout; static;
     class function ForBitness(Bitness: TTargetBitness): TTargetLayout; static;
@@ -139,6 +153,8 @@ begin
   Result.DynArrayLengthOffset   := -8;
   Result.DynArrayLengthSize     := 8;
   Result.DynArrayRefCountOffset := -12;
+  Result.VarArrayDataOffset := 16;
+  Result.VarArrayBoundsOffset := 24;
   Result.PushSlotSize           := 8;
   Result.VmtSelfPtr             := -176;
   Result.VmtIntfTable           := -192;
@@ -159,6 +175,8 @@ begin
   Result.DynArrayLengthOffset   := -4;
   Result.DynArrayLengthSize     := 4;
   Result.DynArrayRefCountOffset := -8;
+  Result.VarArrayDataOffset := 12;
+  Result.VarArrayBoundsOffset := 16;
   Result.PushSlotSize           := 4;
   Result.VmtSelfPtr             := -88;
   Result.VmtIntfTable           := -84;
@@ -170,6 +188,7 @@ begin
   // CPP_ABI_SUPPORT is defined for WIN64/EXTERNALLINKER only, so on Win32
   // every class uses one layout and there is nothing to detect.
   Result.VmtCppAbiShift         := 0;
+  Result.VmtShortHeaderShift    := 3 * 4;
   Result.FloatResultsUseX87     := True;
   Result.HiddenResultParamIsLast := True;
 end;

@@ -1514,7 +1514,8 @@ begin
   Exp := Default(TSessionExpansion);
   if (VariantAddr = 0) or (Debugger = nil) then Exit;
   if not Debugger.ReadProcessMemoryAt(VariantAddr,     @Header, 8) then Exit;
-  if not Debugger.ReadProcessMemoryAt(VariantAddr + 8, @Data,   8) then Exit;
+  Data := 0;
+  if not Debugger.ReadProcessMemoryAt(VariantAddr + 8, @Data, Debugger.TargetLayout.PointerSize) then Exit;
   var VType := PWord(@Header[0])^;
   if (VType and varArray) = 0 then Exit;
   if (VType and varByRef) <> 0 then Exit;
@@ -1524,7 +1525,7 @@ begin
   if not Debugger.ReadProcessMemoryAt(VarArrPtr, @DimWord, 2) then Exit;
   var DimCount := Integer(DimWord);
   if (DimCount < 1) or (DimCount > 16) then Exit;
-  var BoundsBase := VarArrPtr + 24;
+  var BoundsBase := VarArrPtr + UInt64(Debugger.TargetLayout.VarArrayBoundsOffset);
   var Bounds: TArray<Integer>;
   SetLength(Bounds, DimCount * 2);
   for var I := 0 to DimCount - 1 do begin
@@ -1555,7 +1556,10 @@ begin
   Result := nil;
   if (Exp.VarArrPtr = 0) or (Debugger = nil) then Exit;
   if not Debugger.ReadProcessMemoryAt(Exp.VarArrPtr + 4,  @ElemSize, 4) then Exit;
-  if not Debugger.ReadProcessMemoryAt(Exp.VarArrPtr + 16, @DataPtr,  8) then Exit;
+  DataPtr := 0;
+  if not Debugger.ReadProcessMemoryAt(Exp.VarArrPtr + UInt64(Debugger.TargetLayout.VarArrayDataOffset), @DataPtr,
+           Debugger.TargetLayout.PointerSize) then
+    Exit;
   if (DataPtr = 0) or (ElemSize = 0) then Exit;
   var N := Exp.VarDimCount;
   if (N < 1) or (N * 2 > Length(Exp.VarBounds)) then Exit;

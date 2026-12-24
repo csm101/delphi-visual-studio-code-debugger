@@ -1409,6 +1409,8 @@ type
     // A step breakpoint reached by a thread the step does not target.
     function  StepTargetHitByOtherThread(Tid: DWORD): Boolean;
     procedure ThawStepFrozenThreads;
+    // The TTypeInfo of a class, from its VMT.
+    function TryReadTypeInfoOfVmt(VmtAddr: UInt64; out TypeInfoAddr: UInt64): Boolean;
     function  ReadDelphiExceptionClass(ObjAddr: UInt64): string;
     function  ReadDelphiExceptionClassChain(ObjAddr: UInt64): TArray<string>;
     function  ReadDelphiExceptionMessage(ObjAddr: UInt64): string;
@@ -1929,6 +1931,7 @@ function DecodeLeafHomeStores(EntryVA: UInt64; const Code: TBytes): TArray<TLeaf
 implementation
 
 uses
+  DelphiRtti,
   PeSymbolSupport,        // DelphiExportDisplayName, for frames named from exports
   System.StrUtils,        // ContainsText, for the language-handler name check
   System.Generics.Defaults,
@@ -4743,6 +4746,16 @@ begin
   Result := ReadProcessMemoryAt(Addr, @V, TargetLayout.PointerSize);
 end;
 
+function TWinDebugger.TryReadTypeInfoOfVmt(VmtAddr: UInt64; out TypeInfoAddr: UInt64): Boolean;
+begin
+  var Rtti := TDelphiRtti.Create(FProcess, TargetLayout);
+  try
+    Result := Rtti.ReadVmtSlot(VmtAddr, TargetLayout.VmtTypeInfo, TypeInfoAddr) and (TypeInfoAddr <> 0);
+  finally
+    Rtti.Free;
+  end;
+end;
+
 function TWinDebugger.ReadDelphiExceptionClass(ObjAddr: UInt64): string;
 var
   VmtAddr, TypeInfoAddr: UInt64;
@@ -4759,8 +4772,7 @@ begin
   // read fails, and the stop degrades to a bare "Delphi exception at ..." with
   // no class, no message and no $exception pseudo-local.
   if not ReadTargetPointer(ObjAddr, VmtAddr) or (VmtAddr = 0) then Exit;
-  if not ReadTargetPointer(OffsetTargetAddress(VmtAddr, TargetLayout.VmtTypeInfo),
-       TypeInfoAddr) or (TypeInfoAddr = 0) then Exit;
+  if not TryReadTypeInfoOfVmt(VmtAddr, TypeInfoAddr) then Exit;
   // TypeInfo[0] = Kind (Byte), TypeInfo[1..] = ShortString class name.
   if not ReadProcessMemory(FProcess, Pointer(TypeInfoAddr + 1), @Buf, SizeOf(Buf), Read) or
      (Read < 1) then Exit;
@@ -4800,8 +4812,7 @@ begin
   Result := nil;
   if ObjAddr = 0 then Exit;
   if not ReadTargetPointer(ObjAddr, VmtAddr) or (VmtAddr = 0) then Exit;
-  if not ReadTargetPointer(OffsetTargetAddress(VmtAddr, TargetLayout.VmtTypeInfo),
-       TypeInfoAddr) or (TypeInfoAddr = 0) then Exit;
+  if not TryReadTypeInfoOfVmt(VmtAddr, TypeInfoAddr) then Exit;
   var Depth := 0;
   while (TypeInfoAddr <> 0) and (Depth < 64) do begin
     var NameLen: Byte;
@@ -11375,7 +11386,11 @@ end;
 procedure TWinDebugger.ReadGlobalValue(Rva: UInt64; var Value: TLocalValue);
 begin
   var ReadCap := 0;
-  if (Value.TypeHint = '') and not FDebugInfo.MaxSymbolBytesAt(Rva, ReadCap) then
+  if not FDebugInfo.MaxSymbolBytesAt(Rva, ReadCap) then
+    ReadCap := 0;
+  // A type that has a name and no known size is read as a pointer; where the next
+  // symbol leaves less room it is something smaller.
+  if (Value.TypeHint <> '') and (ReadCap >= TargetLayout.PointerSize) then
     ReadCap := 0;
   Value.ExtentBytes := ReadCap;
   Value.ValueValid := ReadValueSlotRaw(
@@ -11443,6 +11458,7 @@ begin
   Value.Address  := RvaToVA(Found[0].RVA);
   if TDebugInfoSet.TypesWithheldForTests = twNothing then
     Value.TypeHint := Found[0].TypeHint;
+  Value.ParamStatus := spsLocal;
   var RecordedType: string;
   if (Value.TypeHint = '') and (TDebugInfoSet.TypesWithheldForTests = twNothing) and
      FDebugInfo.TryTypeOfGlobal(Name, Found[0].RVA, RecordedType) then
@@ -11733,6 +11749,7 @@ begin
   Value.Kind      := lkLocal;
   Value.Address   := RvaToVA(Rva);
   Value.RbpOffset := 0;
+  Value.ParamStatus := spsLocal;   // not a parameter: never an open array
 
   // Pull the type hint from global metadata when available.
   if not HaveGSym then
@@ -15629,10 +15646,17 @@ var
       Exit;
     end;
     Symbol.Offset := FrameOffset;
-    if Sym.ParamStatus = spsParameter then
+    if (Sym.ParamStatus = spsParameter) or (Sym.DeclaredForm <> dfUnstated) then
       Symbol.Status := spsParameter;
     var StoredAt: Integer;
     Sym.SlotContent := SlotContentX86(Symbol, RoutineBytes, StoredAt);
+    // A const record that is not a value by its size alone is a pointer in every
+    // convention: the routine has no copy of it.
+    if (Sym.DeclaredForm = dfConst) and (Symbol.CustomManaged or (Size > TargetLayout.PointerSize)) then
+      Sym.SlotContent := spPointer;
+    // One by value on the stack is there itself.
+    if (Sym.DeclaredForm = dfValue) and (FrameOffset > 0) and not Symbol.CustomManaged then
+      Sym.SlotContent := spValue;
     if StoredAt > 0 then
       Sym.SlotStoredRva := VAToRva(FuncEntryVA) + UInt64(StoredAt);
   end;
@@ -15733,7 +15757,7 @@ begin
          SameText(Tail, 'Int16')    or SameText(Tail, 'UInt16')   or
          SameText(Tail, 'Byte')     or SameText(Tail, 'ShortInt') or
          SameText(Tail, 'Int64')    or SameText(Tail, 'UInt64')   or
-         SameText(Tail, 'Single')   or SameText(Tail, 'Double')   or
+         SameText(Tail, 'Single')   or SameText(Tail, 'Double')   or SameText(Tail, 'Variant')  or
          SameText(Tail, 'Boolean')  or SameText(Tail, 'Char')     or
          SameText(Tail, 'AnsiChar') or SameText(Tail, 'WideChar') then
         V.Kind := lkVarParam;
@@ -15795,7 +15819,7 @@ begin
       Continue;
     end;
     // Sym.RbpOffset arrives already SAR-decoded by the RSM reader (see
-    // ReadVleOffset). It is the signed displacement RELATIVE TO a per-direction
+    // Rsm_ReadSignedVle). It is the signed displacement RELATIVE TO a per-direction
     // base: locals (negative displacements) anchor to N - ExtraPushBytes;
     // parameters (positive displacements, addressed in the caller's shadow
     // space above the prologue saves) anchor to N + ExtraPushBytes.

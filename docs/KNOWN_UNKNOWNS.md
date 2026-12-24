@@ -2129,12 +2129,10 @@ the type of the value"). None of these shows a wrong value for a record.
   stdcall methods that implement an interface, whose last recorded parameter is
   larger than 4 bytes and which end without a readable `ret n` (12 in a large
   application). Shown as unavailable.
-- **Without TD32 some record parameters are refused**: an 8-byte record on x64 and
-  a record on the stack on x86, where the calling convention decides and a `.rsm`
-  does not state it.
 - **Without TD32, optimized x64 code can store the pointer of a `const` record below
-  the frame**, where a copy of the value would be; the `.rsm` does not tell the two
-  apart and the slot is read as the value. With TD32 it is settled.
+  the frame**, where a copy of the value would be, and the slot is read as the
+  value. The `.rsm` does say `const` (`RSM_RECORD_TYPES.md`, the flags of the
+  marker); it is used on x86 only. With TD32 it is settled.
 - **Rendering, not reading.** `string[N]` with N < 255 and method pointers show
   as numbers; a `Variant` local expands to fields that mean nothing.
 
@@ -2143,8 +2141,7 @@ the type of the value"). None of these shows a wrong value for a record.
 Found 2026-12-22. The first two concern programs without TD32.
 
 - **Classes the `.rsm` does not describe.** Which ones varies with the bitness
-  (`TPersistent`, `TStream`, `TThread` are missing on Win64, `TRegGroups` on
-  Win32). RTTI still answers for published members, for fields with extended RTTI
+  (`TRegGroups` is missing on Win32). RTTI still answers for published members, for fields with extended RTTI
   and for casts. What only a class description has is refused.
 - **An `.rsm`-only field with attributes has a longer trailer** and is not
   listed by the `.rsm` reader. RTTI supplies it when it has the field.
@@ -2161,7 +2158,8 @@ Found 2026-12-23. The first four concern programs without TD32.
   the first virtual method, rounded up; not tried.
 - **A pointer type is a name** (`PFoo`): what it points to is known only for a field
   with extended RTTI. A global or a local of such a type cannot be followed.
-- **A static array of a user type** has no usable type.
+  Arrays, metaclasses and unnamed types are the same: the type definitions
+  (`$43`..`$58`) are not decoded. So is an enumeration with explicit values.
 - **Two types with one name.** A type is looked up by its name, and the first one
   wins: a program's own `TItem` loses to one of the RTL.
 - **Overloaded methods of a record or an `object`** are refused; the debugger does
@@ -2177,19 +2175,41 @@ record", has the facts.
 - **A parameter whose passing nothing states.** In a nested routine, a pointer to a
   simple type is taken for a `var` parameter: right for `var X: Integer`, and a
   `PInteger` passed by value is shown as the integer it points to. A parameter
-  behind the cut of a long dcc32 name, when its type is not simple, is shown as
-  the pointer it is recorded as (`XVariant: ^Variant`).
+  behind the cut of a long dcc32 name, when its type is neither simple nor a
+  `Variant`, is shown as the pointer it is recorded as.
 - **Pointer arithmetic counts bytes.** `PInteger + 1` adds 1, not 4, and shows an
   `Int64`.
 - **`PInteger(X)^` fails** (`<deref failed at $0>`), and so do casts to the pointer
   types of the RTL the debug information does not name (`<PChar not found>`).
-- **A global that is a dynamic array** evaluates as a pointer; a local or a
-  parameter of the same type shows its elements.
 - **An enumeration has no watch width**: `dataBreakpointInfo` refuses it for want of
   a size, though it has one.
 - **Without TD32 a call with arguments is refused** when its result is not
   recorded, procedures and `IntToStr` included: a `.rsm` does not tell a procedure
   from a function whose `Result` has no record.
+
+## Found while comparing the released versions — OPEN
+
+Found 2026-12-24 with `DevTools\ExprDiffProbe` (0.10.0, 0.10.1, 0.10.2 and the tree). None
+is new in 0.10.3, and none shows a wrong value as a real one.
+
+- **The arguments of a free function are not converted** to the types of its
+  parameters, as those of a method are: `Add(1, 2)` with `Double` parameters.
+- **`Length` of a dynamic array passed `var` is refused**: nothing tells it from an
+  open array.
+- **With TD32 alone, dcc32**: a `var` parameter of type `Currency` or `ShortString` is
+  recorded as an untyped pointer; `string[7]` and an alias of a pointer to an
+  `object` are not named; a string cannot be assigned, the RTL's helper not being
+  found under its TD32 name.
+- **An array that was evaluated has no rows to expand**, in an evaluation. In the
+  list of the locals it has.
+- **The DAP adapter lets the program run before `configurationDone`.** With
+  `stopAtEntry: false`, a program that lasts a few milliseconds can be over before
+  the breakpoints arrive.
+- **The base enumeration of a set comes from its name** when only the `.rsm` is there.
+- **Delphi 2007 is not supported.** Class variables, their fields, `Self` and strings
+  read right on the two programs tried (`DAP_DEBUGGER_ARCHITECTURE.md`, "Classes
+  compiled with an older TObject"), with TD32. The suite has the VMT header only, on
+  a synthetic image: no program of that compiler is in the repository.
 
 ## Profiler and code coverage — what the plan still assumes
 

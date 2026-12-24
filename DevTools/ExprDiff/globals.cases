@@ -1,0 +1,205 @@
+# Global variables of every kind (DebuggerTests\TestTarget\GlobalTypes*.pas): the
+# named types, whose declaration the .rsm records, and the unnamed ones.
+@sample GlobalTypesSample
+@stop GlobalTypesUnit.pas IN_UNIT builds=full,td32,rsm
+GThing => $* (TThing)
+GThing.FCount => 5
+GThing.FLabel => 'thing'
+GThing.Count => 5
+GThing.Caption => 'thing'
+GThing.GetLabel => 'thing'
+! rsm: the .rsm does not record the arguments of a method
+GThing.ClassName => 'TThing'
+GlobalTypesUnit.GThing.FCount => 5
+GNilThing => nil (TThing)
+GNilThing = nil => True
+GThing <> nil => True
+GAsObject => $* (TThing)
+TThing(GAsObject).FCount => 5
+GNamed => $* (INamed)
+GPair.Left => 11
+GPair.Right => 'right'
+GPairPtr => 0x*
+GPairPtr.Left => 11
+! rsm: the .rsm names the pointer type without its target
+GPairPtr^.Right => 'right'
+! rsm: the .rsm names the pointer type without its target
+GOldPair.First => 21
+GOldPair.Second => 'second'
+GOldPairPtr.First => 21
+! rsm: the .rsm names the pointer type without its target
+GOldPairPtr^.Second => 'second'
+! rsm: the .rsm names the pointer type without its target
+GShade => shMiddle
+GShade = shMiddle => True
+Ord(GShade) => 1
+GShades => [shLight, shDark]
+shDark in GShades => True
+GNumbers => 0x*
+! rsm: array types are not read from the .rsm
+GNumbers[1] => 32
+! rsm: array types are not read from the .rsm
+Length(GNumbers) => 3
+! rsm: array types are not read from the .rsm
+GTriple => [41, 42, 43]
+! rsm: array types are not read from the .rsm
+GTriple[2] => 42
+! rsm: array types are not read from the .rsm
+GMeters => 51
+GMeters + 1 => 52
+GPercent => 52
+GSmall => -3
+GLevel => 199
+GSpread => -299
+GSmall + GLevel => 196
+Integer(GSmall) => -3
+GSpread - 1 => -300
+GSparse => spLarge
+! rsm: an enumeration with values of its own has no type information
+GSparse = spLarge => True
+! rsm: an enumeration with values of its own has no type information
+GFar.Last => 53
+TPercent(GInteger) => 61
+PPair(GPairPtr) => 0x*
+! td32: the name is not in TD32
+GMeta => *TThing*
+! rsm: array types are not read from the .rsm
+GInteger => 61
+GInteger + GMeters => 112
+GText => 'text'
+GText + '!' => 'text!'
+GReal => 1?5
+GMoney => 12?34
+GWhen => *36526*
+GAny => varByte: 71
+GOpenPair.Left => 11
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenPair^.Right => 'right'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenThing.Count => 5
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenThing^.FLabel => 'thing'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenInts => 0x*
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenInts[1] => 82
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenTexts[1] => 'b'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenPairs[1].Left => 92
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenPairs[1].Right => 'ninety-two'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenThings[0].FCount => 5
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenGrid[1, 2] => 12
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenByEnum[shDark] => 103
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenSet => [shMiddle]
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenEnum => opSecond
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+! full32,td3232: an unnamed type: neither format describes it in a form that is read
+GOpenRange => 15
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+GOpenShort => 'short'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+! full,td32: an unnamed type: neither format describes it in a form that is read
+GOpenRec.Alpha => 111
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+! full,td32: an unnamed type: neither format describes it in a form that is read
+GOpenRec.Beta => 'beta'
+! rsm: an unnamed type, which the .rsm does not describe in a form that is read
+! full,td32: an unnamed type: neither format describes it in a form that is read
+GStarted => shDark
+GPerThread.FCount => 5
+! full,rsm,td32: per-thread storage is not resolved
+GLamp => laBroken
+TThing(GThing).FLabel => 'thing'
+Integer(GShade) => 1
+@GInteger = GRaw => True
+Integer(GRaw^) => 61
+PPair(GPairPtr)^.Left => 11
+! full,rsm: the .rsm names the pointer type without its target
+! td32: the name is not in TD32
+expand GThing / FCount => 5
+expand GThing / FLabel => 'thing'
+expand GPair / Right => 'right'
+expand GOldPair / First => 21
+@stop GlobalTypesUnit.pas IN_LOCALS builds=full,td32,rsm
+local AShade => shDark
+AShade => shDark
+APair.Left => 11
+APair.Right => 'right'
+AMeters => 51
+AText => 'out'
+local Shade => shMiddle
+Ord(Shade) => 1
+Integer(Shade) => 1
+Shade = shMiddle => True
+local Before => 7
+local Percent => 52
+Percent + 1 => 53
+local After => 9
+local Small => -3
+local Level => 199
+local Spread => -299
+Small + Level => 196
+Shades => [shLight, shDark]
+Pair.Left => 11
+Pair.Right => 'right'
+PairPtr.Left => 11
+! rsm: the .rsm names the pointer type without its target
+PairPtr^.Right => 'right'
+! rsm: the .rsm names the pointer type without its target
+OldPair.First => 21
+OldPair.Second => 'second'
+Numbers[1] => 32
+! rsm: array types are not read from the .rsm
+Length(Numbers) => 3
+! rsm: array types are not read from the .rsm
+Triple => [41, 42, 43]
+! rsm: array types are not read from the .rsm
+Triple[2] => 42
+! rsm: array types are not read from the .rsm
+Thing => $* (TThing)
+Thing.FCount => 5
+Thing.Caption => 'thing'
+Named => $* (INamed)
+expand Pair / Right => 'right'
+expand Thing / FLabel => 'thing'
+@stop GlobalTypesUnit.pas IN_LARGE_FRAME builds=full,td32,rsm
+Nearest => 57
+Farther => 58
+Text => 'far'
+local Farther => 58
+@stop GlobalTypesForm.pas IN_FORM builds=full,td32,rsm
+FrmTypes => $* (TFrmTypes)
+FrmNever => nil (TFrmTypes)
+GThing.FCount => 5
+GInteger => 61
+Self => $* (TFrmTypes)
+Self.FCount => 5
+FCount => 5
+lblVersion.Caption => 'v1.2'
+Self.lblVersion.Caption => 'v1.2'
+Self.ClassName => 'TFrmTypes'
+local Self => $* (TFrmTypes)
+expand Self / FCount => 5
+# A .map alone: a variable has an address and no type. What is asked for by a
+# cast is computed; anything else would be a guess.
+@stop GlobalTypesUnit.pas IN_UNIT builds=map
+Integer(GInteger) => 61
+Integer(GShade) => 1
+TThing(GThing).FCount => 5
+TThing(GThing).FLabel => 'thing'
+TThing(GThing) => $* (TThing)
+@GInteger = Pointer(GRaw) => True
+GInteger => <refused>
+GThing => <refused>
+GThing.FCount => <refused>
+GDisguised => <refused>
+GDisguised.FCount => <refused>
+GMoney => <refused>
+GWhen => <refused>
