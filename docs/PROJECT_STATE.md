@@ -883,7 +883,7 @@ unknown result types (issues #11, #14, #15). Suite: 1904 found / 1900 pass /
 Version 0.10.2 (released 2026-12-24) repairs two regressions of 0.10.1, `Foo^.Field`
 on a class variable and the fields of old-style `object` types, and supports
 the latter throughout. Suite: 1920 found / 1916 pass / 0 fail / 4 ignored.
-Version 0.10.3 (prepared 2026-12-24) reads the types of globals and locals from the
+Version 0.10.3 (released 2026-12-24) reads the types of globals and locals from the
 `.rsm` of small units, repairs what 0.10.1 and 0.10.2 had broken (string list
 items, Delphi 2007 objects) and adds the comparison between versions,
 `DevTools\ExprDiffProbe`, to the release procedure. Suite: 1942 found / 1938
