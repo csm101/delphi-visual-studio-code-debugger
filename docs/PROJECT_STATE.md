@@ -880,7 +880,7 @@ hide an ancestor's, unresolved types, indexed and default properties,
 unit-qualified globals, addresses of `var` parameters, operand types and
 unknown result types (issues #11, #14, #15). Suite: 1904 found / 1900 pass /
 0 fail / 4 ignored.
-Version 0.10.2 (prepared 2026-12-23) repairs two regressions of 0.10.1, `Foo^.Field`
+Version 0.10.2 (released 2026-12-24) repairs two regressions of 0.10.1, `Foo^.Field`
 on a class variable and the fields of old-style `object` types, and supports
 the latter throughout. Suite: 1920 found / 1916 pass / 0 fail / 4 ignored.
 Next: the roadmap's command-line tools, VS Code views and Claude Code plugin.
