@@ -25,7 +25,7 @@ interface
 uses
   System.SysUtils, System.Classes, System.JSON, System.Generics.Collections,
   Winapi.Windows, System.SyncObjs,
-  DebugSession, DebugSessionTypes, DebugTarget, ProcessEnum, ExceptionRules, ExceptionRuleFiles;
+  DebugSession, DebugSessionTypes, DebugTarget, ProcessEnum, ExceptionRules, ExceptionRuleFiles, ProjectBuild;
 
 type
   TMcpIO = class
@@ -49,7 +49,10 @@ type
     wkStop,
     // The end of the collection, a stop of the debuggee, or its end: answered
     // with where the run stands (profile_run, profile_wait).
-    wkProfile);
+    wkProfile,
+    // The end of the build (build_project, build_wait); the debuggee has no
+    // part in it.
+    wkBuild);
 
   TPendingWait = record
     Active:   Boolean;
@@ -76,6 +79,8 @@ type
     // `--ddk-exe <path>`: where ddk.exe is when it is on neither PATH nor DDK_EXE
     // (see DdkTarget.LocateDdkExe for the full order).
     FDdkExe:  string;
+    // The build that runs, or the last one that ran; nil before the first.
+    FBuild:   TProjectBuild;
 
     // Data breakpoints (watchpoints; increment 5 of docs/DATA_BREAKPOINTS_PLAN.md).
     // TDebugSession.SetDataBreakpoints replaces the WHOLE set on every call
@@ -134,9 +139,9 @@ type
     // True when the call was answered here.
     function  AnsweredBecauseACallIsWaiting(const IdJson, Name: string): Boolean;
     // The launch request of a tool, from the source its arguments name: a
-    // program, a VS Code configuration, a DDK project. The exception arguments
+    // program, a VS Code configuration, a project. The exception arguments
     // and the step isolation are applied; the collection is the caller's.
-    // Extra (DDK's warnings) is the caller's to free or to hand to ArmWait.
+    // Extra (what the project tells) is the caller's to free or to hand to ArmWait.
     function  TryLaunchOptionsFromProgram(Args: TJSONObject; out Opts: TLaunchOptions; out Err: string): Boolean;
     function  TryLaunchOptionsFromConfig(Args: TJSONObject; out Opts: TLaunchOptions; out Err: string): Boolean;
     function  TryLaunchOptionsFromProject(Args: TJSONObject; out Opts: TLaunchOptions; out Extra: TJSONObject;
@@ -145,8 +150,11 @@ type
     procedure HandleProfileRun(const IdJson: string; Args: TJSONObject);
     procedure HandleProfileWait(const IdJson: string; Args: TJSONObject);
     procedure SendRunState(const IdJson: string);
-    // launch_project / attach_to_project: DDK's debug target as the launch or
-    // attach request, through the same path launch_debuggee / attach_to_process use.
+    // build_project / build_wait: a compilation that may outlast the call.
+    procedure HandleBuildProject(const IdJson: string; Args: TJSONObject);
+    procedure HandleBuildWait(const IdJson: string; Args: TJSONObject);
+    // launch_project / attach_to_project: a project's debug target as the launch
+    // or attach request, through the same path launch_debuggee / attach_to_process use.
     procedure HandleLaunchProject(const IdJson: string; Args: TJSONObject);
     procedure HandleAttachToProject(const IdJson: string; Args: TJSONObject);
     procedure CheckWaitTimeout;
@@ -202,7 +210,8 @@ procedure RunMcpServer;
 implementation
 
 uses
-  System.IOUtils, McpToolSchemas, McpJson, LaunchConfig, DdkTarget, McpProfilerTools, ProfilerHost,
+  System.IOUtils, McpToolSchemas, McpJson, LaunchConfig, DdkTarget, DelphiProject, McpProjectTools, McpProfilerTools,
+  ProfilerHost,
   Disassembler, ZydisDisassembler, DelphiValueReaders;
 
 var
@@ -324,6 +333,7 @@ end;
 destructor TMcpServer.Destroy;
 begin
   FWait.Extra.Free;
+  FBuild.Free;
   FSession.Free;
   FIO.Free;
   inherited;
@@ -456,13 +466,14 @@ begin
   FWait.Extra    := Extra;
 end;
 
-// ---- delphi-devkit (DDK) as the source of the launch / attach request ----
+// ---- a project as the source of the launch / attach request ----
 //
-// `project` is what DDK resolves: a project id, a name, or a .dproj/.dpr/.dpk
-// path (an unmanaged path is described ad hoc; `compiler` picks its compiler).
-// Everything ddk.exe reports as an error (ambiguous name, unknown project, not
-// installed) comes back verbatim as the tool error. The DDK warnings ride along
-// in the reply as `ddkWarnings`, next to the entry-stop snapshot.
+// `project` is the path of a project file, read here with MSBuild
+// (DelphiProject.pas), or what delphi-devkit (DDK) resolves: a project id or a
+// name. Everything ddk.exe reports as an error (ambiguous name, unknown
+// project, not installed) comes back verbatim as the tool error. What is worth
+// knowing about the project rides along in the reply, next to the entry-stop
+// snapshot (McpProjectTools.TargetFactsToJson).
 
 // The step-isolation arguments of a tool call (see the launch.json attributes
 // of the same names). Shared by the four launch / attach tools.
@@ -624,14 +635,8 @@ begin
   Result := True;
 end;
 
-function WarningsPayload(const Target: TDdkDebugTarget): TJSONObject;
-begin
-  Result := TJSONObject.Create;
-  Result.AddPair('ddkProject', Target.Project);
-  Result.AddPair('ddkProjectFile', Target.ProjectFile);
-  Result.AddPair('ddkKind', Target.Kind);
-  Result.AddPair('ddkWarnings', McpJson.StringListToJson(Target.Warnings));
-end;
+const
+  PROJECT_REQUIRED = '"project" is required: the path of a .dproj, or a DDK project id or name.';
 
 function ArgText(Args: TJSONObject; const Key: string): string;
 begin
@@ -694,28 +699,28 @@ function TMcpServer.TryLaunchOptionsFromProject(Args: TJSONObject; out Opts: TLa
 begin
   Extra := nil;
   Opts  := Default(TLaunchOptions);
-  var ProjectRef := ArgText(Args, 'project');
-  if ProjectRef.Trim = '' then begin
-    Err := '"project" is required: a DDK project id, a project name, or a .dproj/.dpr/.dpk path.';
+  var Request := McpProjectTools.ProjectRequestFrom(Args);
+  if Request.ProjectFile = '' then begin
+    Err := PROJECT_REQUIRED;
     Exit(False);
   end;
   var Target: TDdkDebugTarget;
-  if not DdkTarget.FetchDebugTarget(FDdkExe, ProjectRef.Trim, ArgText(Args, 'compiler').Trim, Target, Err) then
+  if not DelphiProject.FetchProjectTarget(FDdkExe, Request, ArgText(Args, 'hostApplication').Trim, Target, Err) then
     Exit(False);
   if not DdkTarget.LaunchOptionsFromTarget(Target, Opts, Err) then
     Exit(False);
-  // An explicit `args` overrides DDK's fused run parameters, as `program` and
-  // `args` in a launch.json entry override what the RAD Studio plugin wrote.
+  // An explicit argument wins over the project's run parameters, as `program`
+  // and `args` in a launch.json entry override what the RAD Studio plugin wrote.
   if (Args <> nil) and (Args.FindValue('args') <> nil) then
     Opts.Args := Args.GetValue<string>('args', '');
-  // DDK's description of a project has no working directory.
-  Opts.WorkingDir := ArgText(Args, 'cwd');
+  if ArgText(Args, 'cwd') <> '' then
+    Opts.WorkingDir := ArgText(Args, 'cwd');
   if not ApplyExceptionArgs(Args, Opts.ExceptionRules, Opts.ExceptionFilters,
        Opts.ExceptionFiltersSet, Opts.DelphiClassFilter, Err) then
     Exit(False);
   Opts.StepIsolationSet := StepIsolationFromJson(Args, Opts.StepIsolationReleaseMs);
   Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
-  Extra := WarningsPayload(Target);
+  Extra := McpProjectTools.TargetFactsToJson(Target);
   Result := True;
 end;
 
@@ -787,7 +792,7 @@ begin
     if ArgText(Args, Key).Trim <> '' then
       Inc(Sources);
   if Sources <> 1 then begin
-    SendToolError(IdJson, 'Pass exactly one of program, project (a DDK project) or configFile (a VS Code ' +
+    SendToolError(IdJson, 'Pass exactly one of program, project (a .dproj) or configFile (a VS Code ' +
       'launch configuration): what to run.');
     Exit;
   end;
@@ -862,11 +867,53 @@ begin
   SendToolJson(IdJson, Reply);
 end;
 
+// ---- a build that may outlast one call ----
+
+procedure TMcpServer.HandleBuildProject(const IdJson: string; Args: TJSONObject);
+begin
+  var WaitSeconds: Integer;
+  var Err: string;
+  if not McpProfilerTools.TryReadWaitSeconds(Args, WaitSeconds, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  if (FBuild <> nil) and not FBuild.Poll then begin
+    SendToolError(IdJson, Format('A build of %s is running: build_wait waits for it (cancel true ends it).',
+      [FBuild.Request.ProjectFile]));
+    Exit;
+  end;
+  var Request: TBuildRequest;
+  if not McpProjectTools.TryBuildRequest(Args, Request, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  FreeAndNil(FBuild);
+  FBuild := TProjectBuild.Create(Request);
+  ArmWait(IdJson, WaitSeconds * 1000, nil, wkBuild);
+end;
+
+procedure TMcpServer.HandleBuildWait(const IdJson: string; Args: TJSONObject);
+begin
+  var WaitSeconds: Integer;
+  var Err: string;
+  if not McpProfilerTools.TryReadWaitSeconds(Args, WaitSeconds, Err) then begin
+    SendToolError(IdJson, Err);
+    Exit;
+  end;
+  if FBuild = nil then begin
+    SendToolError(IdJson, 'No build was started: build_project starts one.');
+    Exit;
+  end;
+  if (Args <> nil) and Args.GetValue<Boolean>('cancel', False) then
+    FBuild.Cancel;
+  ArmWait(IdJson, WaitSeconds * 1000, nil, wkBuild);
+end;
+
 const
   // The tools that take the deferred reply.
-  WAIT_CLASS_TOOLS: array[0..13] of string = ('launch_debuggee', 'launch_from_config', 'launch_project',
+  WAIT_CLASS_TOOLS: array[0..15] of string = ('launch_debuggee', 'launch_from_config', 'launch_project',
     'attach_to_process', 'attach_from_config', 'attach_to_project', 'continue_and_wait', 'step_over', 'step_into',
-    'step_out', 'pause_execution', 'wait_until_stopped', 'profile_run', 'profile_wait');
+    'step_out', 'pause_execution', 'wait_until_stopped', 'profile_run', 'profile_wait', 'build_project', 'build_wait');
 
 function TMcpServer.AnsweredBecauseACallIsWaiting(const IdJson, Name: string): Boolean;
 begin
@@ -882,7 +929,7 @@ begin
   var Pending := Format('%s (request id %s)', [FWait.Tool, FWait.IdJson]);
   // A pause is what makes a waiting call answer: it is carried out, and the
   // stop goes to the call that is already waiting for one.
-  if (Name = 'pause_execution') and (FSession.State = dsRunning) then begin
+  if (Name = 'pause_execution') and (FSession.State = dsRunning) and (FWait.Kind <> wkBuild) then begin
     FSession.Pause;
     var Reply := TJSONObject.Create;
     Reply.AddPair('pauseRequested', TJSONBool.Create(True));
@@ -895,6 +942,11 @@ begin
   var Now64 := GetTickCount64;
   if FWait.Deadline > Now64 then
     SecondsLeft := (FWait.Deadline - Now64 + 999) div 1000;
+  if FWait.Kind = wkBuild then begin
+    SendToolError(IdJson, Format('%s was not started: %s is still waiting for the build and answers by itself ' +
+      'within %d s. One waiting call at a time: read its answer first.', [Name, Pending, SecondsLeft]));
+    Exit;
+  end;
   SendToolError(IdJson, Format('%s was not started: %s is still waiting for the debuggee and answers by itself ' +
     'within %d s. One waiting call at a time: read its answer first. Tools that do not wait work meanwhile ' +
     '(get_debug_session_status, profile_status, profile_stop, set_breakpoint), and pause_execution makes the ' +
@@ -903,23 +955,20 @@ end;
 
 procedure TMcpServer.HandleAttachToProject(const IdJson: string; Args: TJSONObject);
 begin
-  var ProjectRef := '';
-  var Compiler := '';
+  var Request := McpProjectTools.ProjectRequestFrom(Args);
   var Pid: Cardinal := 0;
   var KillOnDetach := False;
   if Args <> nil then begin
-    ProjectRef   := Args.GetValue<string>('project', '');
-    Compiler     := Args.GetValue<string>('compiler', '');
     Pid          := Cardinal(Args.GetValue<Integer>('processId', 0));
     KillOnDetach := Args.GetValue<Boolean>('killOnDetach', False);
   end;
-  if ProjectRef.Trim = '' then begin
-    SendToolError(IdJson, '"project" is required: a DDK project id, a project name, or a .dproj/.dpr/.dpk path.');
+  if Request.ProjectFile = '' then begin
+    SendToolError(IdJson, PROJECT_REQUIRED);
     Exit;
   end;
   var Target: TDdkDebugTarget;
   var Err: string;
-  if not DdkTarget.FetchDebugTarget(FDdkExe, ProjectRef.Trim, Compiler.Trim, Target, Err) then begin
+  if not DelphiProject.FetchProjectTarget(FDdkExe, Request, ArgText(Args, 'hostApplication').Trim, Target, Err) then begin
     SendToolError(IdJson, Err);
     Exit;
   end;
@@ -942,11 +991,13 @@ begin
   Opts.BreakpointThreadHoldOff := BreakpointThreadHoldOffFromJson(Args);
   // A pid disambiguates several running instances; otherwise the name goes
   // through the same single-instance / candidate-list rule attach_to_process has.
-  PerformAttach(IdJson, Pid, PName, KillOnDetach, Opts, WarningsPayload(Target));
+  PerformAttach(IdJson, Pid, PName, KillOnDetach, Opts, McpProjectTools.TargetFactsToJson(Target));
 end;
 
 function TMcpServer.WaitIsOver: Boolean;
 begin
+  if FWait.Kind = wkBuild then
+    Exit(FBuild.Poll);
   // The debuggee stopped, ended, or was let go.
   if (FSession.StopGeneration > FWait.Baseline) or FSession.HasExited or (FSession.State = dsDetached) then
     Exit(True);
@@ -967,10 +1018,12 @@ begin
   FWait.Active := False;
   var IdJson := FWait.IdJson;
   try
-    if FWait.Kind = wkProfile then
-      SendRunState(IdJson)
+    case FWait.Kind of
+      wkProfile: SendRunState(IdJson);
+      wkBuild:   SendToolJson(IdJson, McpProjectTools.BuildToJson(FBuild));
     else
       SendSnapshotResult(IdJson);
+    end;
   except
     on E: Exception do begin
       // The sender owns the extra fields and may not have got to free them.
@@ -1263,7 +1316,31 @@ begin
       Exit;
     end;
 
-    // ---- launch / attach a delphi-devkit (DDK) project ----
+    // ---- a Delphi project: what it is, its options, its build ----
+    if (Name = 'describe_project') or (Name = 'configure_debug_build') then begin
+      var Reply: TJSONObject;
+      var Err: string;
+      var Answered: Boolean;
+      if Name = 'describe_project' then
+        Answered := McpProjectTools.TryDescribeProject(Args, Reply, Err)
+      else
+        Answered := McpProjectTools.TryConfigureDebugBuild(Args, Reply, Err);
+      if Answered then
+        SendToolJson(IdJson, Reply)
+      else
+        SendToolError(IdJson, Err);
+      Exit;
+    end;
+    if Name = 'build_project' then begin
+      HandleBuildProject(IdJson, Args);
+      Exit;
+    end;
+    if Name = 'build_wait' then begin
+      HandleBuildWait(IdJson, Args);
+      Exit;
+    end;
+
+    // ---- launch / attach a project ----
     if Name = 'launch_project' then begin
       HandleLaunchProject(IdJson, Args);
       Exit;

@@ -5,7 +5,7 @@ real debugger built on the Windows Debug API, written in Delphi.
 
 **Two front ends, one engine.** A **Debug Adapter Protocol** server makes it a
 first-class debugger inside VS Code. An **MCP server** hands the same engine to
-an **AI agent**: 77 tools to set breakpoints, step, read locals, evaluate
+an **AI agent**: 81 tools to set breakpoints, step, read locals, evaluate
 expressions, measure **code coverage** and **profile performance** (sampling, and
 timing per routine or per line), so an agent can run your program and read what
 it actually does instead of inferring it from the source. Neither is an
@@ -38,7 +38,7 @@ The repository contains **three programs** that share one debugger engine:
 |---|---|---|
 | **Debug adapter** | A **Debug Adapter Protocol (DAP)** server. This is the debugger itself: breakpoints, stepping, call stacks, variables, expression evaluation. Any DAP client can drive it. | `VisualStudioCodeDelphiDebugger\` |
 | **VS Code extension** | The client that makes it usable in the editor: the `delphi` debug type (alias `delphi-win64`), the process picker for attaching, status-bar progress, and an editor for the exception rules. | `install\mca-software.delphi-debugger\` |
-| **MCP server** | The same engine exposed to an **AI agent** over the Model Context Protocol — 77 tools (`set_breakpoint`, `step_into`, `get_locals`, `evaluate_expression`, `get_call_stack`, `read_memory`, …). It lets an agent run a program, stop it, and read its actual state instead of guessing from the source. | `MCPDebugger\` |
+| **MCP server** | The same engine exposed to an **AI agent** over the Model Context Protocol — 81 tools (`set_breakpoint`, `step_into`, `get_locals`, `evaluate_expression`, `get_call_stack`, `read_memory`, …). It lets an agent run a program, stop it, and read its actual state instead of guessing from the source. | `MCPDebugger\` |
 
 The rest of the tree:
 
@@ -952,11 +952,12 @@ registrations that point at that exe; `-Unregister` alone removes the names
 whatever they point at. `install\Install.exe` offers the Claude Code
 registration at the end of an install.
 
-The 77 tools cover the debugging cycle, line coverage, sampling and routine timing:
+The 81 tools cover the debugging cycle, line coverage, sampling and routine timing:
 
 | Group | Tools |
 |---|---|
-| Session | `launch_project`, `attach_to_project` (a delphi-devkit project: everything else comes from DDK), `launch_debuggee`, `launch_from_config`, `attach_to_process`, `attach_from_config`, `list_debuggable_processes`, `detach_debugger`, `terminate_debuggee`, `stop_debugging`, `get_debug_session_status` |
+| Projects | `describe_project` (what a `.dproj` builds, where, with which Delphi, which debug options it lacks), `configure_debug_build` (writes those options into the project), `build_project`, `build_wait` (MSBuild, in the background) |
+| Session | `launch_project`, `attach_to_project` (from the `.dproj` alone, or a delphi-devkit project), `launch_debuggee`, `launch_from_config`, `attach_to_process`, `attach_from_config`, `list_debuggable_processes`, `detach_debugger`, `terminate_debuggee`, `stop_debugging`, `get_debug_session_status` |
 | Breakpoints | `set_breakpoint`, `set_breakpoints`, `list_breakpoints`, `remove_all_breakpoints`, `set_exception_filters` |
 | Exceptions | `set_exception_rules`, `get_exception_rules`, `get_exception_log` (exceptions recorded by `log` / `logStack` rules, without stopping the debuggee); every launch / attach tool also takes `exceptionRules` / `exceptionRulesFile`. An MCP session runs only under the rules the agent passes: the VS Code rule files are never read |
 | Execution | `continue_and_wait`, `step_over`, `step_into`, `step_out`, `pause_execution`, `wait_until_stopped` |
@@ -972,14 +973,17 @@ the running program where it is: either way the first answer is a stop, with
 breakpoints still to be set. One call waits for the debuggee at a time; a
 second one is refused by name instead of displacing the first.
 
-`launch_project` and `attach_to_project` ask delphi-devkit for the project's
-debug target (`ddk.exe debug-target … --json`), so an agent starts a session
-from a project name alone, with the real executable or host application,
-symbols, sources and packages; DDK's warnings come back in the reply. When DDK
-is not installed, `launch_from_config` and `attach_from_config` read the
-`launch.json` or `.code-workspace` the IDE plugin generated instead. Either way the session starts
-with the project's real symbol and source paths rather than a hand-built
-approximation.
+A `.dproj` is all an agent needs: neither VS Code nor a `launch.json` nor
+delphi-devkit. The server has MSBuild evaluate the project (0.2 s, nothing is
+compiled), so `launch_project` and `attach_to_project` start with the real
+executable or host application, symbols, source paths and run arguments, and
+`build_project` compiles it with the Delphi it belongs to. When several Delphi
+versions are installed and nothing says which one is right, the build is
+refused and the agent asks; `.delphi-debugger.json` in the repository keeps the
+answer (`docs/MCP_SERVER.md`, "Delphi projects"). `launch_from_config` and
+`attach_from_config` read a VS Code `launch.json` or `.code-workspace` when one
+of its configurations is wanted, and a delphi-devkit project can be named by id
+or name when DDK is installed.
 `get_compact_debug_snapshot` returns location, stack and locals in one call,
 which is usually what an agent wants after a stop and costs far fewer tokens
 than three round trips.
@@ -1010,7 +1014,7 @@ symbol resolution reaches both.
 |---|---|
 | `DebuggerCore\` | The debugger proper: Windows debug loop, symbol readers (`.rsm`, TD32, `.map`, `.dcp`, JCL), expression evaluator, exception rules |
 | `VisualStudioCodeDelphiDebugger\` | DAP server: reads DAP from stdin, drives the engine |
-| `MCPDebugger\` | MCP server: the same engine as 77 tools an agent can call |
+| `MCPDebugger\` | MCP server: the same engine as 81 tools an agent can call |
 | `install\mca-software.delphi-debugger\` | VS Code extension: registers the `delphi` debug type (alias `delphi-win64`), the attach picker and the exception-rules editor, and bundles the adapter and the MCP server |
 | `Debugme.dpr` | A small program used as a debug target while developing the debugger |
 

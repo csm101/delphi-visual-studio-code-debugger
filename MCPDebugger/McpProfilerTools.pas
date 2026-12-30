@@ -36,8 +36,10 @@ const
   /// <summary>What the server tells a client about itself in `initialize`:
   /// the workflows, in the order an agent runs them.</summary>
   SERVER_INSTRUCTIONS =
-    'Delphi debugger, line coverage and sampling profiler for Windows programs (64- and 32-bit; executables and ' +
-    'runtime packages). ' +
+    'Delphi debugger, line coverage and sampling profiler for Windows programs (64- and 32-bit, runtime ' +
+    'packages included). ' +
+    'A project is its .dproj: describe_project says what it builds and with which Delphi, ' +
+    'configure_debug_build adds the debug options it lacks, build_project compiles it. ' +
     'Debugging: launch_project (or launch_debuggee / launch_from_config) stops at entry, attach_* ' +
     'stops the running process where it is -> set_breakpoint -> continue_and_wait -> get_locals / ' +
     'get_call_stack / evaluate_expression -> step_over / step_into / step_out -> terminate_debuggee. ' +
@@ -49,12 +51,11 @@ const
     'profile_report gives the overview. The scope defaults to the source files under sourceRoot ' +
     '(without one: the main module); narrow it with include / exclude. Several test programs, one ' +
     'result: give the later runs appendTo: <sessionId>. The percentage is of the lines the measured ' +
-    'programs hold unless a reference fixes the total: coverage_reference (or reference on the ' +
-    'collection) reads the built binaries of the project under test, so code no test links counts ' +
-    'as not run. Results are kept in a database per session and stay readable after the debuggee is ' +
+    'programs hold; coverage_reference reads the built binaries of the project under test, so that code ' +
+    'no test links counts as not run. Results stay readable after the debuggee is ' +
     'gone: profile_sessions lists them, and every query tool takes sessionId (default: the last ' +
-    'session). Hits are exact counts; "N+" (ran at least N times) marks the few lines no cheap counting ' +
-    'probe fits, which exactCounts: true counts too at a debug event per pass. It is line coverage, not ' +
+    'session). Hits are exact counts; "N+" (at least N) marks the few lines no cheap ' +
+    'probe fits, which exactCounts: true counts too. It is line coverage, not ' +
     'branch coverage. Where the time goes: the same tools with mode "sampling" (one collection at a time), then ' +
     'profile_hotspots -> profile_tree / profile_callers -> profile_annotate_source; counts are samples, *_cpu ' +
     'only ticks in which the thread ran. Calls and time per routine: mode "timing" (it starts at a stop), then ' +
@@ -139,7 +140,8 @@ implementation
 
 uses
   ProfilerHost, CoverageCollector, CoverageReport, SamplingReport, TimingReport, TimingProfiler, ProfileStore,
-  ProfileSessions, ProfileReference, CountingProbeForms, McpJson, DdkTarget;
+  ProfileSessions, ProfileReference, CountingProbeForms, McpJson, DdkTarget, DelphiProject,
+  McpProjectTools;
 
 {$SCOPEDENUMS ON}
 type
@@ -164,8 +166,9 @@ const
   DEFAULT_EDGE_ROWS    = 30;
   DEFAULT_TIMING_ROWS  = 30;
   // What profile_run takes beside the fields of the collection.
-  RUN_ARGUMENTS: array[0..20] of string = ('program', 'args', 'cwd', 'mapFile', 'rsmFile', 'sourceRoot',
-    'sourceSearchPaths', 'workspaceFolder', 'project', 'compiler', 'configFile', 'configName', 'exceptionFilters',
+  RUN_ARGUMENTS: array[0..24] of string = ('program', 'args', 'cwd', 'mapFile', 'rsmFile', 'sourceRoot',
+    'sourceSearchPaths', 'workspaceFolder', 'project', 'platform', 'config', 'delphi', 'compiler', 'hostApplication',
+    'configFile', 'configName', 'exceptionFilters',
     'delphiExceptionClasses', 'exceptionRules', 'exceptionRulesFile', 'stepIsolation', 'stepIsolationReleaseMs',
     'holdThreadsAtBreakpoints', 'waitSeconds', 'durationSeconds');
   RUN_ARGUMENT_KEEP = 'keepRunning';
@@ -627,13 +630,35 @@ begin
   Result.Text := Text;
 end;
 
-// The binaries of a DDK project, and where its sources are: the program, or
-// the modules of the project that are built.
-function TryReferenceOfProject(const DdkExe, ProjectRef, Compiler: string; var Request: TReferenceRequest;
+// What a project file builds, as the reference. Its host application, if it has
+// one, is no part of it.
+function TryReferenceOfProjectFile(const Asked: TProjectRequest; var Request: TReferenceRequest;
   out Error: string): Boolean;
 begin
+  var Info: TProjectInfo;
+  if not TryReadProject(Asked, Info, Error) then
+    Exit(False);
+  if not FileExists(Info.Output) then begin
+    Error := Format('%s is not built (%s): build it first, with build_project.', [Info.Name, Info.Output]);
+    Exit(False);
+  end;
+  Request.Binaries := Request.Binaries + [Info.Output];
+  if Request.SourceRoot.Trim = '' then
+    Request.SourceRoot := Info.SourceRoot;
+  if Length(Request.ExtraSourcePaths) = 0 then
+    Request.ExtraSourcePaths := Info.SourceSearchPaths;
+  Result := True;
+end;
+
+// The binaries of a project, and where its sources are: the program, or the
+// modules of the project that are built.
+function TryReferenceOfProject(const DdkExe: string; const Asked: TProjectRequest; var Request: TReferenceRequest;
+  out Error: string): Boolean;
+begin
+  if IsProjectFilePath(Asked.ProjectFile) then
+    Exit(TryReferenceOfProjectFile(Asked, Request, Error));
   var Target: TDdkDebugTarget;
-  if not DdkTarget.FetchDebugTarget(DdkExe, ProjectRef.Trim, Compiler.Trim, Target, Error) then
+  if not DdkTarget.FetchDebugTarget(DdkExe, Asked.ProjectFile, Asked.Delphi, Target, Error) then
     Exit(False);
   for var Module in Target.Modules do
     if Module.Binary <> '' then
@@ -832,12 +857,12 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
       Exit(ErrorReply(Error));
     var ProjectRef := ArgStr('project');
     if (ProjectRef.Trim <> '') and (Length(Request.Binaries) > 0) then
-      Exit(ErrorReply('Pass binaries (paths) or project (a DDK project), not both.'));
+      Exit(ErrorReply('Pass binaries (paths) or project (a .dproj), not both.'));
     if (ProjectRef.Trim = '') and (Length(Request.Binaries) = 0) then
       Exit(ErrorReply('Pass binaries (the built executables, DLLs or packages of the project under test, by ' +
-        'path) or project (a DDK project id, name or .dproj path).'));
+        'path) or project (the path of a .dproj, or a DDK project id or name).'));
     if (ProjectRef.Trim <> '') and
-       not TryReferenceOfProject(DdkExe, ProjectRef, ArgStr('compiler'), Request, Error) then
+       not TryReferenceOfProject(DdkExe, McpProjectTools.ProjectRequestFrom(Args), Request, Error) then
       Exit(ErrorReply(Error));
     var Outcome: TReferenceOutcome;
     if not Session.Profiler.AddReference(Request, Outcome, Error) then

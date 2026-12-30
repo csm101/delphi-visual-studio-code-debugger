@@ -49,6 +49,11 @@ type
     Modules:           TArray<TDdkModule>;
     Args:              TArray<string>;
     Warnings:          TArray<string>;
+    // Set by the server's own reader of a .dproj (DelphiProject.pas), which
+    // describes a project in the same record; never by DDK.
+    FromProjectFile:   Boolean;
+    RunParams:         string;    // the run arguments as one command line
+    WorkingDir:        string;
   end;
 
 // Parses `ddk.exe debug-target --json` output. False + ErrMsg when the text is
@@ -106,7 +111,7 @@ implementation
 
 uses
   System.Classes, System.IOUtils, System.StrUtils, System.Generics.Collections,
-  System.Generics.Defaults, Winapi.Windows;
+  System.Generics.Defaults, ChildProcess;
 
 // ---------------------------------------------------------------- parsing --
 
@@ -295,6 +300,9 @@ begin
     Exit(False);
   Opts.ExePath          := Target.Executable;
   Opts.Args             := JoinCommandLineArgs(Target.Args);
+  if Target.RunParams <> '' then
+    Opts.Args           := Target.RunParams;
+  Opts.WorkingDir       := Target.WorkingDir;
   Opts.MapPath          := Target.MapPath;
   Opts.RsmPath          := Target.RsmPath;
   Opts.SourceRoot       := Target.SourceRoot;
@@ -400,101 +408,38 @@ begin
     Result := 'cmd.exe /c "' + Result + '"';
 end;
 
-function ReadAllFromPipe(Pipe: THandle): TBytes;
-begin
-  Result := nil;
-  var Buffer: array[0..8191] of Byte;
-  while True do begin
-    var Got: DWORD := 0;
-    if not ReadFile(Pipe, Buffer, SizeOf(Buffer), Got, nil) or (Got = 0) then
-      Break;
-    var Offset := Length(Result);
-    SetLength(Result, Offset + Integer(Got));
-    Move(Buffer, Result[Offset], Got);
-  end;
-end;
-
-// Stdout and stderr are drained on threads while the process runs: a pipe that
-// nobody reads fills up, and a child writing 200 search paths would block on it
-// forever, which this end would read as a hang.
 function RunDdkDebugTarget(const DdkExe, ProjectRef, Compiler: string;
   out Json, ErrMsg: string): Boolean;
 const
   TIMEOUT_MS = 120000;
 begin
-  Result := False;
   Json   := '';
   ErrMsg := '';
-
-  var Sec: TSecurityAttributes;
-  Sec.nLength := SizeOf(Sec);
-  Sec.bInheritHandle := True;
-  Sec.lpSecurityDescriptor := nil;
-  var OutRead, OutWrite, ErrRead, ErrWrite: THandle;
-  if not CreatePipe(OutRead, OutWrite, @Sec, 0) then
-    RaiseLastOSError;
-  if not CreatePipe(ErrRead, ErrWrite, @Sec, 0) then
-    RaiseLastOSError;
-  SetHandleInformation(OutRead, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(ErrRead, HANDLE_FLAG_INHERIT, 0);
-
-  var SI := Default(TStartupInfo);
-  SI.cb := SizeOf(SI);
-  SI.dwFlags := STARTF_USESTDHANDLES;
-  SI.hStdInput  := GetStdHandle(STD_INPUT_HANDLE);
-  SI.hStdOutput := OutWrite;
-  SI.hStdError  := ErrWrite;
-  var PI: TProcessInformation;
-  var Cmd := DdkCommandLine(DdkExe, ProjectRef, Compiler);
-  UniqueString(Cmd);
-  var Started := CreateProcess(nil, PChar(Cmd), nil, nil, True, CREATE_NO_WINDOW, nil, nil, SI, PI);
-  var StartError := GetLastError;
-  CloseHandle(OutWrite);
-  CloseHandle(ErrWrite);
-  if not Started then begin
-    CloseHandle(OutRead);
-    CloseHandle(ErrRead);
-    ErrMsg := Format('could not start %s: %s', [DdkExe, SysErrorMessage(StartError)]);
-    Exit;
-  end;
-
-  var OutBytes, ErrBytes: TBytes;
-  var OutThread := TThread.CreateAnonymousThread(procedure begin OutBytes := ReadAllFromPipe(OutRead); end);
-  var ErrThread := TThread.CreateAnonymousThread(procedure begin ErrBytes := ReadAllFromPipe(ErrRead); end);
-  OutThread.FreeOnTerminate := False;
-  ErrThread.FreeOnTerminate := False;
-  OutThread.Start;
-  ErrThread.Start;
+  var Child: TChildProcess;
   try
-    var Waited := WaitForSingleObject(PI.hProcess, TIMEOUT_MS);
-    if Waited <> WAIT_OBJECT_0 then begin
-      TerminateProcess(PI.hProcess, 1);
+    Child := TChildProcess.Create(DdkCommandLine(DdkExe, ProjectRef, Compiler));
+  except
+    on E: EOSError do begin
+      ErrMsg := Format('could not start %s: %s', [DdkExe, SysErrorMessage(E.ErrorCode)]);
+      Exit(False);
+    end;
+  end;
+  try
+    if not Child.WaitFor(TIMEOUT_MS) then begin
       ErrMsg := Format('ddk.exe did not answer within %d s', [TIMEOUT_MS div 1000]);
+      Exit(False);
     end;
-    var ExitCode: DWORD := 1;
-    GetExitCodeProcess(PI.hProcess, ExitCode);
-    CloseHandle(PI.hThread);
-    CloseHandle(PI.hProcess);
-    OutThread.WaitFor;
-    ErrThread.WaitFor;
-    CloseHandle(OutRead);
-    CloseHandle(ErrRead);
-    Json := TEncoding.UTF8.GetString(OutBytes);
-    var Err := TEncoding.UTF8.GetString(ErrBytes).Trim;
-    if ErrMsg <> '' then
-      Exit;
-    if ExitCode <> 0 then begin
-      ErrMsg := Err;
-      if ErrMsg = '' then
-        ErrMsg := Json.Trim;
-      if ErrMsg = '' then
-        ErrMsg := Format('ddk.exe exited with code %d', [ExitCode]);
-      Exit;
-    end;
-    Result := True;
+    Json := TEncoding.UTF8.GetString(Child.Output);
+    if Child.ExitCode = 0 then
+      Exit(True);
+    ErrMsg := TEncoding.UTF8.GetString(Child.Errors).Trim;
+    if ErrMsg = '' then
+      ErrMsg := Json.Trim;
+    if ErrMsg = '' then
+      ErrMsg := Format('ddk.exe exited with code %d', [Child.ExitCode]);
+    Result := False;
   finally
-    OutThread.Free;
-    ErrThread.Free;
+    Child.Free;
   end;
 end;
 

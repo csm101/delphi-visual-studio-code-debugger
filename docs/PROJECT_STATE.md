@@ -309,6 +309,15 @@ regression):
   `Test_StepProgress_SupersedesAnOpenVariablesBusyPeriod`; mechanism in
   `DAP_DEBUGGER_ARCHITECTURE.md` "Stepping", rules in `TRAPS.md`.
 
+Project knowledge from the `.dproj` alone (MCP server; not in a release yet):
+- **`describe_project`, `configure_debug_build`, `build_project`, `build_wait`**,
+  and a `.dproj` path accepted by `launch_project`, `attach_to_project`,
+  `profile_run` and `coverage_reference`, with `platform`, `config`, `delphi` and
+  `hostApplication`. MSBuild evaluates the project; the Delphi version is decided
+  from evidence and asked for when the evidence does not decide. Mechanism in
+  `DAP_DEBUGGER_ARCHITECTURE.md`, "Delphi projects without the IDE"; tools in
+  `MCP_SERVER.md`, "Delphi projects"; tests in `TEST_CATALOG.md`, "BG".
+
 Project knowledge from delphi-devkit (DDK):
 - **A configuration names a DDK project and nothing else** (`ddkProject`, or
   `delphiProjectFile` without `program`). The extension's configuration
@@ -322,7 +331,7 @@ Project knowledge from delphi-devkit (DDK):
   other warnings are notifications. Pure mapping in `ddkTarget.js`, tested in
   `install/extension-tests/test-ddk-target.js`; the provider and the old-copy
   warning in `test-ddk-provider.js`.
-- **MCP `launch_project` / `attach_to_project`** run `ddk.exe debug-target`
+- **MCP `launch_project` / `attach_to_project`**, given a DDK id or name, run `ddk.exe debug-target`
   and map the reply through `MCPDebugger\DdkTarget.pas` onto the same
   `TLaunchOptions` / `TAttachOptions` the launch.json reader produces
   (`DdkTargetTests.pas` on the fixture; `McpE2ETests.LaunchProject_*` end to
@@ -888,7 +897,11 @@ Version 0.10.3 (released 2026-12-24) reads the types of globals and locals from 
 items, Delphi 2007 objects) and adds the comparison between versions,
 `DevTools\ExprDiffProbe`, to the release procedure. Suite: 1942 found / 1938
 pass / 0 fail / 4 ignored.
-Next: the roadmap's command-line tools, VS Code views and Claude Code plugin.
+Since then, for the next release: the MCP server works from a `.dproj` alone
+(`describe_project`, `configure_debug_build`, `build_project`, `build_wait`,
+81 tools), the ground the Claude Code plugin and its skills stand on.
+Next: the Claude Code plugin (with skills for debugging, performance and
+coverage), then the roadmap's command-line tools and VS Code views.
 
 1. **The MCP server gains a profiler and code coverage** — one server, one
    engine. Coverage at line level by instrumentation, a hit count for every
@@ -911,7 +924,13 @@ Next: the roadmap's command-line tools, VS Code views and Claude Code plugin.
    every change. Not planned yet.
 
 Distribution, a third channel beside the VS Code extension and the GitHub
-release with `Setup.exe` (owner, 2026-11-29; not scheduled yet):
+release with `Setup.exe` (owner, 2026-11-29). Started 2026-12-30: `plugin\` holds
+the manifest and three skills in English (`delphi-debug`, `delphi-performance`,
+`delphi-coverage`), `scripts\build_plugin.bat` assembles them with the server
+into `dist\claude-plugin`, a marketplace of one plugin that `claude plugin
+validate` accepts. Not published; open: where the published copy lives, the
+double registration with the extension and `Setup.exe`, the release script, a
+trial of the skills in real sessions.
 
 - **A Claude Code plugin** that installs the MCP server without VS Code and
   keeps it updated through the plugin marketplace's own updates. Feasible: the

@@ -32,6 +32,7 @@ const
   SESSION_ID_DESC = 'Stored session: an id, a name only one has, or the database path of an archive. Default: ' +
     'this debug session''s collection, else the last session.';
   AS_IN_START = 'As in profile_start.';
+  AS_IN_LAUNCH = 'As in launch_project.';
   AS_IN_REPORT = 'As in profile_report.';
 
 function ProfileOptionProp(Attach: Boolean): TPropSpec;
@@ -79,7 +80,11 @@ begin
      Prop('mode', 'string', AS_IN_START),
      Prop('intervalMs', 'integer', AS_IN_START),
      Prop('level', 'string', AS_IN_START),
-     Prop('project', 'string', 'A DDK project (id, name or .dproj path) instead of program.'),
+     Prop('project', 'string', 'A .dproj path (or a DDK id or name) instead of program.'),
+     Prop('platform', 'string', AS_IN_LAUNCH),
+     Prop('config', 'string', AS_IN_LAUNCH),
+     Prop('delphi', 'string', AS_IN_LAUNCH),
+     Prop('hostApplication', 'string', AS_IN_LAUNCH),
      Prop('configFile', 'string', 'A VS Code launch.json / .code-workspace instead of program; configName ' +
        'picks the entry.'),
      Prop('args', 'string', 'Command line arguments.'),
@@ -155,7 +160,9 @@ begin
     'session. Returns JSON.',
     [ArrayProp('binaries', 'Paths of executables, DLLs or packages built with debug information.',
        ItemsOfType('string')),
-     Prop('project', 'string', 'A DDK project (id, name or .dproj path) instead of binaries.'),
+     Prop('project', 'string', 'A .dproj path (or a DDK id or name) instead of binaries.'),
+     Prop('platform', 'string', AS_IN_LAUNCH),
+     Prop('config', 'string', AS_IN_LAUNCH),
      Prop('sessionId', 'string', 'The session that takes it. Default: this debug session''s collection, else ' +
        'the last session.'),
      Prop('name', 'string', 'Instead of sessionId: create a session of this name to hold the reference, then ' +

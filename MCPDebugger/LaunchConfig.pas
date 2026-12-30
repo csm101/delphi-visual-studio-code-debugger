@@ -42,6 +42,23 @@ function LoadAttachConfig(const ConfigFile, ConfigName, WorkspaceFolder: string;
   out Opts: TAttachOptions; out ProcessId: Cardinal; out ProcessName: string;
   out ErrMsg: string): Boolean;
 
+type
+  /// <summary>A VS Code configuration that concerns a project.</summary>
+  TFoundConfiguration = record
+    Name:       string;
+    Request:    string;   // 'launch' | 'attach'
+    ConfigFile: string;
+  end;
+
+/// <summary>The configurations of a launch.json or .code-workspace, beside the
+/// project or a few directories above it, that name the project
+/// (<c>delphiProjectFile</c>) or start its program.</summary>
+/// <param name="ProjectFile">Full path of the .dproj.</param>
+/// <param name="ProgramPath">What the project builds; may be empty.</param>
+/// <remarks>A file that cannot be read is passed over: the caller asked about
+/// the project, not about VS Code.</remarks>
+function ConfigurationsOfProject(const ProjectFile, ProgramPath: string): TArray<TFoundConfiguration>;
+
 implementation
 
 uses
@@ -348,6 +365,70 @@ begin
     Exit;
   end;
   Result := True;
+end;
+
+function SamePath(const A, B: string): Boolean;
+begin
+  if (A = '') or (B = '') then
+    Exit(False);
+  Result := SameText(ExpandFileName(StringReplace(A, '/', '\', [rfReplaceAll])), ExpandFileName(B));
+end;
+
+function ConfigurationsIn(const ConfigFile, ProjectFile, ProgramPath: string): TArray<TFoundConfiguration>;
+begin
+  Result := nil;
+  var Root := TJSONObject.ParseJSONValue(StripJsonc(TFile.ReadAllText(ConfigFile)));
+  try
+    if not (Root is TJSONObject) then
+      Exit;
+    var Configurations := FindConfigurations(TJSONObject(Root));
+    if Configurations = nil then
+      Exit;
+    var Folder := DefaultWorkspaceFolder(ConfigFile, TJSONObject(Root));
+    for var Item in Configurations do begin
+      if not (Item is TJSONObject) then
+        Continue;
+      var Configuration := TJSONObject(Item);
+      if not IsDelphiConfigType(Configuration.GetValue<string>('type', '')) then
+        Continue;
+      var OfProject := ResolveVars(Configuration.GetValue<string>('delphiProjectFile', ''), Folder);
+      var Starts    := ResolveVars(Configuration.GetValue<string>('program', ''), Folder);
+      if not SamePath(OfProject, ProjectFile) and not SamePath(Starts, ProgramPath) then
+        Continue;
+      var Found: TFoundConfiguration;
+      Found.Name       := Configuration.GetValue<string>('name', '');
+      Found.Request    := Configuration.GetValue<string>('request', 'launch');
+      Found.ConfigFile := ConfigFile;
+      Result := Result + [Found];
+    end;
+  finally
+    Root.Free;
+  end;
+end;
+
+function ConfigurationsOfProject(const ProjectFile, ProgramPath: string): TArray<TFoundConfiguration>;
+const
+  LEVELS_UP = 4;
+begin
+  Result := nil;
+  var Directory := ExtractFileDir(ProjectFile);
+  for var Level := 0 to LEVELS_UP do begin
+    var Candidates: TArray<string> := TDirectory.GetFiles(Directory, '*.code-workspace');
+    if TFile.Exists(TPath.Combine(Directory, '.vscode\launch.json')) then
+      Candidates := Candidates + [TPath.Combine(Directory, '.vscode\launch.json')];
+    for var ConfigFile in Candidates do
+      try
+        Result := Result + ConfigurationsIn(ConfigFile, ProjectFile, ProgramPath);
+      except
+        on EInOutError do ;
+        on EEncodingError do ;
+        on EJSONException do ;
+      end;
+    var Parent := ExtractFileDir(Directory);
+    if SameText(Parent, Directory) then
+      Exit;
+    Directory := Parent;
+  end;
 end;
 
 end.

@@ -102,6 +102,21 @@ absurdly.
 
 ## Building
 
+- **A Make does not recompile a unit because an option or a define changed.**
+  Measured with Delphi 12: a unit compiled without debug information, then a Make
+  with it on: the `.map` and the `.rsm` appear and that unit has no line in them.
+  A define given to one build is ignored by a later Make, and stays compiled in
+  after a Build that had it. So debug options are written into the project
+  (`configure_debug_build`), one full Build follows, and `build_project` has no
+  argument for defines (owner decision, 2026-12-30).
+- **`.rsm` files are on by default for Win64 and off for Win32**: Delphi's
+  targets set `DCC_RemoteDebug` by themselves on every platform but Win32. A
+  look at the Win64 properties of a project says nothing about Win32.
+- **MSBuild outside the IDE does not know the IDE's environment variables**; a
+  `$(NAME)` of theirs silently becomes nothing. They are in the registry
+  (`DAP_DEBUGGER_ARCHITECTURE.md`, "Delphi projects without the IDE").
+- **`WriteLinesToFile` of the MSBuild that Delphi uses (.NET Framework 4.0) has
+  no `Encoding`** parameter (`MSB4064`); it writes UTF-8.
 - **`build_runner.bat` does NOT rebuild the adapter, nor the DevTools probes**, and
   `RunTests.exe` links `DebuggerCore` statically. Rebuild EVERY consumer before
   trusting any measurement — stale binaries have produced at least four wrong

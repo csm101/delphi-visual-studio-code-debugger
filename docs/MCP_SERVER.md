@@ -122,20 +122,81 @@ To attach to processes owned by another user or elevated targets, run the client
 
 ## Tool surface
 
-77 tools. `initialize` also answers an `instructions` string
+81 tools. `initialize` also answers an `instructions` string
 (`McpProfilerTools.SERVER_INSTRUCTIONS`): the debugging workflow and the
 coverage workflows (a run, several programs into one session, the reference)
 in a paragraph, which a client hands to its model with the tool list, so the
 tool descriptions do not repeat it.
 
+### Delphi projects
+A project is the path of its `.dproj` (or of the `.dpr` / `.dpk` beside it).
+Neither VS Code nor delphi-devkit is needed: MSBuild evaluates the project
+(`DelphiProject.pas`; about 0.2 s, nothing is compiled). Common arguments:
+`platform` (`Win32` / `Win64`), `config`, `delphi` (`"12"`, `"Delphi 11"`,
+`"23.0"`); without them the project's own defaults apply. A platform or
+configuration the project does not have is refused with the list of those it has.
+
+- `describe_project` — `project`: a `.dproj`, or a directory (default: the
+  current one), which lists the projects under it and the installed Delphi
+  versions. Of a project: `kind`, `platforms`, `configs`, `delphi` (`version`,
+  `because`, and `uncertain` when it has to be asked), `output` (`path`,
+  `exists`, `bitness`, `map`, `rsm`), `hostApplication`, `args`, `cwd`,
+  `debugOptions` (`complete`, `missing`) and `launchConfigurations`: the VS Code
+  configurations that name the project or start its program. They are listed,
+  never merged: `launch_from_config` uses one when the user names it.
+- `configure_debug_build` — writes the options the debugger needs into ONE build
+  configuration (`config`, default `Debug`) of the `.dproj`, so that every later
+  build has them, the IDE's included. Only what is missing on some Windows
+  platform of the project is touched, the file keeps its encoding and layout, and
+  without `apply: true` the changes are only listed. A read-only file is refused.
+  Afterwards one build with `rebuild: true` is needed (`TRAPS.md`, "Building").
+  The options: `DCC_Optimize=false`, `DCC_DebugInformation=2`,
+  `DCC_LocalDebugSymbols=true`, `DCC_MapFile=3`, `DCC_DebugInfoInExe=true`
+  (TD32), `DCC_RemoteDebug=true` (`.rsm`), `DCC_UseMSBuildExternally=true`.
+- `build_project` — a `.dproj` or `.groupproj`; `rebuild` (default false: Make,
+  only what changed), `waitSeconds` (default 30, 0 to 600). MSBuild runs in the
+  background with the IDE's environment variables and
+  `DCC_UseMSBuildExternally=true`, nothing else is forced: no defines, no debug
+  options. The answer: `build` = `succeeded`, `failed`, `cancelled` or `running`,
+  `errors` / `warnings` (`file`, `line`, `code`, `message`; the first 50 / 20,
+  with the counts), `advice` when the failure needs a word (the program is
+  running; a Community Edition does not compile outside the IDE) and `logFile`.
+  One build at a time; the debugger tools stay available.
+- `build_wait` — waits again; `cancel: true` ends the build, compiler included.
+
+**Which Delphi.** In this order: `delphi` in the call; `.delphi-debugger.json`
+beside the project or in a directory above it; the only one installed; the
+compiler that made the program already built (its version is in the image);
+`ProjectVersion` in the `.dproj`. When the last two contradict each other, or
+do not decide, the choice is *uncertain*: good enough to read and launch,
+`build_project` refuses and asks. The file belongs in the repository, so the
+answer is given once for everybody:
+
+```json
+{ "delphi": "12", "projects": { "*D28.dproj": "11" } }
+```
+
+A mask in `projects` that matches the project's file name wins over `delphi`.
+
 ### Session & process
-- `launch_project` — **prefer this over `launch_debuggee` / `launch_from_config`
-  when delphi-devkit (DDK) is present.** Args: `project` (required: a DDK
-  project id, a project name, or a `.dproj` / `.dpr` / `.dpk` path; a path DDK
-  does not manage is described ad hoc, `compiler` picking its compiler), `args`
-  (overrides the run parameters DDK reports), `cwd` (as in `launch_debuggee`;
-  DDK reports no working directory), `stopAtEntry`,
-  `exceptionFilters`, `delphiExceptionClasses` as in `launch_debuggee`. The
+- `launch_project` — **prefer this over `launch_debuggee`.** Args: `project`
+  (required: a project file, or a DDK project id or name), `platform`, `config`,
+  `delphi`, `hostApplication` (the program to run instead of the one the project
+  names), `args` (instead of the project's run parameters), `cwd` (instead of
+  the project's), `exceptionFilters`, `delphiExceptionClasses` as in
+  `launch_debuggee`. What the call says always wins over the `.dproj`. A program
+  runs itself; a package or library runs its host application, with its own
+  symbols bound when it loads. **It does not compile, and does not check whether
+  the program is older than the sources** (on a large project that check takes a
+  minute): call `build_project` when sources changed. Refused: a program that is
+  not built, and one built for another platform, which means that the project
+  puts both platforms into one directory. The reply is the entry-stop snapshot
+  plus `project`, `projectFile`, `projectKind`, `platform`, `config`, `delphi`
+  and `warnings` (debug options missing, no `.map` / `.rsm`, a package not
+  built).
+- `launch_project` with **a delphi-devkit (DDK) project** id or name, when DDK is
+  installed. DDK decides platform and configuration (`platform` / `config` are
+  refused). The
   server runs `ddk.exe debug-target <project> --json` (located through
   `--ddk-exe`, then `DDK_EXE`, then PATH, then the packaged DDK extension's
   bundled copy), maps the reply onto the same launch request `launch_from_config`
@@ -151,7 +212,7 @@ tool descriptions do not repeat it.
   with DDK's warning text.
 - `attach_to_project` — the same, for a running instance of the project's
   executable (the program, or the Host Application of a package / DLL). Args:
-  `project`, `compiler`, `processId` (to pick one of several running
+  `project`, `platform`, `config`, `delphi`, `hostApplication`, `processId` (to pick one of several running
   instances; otherwise one instance attaches directly and several fail with the
   candidate list, as `attach_to_process` does), `killOnDetach`.
 - `list_debuggable_processes` — pid, exe name/path, command line, parent pid,
@@ -724,7 +785,7 @@ binaries of the project under test -- the application's executable, a package,
 several of them -- read as files; nothing is run. Every line with code in them
 becomes a line of the session, covered or not.
 
-- `coverage_reference` — `binaries` (paths) or `project` (a DDK project: its
+- `coverage_reference` — `binaries` (paths) or `project` (a `.dproj` or a DDK project: its
   executable, or the modules of the project that are built); `sessionId` (the
   session that takes it; default: this debug session's collection, else the
   last session) or `name` (create a session of that name to hold the

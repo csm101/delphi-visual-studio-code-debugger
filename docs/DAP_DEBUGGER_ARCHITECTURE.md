@@ -8754,6 +8754,49 @@ is not under the roots, so each one triggers a full root scan that fails — ~1.
 across ~20 frames, repeated for every `stackTrace`. The cache makes every stop
 after the first instant.
 
+## Delphi projects without the IDE (MCP server)
+
+An agent has a `.dproj` and nothing else: no VS Code, no generated
+`launch.json`, no DDK. The units, all in `MCPDebugger\`:
+
+| Unit | What it does |
+|---|---|
+| `DelphiInstallations.pas` | the installed versions (registry, `rsvars.bat` present), the choice among them with its reason and its certainty, `.delphi-debugger.json`, the IDE's environment variables |
+| `DelphiProject.pas` | reads a project through MSBuild; turns it into the same `TDdkDebugTarget` record a DDK answer becomes, so everything after it is shared |
+| `DebugBuildOptions.pas` | writes debug options into one configuration of the `.dproj`, as text |
+| `ProjectBuild.pas` | an MSBuild run in the background, and the messages of its logs |
+| `ChildProcess.pas` | a helper program with captured output: NUL as input, three inherited handles, a job that ends with the object |
+| `McpProjectTools.pas` | the four tools' arguments and JSON |
+
+**Reading.** The properties of a `.dproj` refer to each other, to the platform
+and configuration and to `EnvOptions.proj`, so only MSBuild can evaluate them. A
+project written into a temporary directory imports the `.dproj` and has one
+target, `WriteLinesToFile`, that writes the properties wanted; no compiler runs.
+0.16 to 0.36 s, 0.19 on average, over 175 projects of three source trees. The
+importing project has the NAME of the real one: the targets derive the output
+name from `$(MSBuildProjectName)`. Relative results are resolved against the real
+project's directory. Platforms and configurations are taken from the text.
+
+**The IDE's environment variables** (Tools > Options > IDE > Environment
+Variables) are in `HKCU\Software\Embarcadero\BDS\<ver>\Environment Variables`
+and nowhere MSBuild looks (`environment.proj` is written by the IDE and imported
+by nobody). A `Debugger_HostApplication` of `$(APPDIR)\Win64\Debug\App.exe`
+evaluated to `C:\Win64\Debug\App.exe` without them. They are given to every
+MSBuild the server starts, expanded, except `PATH`.
+
+**Which Delphi.** Request, `.delphi-debugger.json`, the only one installed, the
+compiler's signature in the image already built, `ProjectVersion`. The signature
+is the text "Embarcadero Delphi for Win64 compiler version 36.0" in the first
+100 bytes of `.rdata`; finding the image takes an evaluation, so the first
+choice is made without it and the evaluation repeated when it says otherwise.
+`ProjectVersion` names a set (20.3: Delphi 12.3 and 13.0).
+
+**Building.** `DCC_UseMSBuildExternally=true` always, no other property. The
+messages come from an errors-only and a warnings-only log in UTF-8, parsed by
+code, since the word before it is translated with Windows. The wait is the
+server's deferred reply (`wkBuild`), whose end is the build's and not the
+debuggee's.
+
 ## DDK integration (project knowledge from delphi-devkit)
 
 A launch or attach needs a dozen things the debugger cannot know on its own: the
@@ -8780,7 +8823,7 @@ Three ways to obtain it, and both frontends consume it:
 | Consumer | Where the target comes from | Where the mapping lives |
 |---|---|---|
 | VS Code extension, a configuration with `ddkProject` (or `delphiProjectFile` and no `program`) | the DDK extension's `ddk.debug.getDebugTarget` command when installed (activated on demand); else `ddk.exe debug-target <ref> --json`, located through `DDK_EXE`, PATH, then `%USERPROFILE%\.vscode\extensions\snowcaloid.delphi-devkit-*\server\ddk.exe`; else an error naming what to install | `ddkTarget.js`, pure `configurationFromDebugTarget(config, target)` |
-| MCP `launch_project` / `attach_to_project` | `ddk.exe`, located as above with `--ddk-exe <path>` first | `DdkTarget.pas`, `LaunchOptionsFromTarget` / `AttachOptionsFromTarget` onto the same `TLaunchOptions` / `TAttachOptions` the launch.json reader produces |
+| MCP `launch_project` / `attach_to_project` with a DDK id or name (a project FILE is read by the server itself: "Delphi projects without the IDE" below) | `ddk.exe`, located as above with `--ddk-exe <path>` first | `DdkTarget.pas`, `LaunchOptionsFromTarget` / `AttachOptionsFromTarget` onto the same `TLaunchOptions` / `TAttachOptions` the launch.json reader produces |
 
 DDK itself starts sessions with the two-line configuration
 `{ "type": "delphi", "request": "launch" | "attach", "ddkProject": "<name or id>" }`

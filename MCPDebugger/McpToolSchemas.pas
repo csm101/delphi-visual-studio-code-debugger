@@ -137,6 +137,12 @@ const
     'false lets them run: about 1 us cheaper per thread and pass of a breakpoint that does not ' +
     'stop, at the price of missed hits.';
 
+  // The tools that take a project.
+  PLATFORM_DESC = 'Win32 or Win64; the project must be set up for it. Default: the project''s own.';
+  CONFIG_DESC   = 'Build configuration, such as Debug. Default: the project''s own.';
+  DELPHI_DESC   = 'Delphi version to use: "12", "11", "10.4", "23.0". Default: decided from .delphi-debugger.json, ' +
+    'the program already built and the project file.';
+
   // For the tools that return many values at once.
   LIST_STRING_LIMIT_NOTE =
     ' Strings in this result are cut at 4096 characters (marker "' + #$2026 + '(N chars total)"); ' +
@@ -250,19 +256,61 @@ begin
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),
      Prop('killOnDetach', 'boolean', 'If true, terminate the target when the debug session ends; default false (leave it running).')], True)));
 
+  // ---- Delphi projects ----
+  Result.Add(MakeTool('describe_project',
+    'Read a Delphi project (.dproj) as MSBuild evaluates it, without compiling: kind, platforms and ' +
+    'configurations, output file and whether it exists, host application, run arguments, the Delphi ' +
+    'version that compiles it and why, the debug options its configuration lacks, and the VS Code ' +
+    'configurations that concern it (use one with launch_from_config when the user names it). With a ' +
+    'directory: the projects under it and the installed Delphi versions.',
+    [Prop('project', 'string', 'Path of a .dproj, or a directory. Default: the current directory.'),
+     Prop('platform', 'string', PLATFORM_DESC),
+     Prop('config', 'string', CONFIG_DESC),
+     Prop('delphi', 'string', DELPHI_DESC)]));
+
+  Result.Add(MakeTool('configure_debug_build',
+    'Write the options the debugger needs (line numbers, local symbols, detailed .map, TD32 types, .rsm, ' +
+    'no optimization, compiler options passed in a file) into one build configuration of a .dproj, so that ' +
+    'every later build has them, the IDE''s included. Only the missing ones are touched. Without apply it ' +
+    'only lists the changes: the project file is shared, so show them to the user first. Afterwards build ' +
+    'once with rebuild true.',
+    [Prop('project', 'string', 'Path of the .dproj.', True),
+     Prop('config', 'string', 'Build configuration to change. Default: Debug.'),
+     Prop('platform', 'string', 'Look at what this platform lacks only. Default: every Windows platform of the project.'),
+     Prop('delphi', 'string', DELPHI_DESC),
+     Prop('apply', 'boolean', 'Write the changes. Default false: only list them.')]));
+
+  Result.Add(MakeTool('build_project',
+    'Compile a Delphi project or project group with MSBuild and the right Delphi version. Compiles what ' +
+    'changed (Make) unless rebuild. Runs in the background: answers when the build ends or after ' +
+    'waitSeconds, with build = succeeded, failed (errors with file, line and code) or running (call ' +
+    'build_wait). Refused when it is not certain which Delphi compiles the project.',
+    [Prop('project', 'string', 'Path of the .dproj or .groupproj.', True),
+     Prop('platform', 'string', PLATFORM_DESC),
+     Prop('config', 'string', CONFIG_DESC),
+     Prop('delphi', 'string', DELPHI_DESC),
+     Prop('rebuild', 'boolean', 'Compile every unit again. Needed after a change of compiler options, which a Make does not notice. Default false.'),
+     Prop('waitSeconds', 'integer', 'Longest time this call waits. Default 30, at most 600.')]));
+
+  Result.Add(MakeTool('build_wait',
+    'Wait again for the build build_project started; the same answer.',
+    [Prop('waitSeconds', 'integer', 'Default 30, at most 600.'),
+     Prop('cancel', 'boolean', 'End the build, the compiler included.')]));
+
   Result.Add(MakeTool('launch_project',
-    'Launch a project known to delphi-devkit (DDK) under the debugger. PREFER THIS over ' +
-    'launch_debuggee / launch_from_config when DDK is installed: DDK supplies the executable ' +
-    '(for a package or DLL project, its Host Application), the .map/.rsm, the source root and ' +
-    'search paths (dproj + IDE library/browsing paths), the project''s own .bpl/.dll with their ' +
-    'symbols, and the run arguments - nothing to restate, no launch.json needed. Stops at entry; ' +
-    'then set breakpoints and continue_and_wait. The reply carries ddkProject, ddkProjectFile, ' +
-    'ddkKind and ddkWarnings (missing or stale .map/.rsm, a package not built) next to the ' +
-    'snapshot. Errors from DDK (ambiguous reference with its candidate list, unknown project, ' +
-    'ddk.exe not found) are returned verbatim.',
-    WithExceptionRuleProps([Prop('project', 'string', 'DDK project reference: a project id, a project name, or a path to a .dproj/.dpr/.dpk (a path DDK does not manage is described ad hoc).', True),
-     Prop('compiler', 'string', 'Compiler configuration for an ad-hoc project path: a key like "12.0" or a product name like "Delphi 12". Ignored for a managed project.'),
-     Prop('args', 'string', 'Command-line arguments for the target, overriding the run parameters DDK reports (dproj Debugger_RunParams fused with DDK Start Parameters).'),
+    'Launch a Delphi project under the debugger. PREFER THIS over launch_debuggee: the .dproj supplies the ' +
+    'executable (for a package or DLL, its host application), the symbols, the source paths, the run ' +
+    'arguments and the working directory; no launch.json is needed. It does not compile: run ' +
+    'build_project first when sources changed. Refused when the program is not built or was built for ' +
+    'another platform. Stops at entry; then set breakpoints and continue_and_wait. The reply carries ' +
+    'project, platform, config, delphi and warnings next to the snapshot. A delphi-devkit (DDK) project ' +
+    'id or name works too when ddk.exe is installed (ddk* fields in the reply; its errors come back verbatim).',
+    WithExceptionRuleProps([Prop('project', 'string', 'Path of the .dproj, or a DDK project id or name.', True),
+     Prop('platform', 'string', PLATFORM_DESC),
+     Prop('config', 'string', CONFIG_DESC),
+     Prop('delphi', 'string', DELPHI_DESC),
+     Prop('hostApplication', 'string', 'The program to run instead of the one the project names (Run > Parameters), such as the one that loads a package.'),
+     Prop('args', 'string', 'Command-line arguments, instead of the project''s run parameters.'),
      Prop('cwd', 'string', CWD_DESC),
      Prop('stopAtEntry', 'boolean', 'Accepted for compatibility; the launch always stops at entry.'),
      Prop('stepIsolationReleaseMs', 'integer', 'Step isolation: how long (ms) a step may keep every other thread frozen while the stepped thread waits on an object with no owner (an event, a semaphore, I/O) before the others are released; a wait on a lock a frozen thread holds is released at once. Default 3000. 0 = never release (strict); negative = never freeze.'),
@@ -272,15 +320,16 @@ begin
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.')])));
 
   Result.Add(MakeTool('attach_to_project',
-    'Attach to the running executable of a project known to delphi-devkit (DDK): the program, ' +
-    'or the Host Application of a package/DLL project. DDK supplies the executable name, the ' +
-    'symbols, the sources and the project''s modules, exactly as launch_project does. One ' +
-    'running instance is attached to directly; several instances fail with the candidate list ' +
-    'unless processId names one. The program is stopped, as by attach_to_process; the reply ' +
-    'carries ddkProject, ddkProjectFile, ddkKind and ddkWarnings next to the snapshot of that ' +
-    'stop; DDK errors are returned verbatim.',
-    WithExceptionRuleProps([Prop('project', 'string', 'DDK project reference: a project id, a project name, or a path to a .dproj/.dpr/.dpk.', True),
-     Prop('compiler', 'string', 'Compiler configuration for an ad-hoc project path (see launch_project).'),
+    'Attach to the running executable of a Delphi project: the program, or the host application of a ' +
+    'package or DLL. The project supplies the executable name, the symbols and the source paths, ' +
+    'exactly as for launch_project. One running instance is attached to directly; several ' +
+    'instances fail with the candidate list unless processId names one. The program is stopped, ' +
+    'as by attach_to_process; the reply carries the same project fields as launch_project.',
+    WithExceptionRuleProps([Prop('project', 'string', 'Path of the .dproj, or a DDK project id or name.', True),
+     Prop('platform', 'string', PLATFORM_DESC),
+     Prop('config', 'string', CONFIG_DESC),
+     Prop('delphi', 'string', DELPHI_DESC),
+     Prop('hostApplication', 'string', 'The program that loads the package or DLL, instead of the one the project names.'),
      Prop('processId', 'integer', 'PID to attach to when several instances of the executable are running.'),
      ArrayProp('exceptionFilters', 'Exception filter ids to enable, as in launch_debuggee.', ItemsOfType('string')),
      Prop('delphiExceptionClasses', 'string', 'Delphi exception class filter, as in launch_debuggee.'),

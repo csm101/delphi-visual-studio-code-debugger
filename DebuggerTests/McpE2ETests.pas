@@ -549,13 +549,29 @@ type
     [Test] procedure ProfileRun_TimingPerLine_AnnotateShowsHitsSelfAndTotal;
   end;
 
+  // The project tools, from a .dproj alone: no VS Code, no delphi-devkit (the
+  // server is pointed at a ddk.exe that does not exist). What reading,
+  // configuring and building do in detail is in DelphiProjectTests.pas.
+  [TestFixture]
+  TMcpProjectToolsTests = class(TMcpCoverageFixtureBase)
+  public
+    // From a project nobody prepared to a stop inside it, both platforms:
+    // describe, launch refused (not built), configure (preview, then apply),
+    // build, launch, breakpoint, value. Then coverage of the same project.
+    [Test] procedure FromAProjectAlone_ToAStopWithValues;
+    // A build that outlasts the call: `running`, a second build refused, the
+    // debugger tools still answered, build_wait gets the end; then cancel.
+    [Test] procedure Build_InTheBackground_WaitAndCancel;
+    [Test] procedure ProjectArgument_Refusals;
+  end;
+
 implementation
 
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.JSON, System.IOUtils,
   System.Generics.Collections, System.RegularExpressions, System.Diagnostics, System.Math,
   DebugSession, DebugSessionTypes, DebugTarget,
-  DapClient, TestTempDirs, SymbolFileHold, PendingStepTests;
+  DapClient, TestTempDirs, SymbolFileHold, PendingStepTests, DelphiInstallations, DelphiProjectTests;
 
 const
   EVAL_MARKER = 'EVAL_BODY';
@@ -5919,7 +5935,9 @@ const
   // What the twenty-seven tools and the six `profile` properties add to tools/list,
   // and what `instructions` adds to initialize, in characters of JSON: an agent
   // reads all of it at the start of every session, whether it profiles or not.
-  // Measured at 17135 and 2187 (increment 15: level on profile_start and
+  // Measured at 17587 and 2198 once a project is a .dproj (platform, config,
+  // delphi and hostApplication on profile_run and coverage_reference, the
+  // project tools in the instructions); before that 17135 and 2187 (increment 15: level on profile_start and
   // profile_run, line timing in the annotate description and the
   // instructions; increment 14: 16874 and 2129, profile_timings, mode "timing" in
   // the descriptions and the instructions; increment 13: 16247 and 2026, six
@@ -5927,9 +5945,9 @@ const
   // sampling in the instructions; increment 11: 13142 and 1776; increment 8: 12896 and 1688; increment 7,
   // with eight tools: 6124 and 1250); the budgets leave room for a sentence,
   // not for a paragraph.
-  SCHEMA_BUDGET_CHARS       = 17400;
+  SCHEMA_BUDGET_CHARS       = 17800;
   INSTRUCTIONS_BUDGET_CHARS = 2200;
-  TOOL_COUNT                = 77;
+  TOOL_COUNT                = 81;
 begin
   var C := TMcpTestClient.Start(CovMcpExe);
   try
@@ -9559,7 +9577,163 @@ begin
   AssertNoProblems;
 end;
 
+{ TMcpProjectToolsTests }
+
+function ProjectArgs(const ProjectFile: string; const More: string = ''): TJSONObject;
+begin
+  // The compiler of this suite is installed; which others are does not matter.
+  var Delphi := '';
+  for var Installation in InstalledDelphis do
+    if Installation.Release.Compiler = Trunc(CompilerVersion) then
+      Delphi := Installation.Release.Product;
+  Result := CovJson('{"project":' + CovQ(ProjectFile) + ',"delphi":' + CovQ(Delphi) + More + '}');
+end;
+
+procedure TMcpProjectToolsTests.FromAProjectAlone_ToAStopWithValues;
+const
+  BREAK_LINE = 10;  // Inc(Total, I) of the sample
+begin
+  var Project := WriteSampleProject(TPath.Combine(FScratch, 'A project & m'#$E1's'), '.\$(Platform)\$(Config)', '');
+  var C := TMcpTestClient.Start(CovMcpExe, '--ddk-exe "' + TPath.Combine(FScratch, 'absent.exe') + '"');
+  try
+    C.Call('initialize', nil).Free;
+
+    var Described := CovToolJson(C, 'describe_project', ProjectArgs(Project));
+    try
+      Check(Described.GetValue<string>('kind', '') = 'program', 'kind: ' + Described.ToJSON);
+      Check(not Described.GetValue<Boolean>('output.exists', True), 'the output exists before the build');
+      Check(not Described.GetValue<Boolean>('debugOptions.complete', True), 'the sample lacks options');
+    finally
+      Described.Free;
+    end;
+
+    Check(CovToolError(C, 'launch_project', ProjectArgs(Project)).Contains('build_project'),
+      'the refusal of an unbuilt project does not name build_project');
+
+    var Preview := CovToolJson(C, 'configure_debug_build', ProjectArgs(Project));
+    try
+      Check(not Preview.GetValue<Boolean>('applied', True), 'the preview was applied');
+      Check((Preview.GetValue('changes') as TJSONArray).Count >= 3, 'preview: ' + Preview.ToJSON);
+    finally
+      Preview.Free;
+    end;
+    var Applied := CovToolJson(C, 'configure_debug_build', ProjectArgs(Project, ',"apply":true'));
+    try
+      Check(Applied.GetValue<Boolean>('applied', False) and (Applied.GetValue('warning') = nil), 'apply: ' +
+        Applied.ToJSON);
+    finally
+      Applied.Free;
+    end;
+
+    for var Platform in ['Win64', 'Win32'] do begin
+      var OnPlatform := ',"platform":' + CovQ(Platform);
+      var Built := CovToolJson(C, 'build_project', ProjectArgs(Project, OnPlatform + ',"rebuild":true,"waitSeconds":60'));
+      try
+        Check(Built.GetValue<string>('build', '') = 'succeeded', Platform + ' build: ' + Built.ToJSON);
+      finally
+        Built.Free;
+      end;
+
+      var Launched := CovToolJson(C, 'launch_project', ProjectArgs(Project, OnPlatform));
+      try
+        Check(Launched.GetValue<string>('state', '') = 'stopped', Platform + ' launch: ' + Launched.ToJSON);
+        Check(Launched.GetValue<string>('platform', '') = Platform, Platform + ' launch: ' + Launched.ToJSON);
+        Check(Launched.GetValue('warnings') = nil, Platform + ' warns: ' + Launched.ToJSON);
+        Check(Launched.GetValue('ddkProject') = nil, 'DDK fields without DDK');
+      finally
+        Launched.Free;
+      end;
+      CovTool(C, 'set_breakpoint', CovJson(Format('{"sourceFile":"Sample.dpr","line":%d}', [BREAK_LINE])));
+      var Stopped := CovToolJson(C, 'continue_and_wait', nil);
+      try
+        Check(Stopped.GetValue<Integer>('location.line', 0) = BREAK_LINE, Platform + ' stop: ' + Stopped.ToJSON);
+      finally
+        Stopped.Free;
+      end;
+      CovTool(C, 'terminate_debuggee', nil);
+    end;
+
+    // 1 + 2 + ... + 10 is the sample's exit code.
+    var Ran := CovToolJson(C, 'profile_run', ProjectArgs(Project, ',"mode":"coverage","platform":"Win64"'));
+    try
+      Check(Ran.GetValue<string>('run', '') = 'ended', 'profile_run: ' + Ran.ToJSON);
+    finally
+      Ran.Free;
+    end;
+    var Reference := CovTool(C, 'coverage_reference', ProjectArgs(Project, ',"platform":"Win64"'));
+    Check(Reference.Contains('Sample'), 'coverage_reference: ' + Reference);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpProjectToolsTests.Build_InTheBackground_WaitAndCancel;
+begin
+  var Project := WriteSampleProject(FScratch, '.\$(Platform)\$(Config)', '');
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    Check(CovToolError(C, 'build_wait', nil).Contains('build_project'), 'build_wait with no build');
+
+    var Started := CovToolJson(C, 'build_project', ProjectArgs(Project, ',"waitSeconds":0'));
+    try
+      Check(Started.GetValue<string>('build', '') = 'running', 'waitSeconds 0: ' + Started.ToJSON);
+    finally
+      Started.Free;
+    end;
+    Check(CovToolError(C, 'build_project', ProjectArgs(Project)).Contains('build_wait'), 'a second build');
+    var Waiting := C.SendTool('build_wait', CovJson('{"waitSeconds":60}'));
+    Check(CovState(C) <> '', 'the status is not answered during a build');
+    var IsError: Boolean;
+    var Ended := C.ReadToolText(Waiting, IsError);
+    Check(Ended.Contains('"build":"succeeded"'), 'build_wait: ' + Ended);
+
+    CovTool(C, 'build_project', ProjectArgs(Project, ',"rebuild":true,"waitSeconds":0'));
+    var Cancelled := CovTool(C, 'build_wait', CovJson('{"cancel":true}'));
+    Check(Cancelled.Contains('"build":"cancelled"'), 'cancel: ' + Cancelled);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpProjectToolsTests.ProjectArgument_Refusals;
+begin
+  var Project := WriteSampleProject(FScratch, '.\$(Platform)\$(Config)', '');
+  var C := TMcpTestClient.Start(CovMcpExe);
+  try
+    C.Call('initialize', nil).Free;
+    Check(CovToolError(C, 'build_project', CovJson('{"project":"SomeName"}')).Contains('.dproj'), 'a name to build');
+    Check(CovToolError(C, 'launch_project', CovJson('{"project":"SomeName","platform":"Win32"}')).Contains('.dproj'),
+      'platform with a DDK name');
+    Check(CovToolError(C, 'launch_project', CovJson('{"project":' + CovQ(Project) + ',"delphi":"5"}'))
+      .Contains('is not installed'), 'a Delphi that is not installed');
+
+    // Written by a Delphi nobody knows and never built: with several installed
+    // it can be read, not built.
+    TFile.WriteAllText(Project, StringReplace(TFile.ReadAllText(Project), '>20.3<', '>99.9<', []), TEncoding.UTF8);
+    var Described := CovTool(C, 'describe_project', CovJson('{"project":' + CovQ(Project) + '}'));
+    if Length(InstalledDelphis) > 1 then begin
+      Check(Described.Contains('"uncertain"'), 'describe: ' + Described);
+      Check(CovToolError(C, 'build_project', CovJson('{"project":' + CovQ(Project) + '}'))
+        .Contains(SETTINGS_FILE_NAME), 'an uncertain build');
+    end;
+    TFile.WriteAllText(TPath.Combine(FScratch, SETTINGS_FILE_NAME), Format('{ "delphi": "%s" }',
+      [InstalledDelphis[0].Release.Product]));
+    Described := CovTool(C, 'describe_project', CovJson('{"project":' + CovQ(Project) + '}'));
+    Check(not Described.Contains('"uncertain"'), 'with a settings file: ' + Described);
+
+    var Listed := CovTool(C, 'describe_project', CovJson('{"project":' + CovQ(FScratch) + '}'));
+    Check(Listed.Contains('Sample.dproj') and Listed.Contains('"installed"'), 'a directory: ' + Listed);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
 initialization
+  TDUnitX.RegisterTestFixture(TMcpProjectToolsTests);
   TDUnitX.RegisterTestFixture(TMcpE2ETests);
   TDUnitX.RegisterTestFixture(TMcpExceptionRulesTests);
   TDUnitX.RegisterTestFixture(TMcpCoverageTests);

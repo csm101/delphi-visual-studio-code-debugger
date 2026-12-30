@@ -5247,6 +5247,39 @@ Each fails with the engine of 0.10.2, and so do those of `GlobalTypesTests` but
 `DevTools\ExprDiffProbe` is the wide net: about 4200 expressions over the evaluation
 fixtures, compared between versions before a release. A defect it finds gets a test here.
 
+## BG. Delphi projects without the IDE (MCP server)
+
+`DelphiProjectTests.pas` and `TMcpProjectToolsTests` in `McpE2ETests.pas`. The
+projects are written by the tests into a scratch directory; every read and build
+is a real MSBuild run with the Delphi that compiled the suite.
+
+- `TDelphiChoiceTests`: names of a version ("12", "12.3", "BDS 23.0"), and the
+  order of the evidence with three made-up installations: request, settings file,
+  only one installed, the built program, `ProjectVersion`; uncertain when they
+  contradict each other or do not decide. The compiler version read from the
+  image of the running suite.
+- `TDebugBuildOptionsTests`: an option added, a wrong value replaced, an override
+  for one platform corrected, a configuration without a group given one; in each
+  case the rest of the text is unchanged, byte for byte.
+- `TBuildMessageTests`: compiler and MSBuild messages, English and Italian.
+- `TDelphiProjectTests`: defaults and paths in a directory with an accent,
+  spaces, `&`, `%`, `$(x)`, `;` and apostrophes; unknown platform or
+  configuration; run parameters and host application; `launch.json`
+  configurations of the project; encoding, line ends and a read-only file when
+  options are written; the IDE's variables (passes without checking on a machine
+  whose IDE has none); a build with the options is debuggable; both platforms
+  built into one directory are refused at launch; a compile error with file, line
+  and code.
+- `FromAProjectAlone_ToAStopWithValues`: through the server with a `ddk.exe` that
+  does not exist: describe, launch refused, configure (preview, apply), build and
+  launch to a breakpoint on Win64 and Win32, `profile_run`, `coverage_reference`.
+  Found while writing it: the options were looked up on the default platform
+  only, and Win32 stayed without `.rsm`.
+- `Build_InTheBackground_WaitAndCancel`, `ProjectArgument_Refusals`.
+
+Not covered: Delphi versions before 11, a Community Edition (its message is
+matched from public reports), and a build that fails with F2039.
+
 ## What the suite does NOT prove (2026-08-08)
 
 Coverage-honesty notes. Each records a place where a green run is weaker evidence
