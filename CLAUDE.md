@@ -266,6 +266,12 @@ cmd /c "C:\Athens\GitHub\Win64Debugger\DevTools\build_all.bat" 2>&1
 ```
 This pattern is pre-approved in `.claude/settings.json` (committed).
 
+# Scripts
+
+`scripts\README.md` says what each script in `scripts\` does, which one to run for a
+given need, and what calls what. Keep it current when a script is added, renamed or
+changes what it does.
+
 # Shell command patterns
 
 A hook blocks any Bash or PowerShell command that starts with `cd <path> &&` or uses `cd` compounded with a path operation. **Never** generate that pattern.
