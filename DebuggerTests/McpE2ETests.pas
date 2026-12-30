@@ -563,6 +563,9 @@ type
     // debugger tools still answered, build_wait gets the end; then cancel.
     [Test] procedure Build_InTheBackground_WaitAndCancel;
     [Test] procedure ProjectArgument_Refusals;
+    // A path with DDK installed: DDK answers unless the call forces something,
+    // an older DDK without the command is passed over, a .dpr alone is DDK's.
+    [Test] procedure ProjectPath_WithDdkInstalled_WhoAnswers;
   end;
 
 implementation
@@ -9726,6 +9729,87 @@ begin
 
     var Listed := CovTool(C, 'describe_project', CovJson('{"project":' + CovQ(FScratch) + '}'));
     Check(Listed.Contains('Sample.dproj') and Listed.Contains('"installed"'), 'a directory: ' + Listed);
+  finally
+    C.Free;
+  end;
+  AssertNoProblems;
+end;
+
+procedure TMcpProjectToolsTests.ProjectPath_WithDdkInstalled_WhoAnswers;
+
+  function StartWith(const DdkScript: string): TMcpTestClient;
+  begin
+    var Stub := TPath.Combine(FScratch, 'ddk.cmd');
+    TFile.WriteAllText(Stub, '@echo off'#13#10 + DdkScript + #13#10);
+    Result := TMcpTestClient.Start(CovMcpExe, '--ddk-exe "' + Stub + '"');
+    Result.Call('initialize', nil).Free;
+  end;
+
+  procedure CheckLaunch(C: TMcpTestClient; const What: string; Args: TJSONObject; const DescribedBy: string);
+  begin
+    var Launched := CovToolJson(C, 'launch_project', Args);
+    try
+      Check((Launched.GetValue<string>('state', '') = 'stopped') and
+        (Launched.GetValue<string>('describedBy', '') = DescribedBy), What + ': ' + Launched.ToJSON);
+    finally
+      Launched.Free;
+    end;
+    CovTool(C, 'terminate_debuggee', nil);
+  end;
+
+begin
+  var Project := WriteSampleProject(FScratch, '.\$(Platform)\$(Config)', '');
+  var Exe := TPath.Combine(FScratch, 'Win64\Debug\Sample.exe');
+  var Answer := TPath.Combine(FScratch, 'target.json');
+  TFile.WriteAllText(Answer, '{ "project_id": 7, "project": "Sample", "kind": "program", "project_file": ' +
+    CovQ(Project) + ', "executable": ' + CovQ(Exe) + ', "host_application": null, "platform": "Win64", ' +
+    '"config": "Debug", "bitness": 64, "symbols": { "map": null, "rsm": null }, "source_root": ' + CovQ(FScratch) +
+    ', "source_search_paths": [], "modules": [], "args": [], "warnings": [] }');
+  // Saved, so that no call below has to force the Delphi version.
+  var Forced := ProjectArgs(Project);
+  try
+    TFile.WriteAllText(TPath.Combine(FScratch, SETTINGS_FILE_NAME), '{ "delphi": ' +
+      CovQ(Forced.GetValue<string>('delphi')) + ' }');
+  finally
+    Forced.Free;
+  end;
+  var PathAlone := '{"project":' + CovQ(Project) + '}';
+  var Bare := TPath.Combine(FScratch, 'Bare.dpr');
+  TFile.WriteAllText(Bare, 'program Bare; begin end.');
+
+  var C := StartWith('type "' + Answer + '"');
+  try
+    CovTool(C, 'configure_debug_build', ProjectArgs(Project, ',"apply":true'));
+    var Built := CovToolJson(C, 'build_project', ProjectArgs(Project, ',"platform":"Win64","waitSeconds":60'));
+    try
+      Check(Built.GetValue<string>('build', '') = 'succeeded', 'build: ' + Built.ToJSON);
+    finally
+      Built.Free;
+    end;
+    CheckLaunch(C, 'the path alone', CovJson(PathAlone), 'ddk');
+    CheckLaunch(C, 'a platform', CovJson('{"project":' + CovQ(Project) + ',"platform":"Win64"}'), 'dproj');
+    CheckLaunch(C, 'a .dpr alone', CovJson('{"project":' + CovQ(Bare) + '}'), 'ddk');
+    Check(CovToolError(C, 'launch_project', CovJson('{"project":' + CovQ(Bare) + ',"platform":"Win64"}'))
+      .Contains('.dproj'), 'a platform for a .dpr alone');
+    Check(CovTool(C, 'describe_project', CovJson(PathAlone)).Contains('"ddk"'), 'describe_project is silent about DDK');
+    Check(CovTool(C, 'coverage_reference', CovJson('{"name":"by ddk","project":' + CovQ(Project) + '}'))
+      .Contains('"describedBy":"ddk"'), 'the reference');
+  finally
+    C.Free;
+  end;
+
+  C := StartWith('echo error: unrecognized subcommand ''debug-target'' 1>&2'#13#10'exit /b 2');
+  try
+    CheckLaunch(C, 'an older DDK', CovJson(PathAlone), 'dproj');
+    Check(CovTool(C, 'coverage_reference', CovJson('{"name":"by dproj","project":' + CovQ(Project) + '}'))
+      .Contains('"describedBy":"dproj"'), 'its reference');
+  finally
+    C.Free;
+  end;
+
+  C := StartWith('echo Error: something DDK says 1>&2'#13#10'exit /b 1');
+  try
+    Check(CovToolError(C, 'launch_project', CovJson(PathAlone)) = 'Error: something DDK says', 'an error of DDK');
   finally
     C.Free;
   end;

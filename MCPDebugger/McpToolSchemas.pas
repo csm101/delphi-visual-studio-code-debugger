@@ -303,8 +303,9 @@ begin
     'arguments and the working directory; no launch.json is needed. It does not compile: run ' +
     'build_project first when sources changed. Refused when the program is not built or was built for ' +
     'another platform. Stops at entry; then set breakpoints and continue_and_wait. The reply carries ' +
-    'project, platform, config, delphi and warnings next to the snapshot. A delphi-devkit (DDK) project ' +
-    'id or name works too when ddk.exe is installed (ddk* fields in the reply; its errors come back verbatim).',
+    'project, platform, config, delphi and warnings next to the snapshot. With delphi-devkit (DDK) installed, ' +
+    'a path without platform, config, delphi or hostApplication is launched as set there, and its project ids ' +
+    'and names work too; describedBy says who answered (dproj or ddk, whose errors come back verbatim).',
     WithExceptionRuleProps([Prop('project', 'string', 'Path of the .dproj, or a DDK project id or name.', True),
      Prop('platform', 'string', PLATFORM_DESC),
      Prop('config', 'string', CONFIG_DESC),

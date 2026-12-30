@@ -142,8 +142,12 @@ configuration the project does not have is refused with the list of those it has
   `because`, and `uncertain` when it has to be asked), `output` (`path`,
   `exists`, `bitness`, `map`, `rsm`), `hostApplication`, `args`, `cwd`,
   `debugOptions` (`complete`, `missing`) and `launchConfigurations`: the VS Code
-  configurations that name the project or start its program. They are listed,
-  never merged: `launch_from_config` uses one when the user names it.
+  configurations that name the project or start its program, with the
+  `projectFile` each was written for (a host application is started by those of
+  its packages too). They are listed, never merged: `launch_from_config` uses
+  one when the user names it. Those it would refuse are left out: no `program`,
+  or a process picker. `ddk` is there when a launch by path alone may go
+  through DDK (below).
 - `configure_debug_build` — writes the options the debugger needs into ONE build
   configuration (`config`, default `Debug`) of the `.dproj`, so that every later
   build has them, the IDE's included. Only what is missing on some Windows
@@ -184,19 +188,25 @@ A mask in `projects` that matches the project's file name wins over `delphi`.
   `delphi`, `hostApplication` (the program to run instead of the one the project
   names), `args` (instead of the project's run parameters), `cwd` (instead of
   the project's), `exceptionFilters`, `delphiExceptionClasses` as in
-  `launch_debuggee`. What the call says always wins over the `.dproj`. A program
-  runs itself; a package or library runs its host application, with its own
-  symbols bound when it loads. **It does not compile, and does not check whether
+  `launch_debuggee`. What the call says always wins over the `.dproj`. The
+  project's host application is what runs, with the project's own symbols bound
+  when it loads its module; a program without one runs itself. A program that
+  has one can still be run directly: pass its own path as `hostApplication`. **It does not compile, and does not check whether
   the program is older than the sources** (on a large project that check takes a
   minute): call `build_project` when sources changed. Refused: a program that is
   not built, and one built for another platform, which means that the project
   puts both platforms into one directory. The reply is the entry-stop snapshot
-  plus `project`, `projectFile`, `projectKind`, `platform`, `config`, `delphi`
-  and `warnings` (debug options missing, no `.map` / `.rsm`, a package not
+  plus `describedBy` (`dproj`, or `ddk`: below), `project`, `projectFile`,
+  `projectKind`, `platform`, `config`, `delphi` and `warnings` (debug options missing, no `.map` / `.rsm`, a package not
   built).
-- `launch_project` with **a delphi-devkit (DDK) project** id or name, when DDK is
-  installed. DDK decides platform and configuration (`platform` / `config` are
-  refused). The
+- `launch_project` with **delphi-devkit (DDK)** installed. DDK answers for a
+  project id or name, for the path of a project when the call has none of
+  `platform`, `config`, `delphi` and `hostApplication`, as `ddkProject` does in
+  VS Code, and for a `.dpr` / `.dpk` that has no `.dproj`. The platform, the
+  configuration and the host application are then the ones active in DDK, and
+  `platform` / `config` are refused where there is no `.dproj` path. A path with
+  one of the four is read from the `.dproj`, and so is every path when the DDK
+  found has no `debug-target` command. The reply says `describedBy: "ddk"`. The
   server runs `ddk.exe debug-target <project> --json` (located through
   `--ddk-exe`, then `DDK_EXE`, then PATH, then the packaged DDK extension's
   bundled copy), maps the reply onto the same launch request `launch_from_config`
@@ -204,8 +214,8 @@ A mask in `projects` that matches the project's file name wins over `delphi`.
   search paths, the project's own modules that exist on disk with their
   `.map` / `.rsm` / `.dcp`, the fused run arguments — and launches through the
   existing path. **Always stops at entry**, like `launch_debuggee`. The reply is
-  the entry-stop snapshot plus `ddkProject`, `ddkProjectFile`, `ddkKind` and
-  `ddkWarnings` (missing or stale `.map` / `.rsm`, a package not built).
+  the entry-stop snapshot plus `platform`, `config`, `ddkProject`,
+  `ddkProjectFile`, `ddkKind` and `ddkWarnings` (missing or stale `.map` / `.rsm`, a package not built).
   Errors from DDK — an ambiguous reference with its candidate list, an unknown
   project, `ddk.exe` not found — come back verbatim as the tool error. A
   project on a non-Windows platform (DDK reports `bitness: null`) is refused

@@ -65,6 +65,10 @@ type
     [Test] procedure Read_RunParametersAndHostApplication;
     [Test] procedure Target_NotBuilt_PointsAtBuildProject;
     [Test] procedure Target_PackageWithoutHost_AsksForOne;
+    // The host application also starts a project that is a program, as the
+    // IDE's Run does; the call can name the program itself.
+    [Test] procedure Target_ProgramWithAHost_StartsTheHost;
+    [Test] procedure DescribedByDdk_WhenInstalledAndNothingIsForced;
     // {$LIBSUFFIX}: AUTO and a literal, in the .dproj and only in the source.
     // The package is really built: the compiler says what the name is.
     [Test] procedure Package_WithALibSuffix_IsFoundUnderItsRealName;
@@ -511,7 +515,17 @@ begin
   TDirectory.CreateDirectory(TPath.Combine(FScratch, '.vscode'));
   TFile.WriteAllText(TPath.Combine(FScratch, '.vscode\launch.json'),
     '{ "configurations": [' +
-    '{ "name": "by project", "type": "delphi", "request": "launch", "delphiProjectFile": "${workspaceFolder}/Src/Sample.dproj" },' +
+    '{ "name": "by project", "type": "delphi", "request": "launch", "program": "${workspaceFolder}/Src/Host.exe",' +
+    '  "delphiProjectFile": "${workspaceFolder}/Src/Sample.dproj" },' +
+    '{ "name": "by source", "type": "delphi", "request": "launch", "program": "${workspaceFolder}/Src/Host.exe",' +
+    '  "delphiProjectFile": "${workspaceFolder}/Src/Sample.dpr" },' +
+    '{ "name": "no program", "type": "delphi", "request": "launch", "delphiProjectFile": "${workspaceFolder}/Src/Sample.dproj" },' +
+    '{ "name": "of a package", "type": "delphi", "request": "launch", "program": "${workspaceFolder}/Src/Sample.exe",' +
+    '  "delphiProjectFile": "${workspaceFolder}/Src/Pkg.dproj" },' +
+    '{ "name": "attach", "type": "delphi", "request": "attach", "processName": "Sample.exe",' +
+    '  "delphiProjectFile": "${workspaceFolder}/Src/Sample.dproj" },' +
+    '{ "name": "picker", "type": "delphi", "request": "attach", "processId": "${command:delphi-win64.pickProcess}",' +
+    '  "delphiProjectFile": "${workspaceFolder}/Src/Sample.dproj" },' +
     '{ "name": "by program", "type": "delphi-win64", "request": "launch", "program": "${workspaceFolder}\\Src\\Sample.exe" },' +
     '{ "name": "another program", "type": "delphi", "request": "launch", "program": "${workspaceFolder}\\Src\\Other.exe" },' +
     '{ "name": "not Delphi", "type": "node", "request": "launch", "program": "${workspaceFolder}\\Src\\Sample.exe" } ] }');
@@ -519,8 +533,9 @@ begin
   TFile.WriteAllText(TPath.Combine(FScratch, 'broken.code-workspace'), '{ "launch": ');
   var Names := '';
   for var Found in ConfigurationsOfProject(Project, TPath.Combine(FScratch, 'Src\Sample.exe')) do
-    Names := Names + Found.Name + ';';
-  Assert.AreEqual('by project;by program;', Names);
+    Names := Names + Found.Name + '=' + ExtractFileName(Found.ProjectFile) + ';';
+  Assert.AreEqual('by project=Sample.dproj;by source=Sample.dproj;of a package=Pkg.dproj;attach=Sample.dproj;by program=;',
+    Names);
 end;
 
 procedure TDelphiProjectTests.Configure_KeepsEncodingAndLineEnds_AndRefusesAReadOnlyFile;
@@ -612,6 +627,68 @@ begin
     Result.Free;
     raise;
   end;
+end;
+
+procedure TDelphiProjectTests.Target_ProgramWithAHost_StartsTheHost;
+begin
+  var Project := WriteSample('.');
+  var Own := TPath.Combine(FScratch, 'Sample.exe');
+  TFile.Copy(ParamStr(0), Own);
+  var Plain := TFile.ReadAllText(Project);
+  TFile.WriteAllText(Project, StringReplace(Plain, '<DCC_Optimize>',
+    '<Debugger_HostApplication>' + ParamStr(0) + '</Debugger_HostApplication>'#13#10'<DCC_Optimize>', []), TEncoding.UTF8);
+  var Target: TDdkDebugTarget;
+  var Err: string;
+  Assert.IsTrue(FetchProjectTarget('', RequestFor(Project), '', Target, Err), Err);
+  Assert.AreEqual(ParamStr(0), Target.Executable);
+  Assert.AreEqual(1, Integer(Length(Target.Modules)));
+  Assert.AreEqual(Own, Target.Modules[0].Binary);
+  Assert.Contains(string.Join(' ', Target.Warnings), 'host application');
+
+  Assert.IsTrue(FetchProjectTarget('', RequestFor(Project), Own, Target, Err), Err);
+  Assert.AreEqual(Own, Target.Executable);
+  Assert.AreEqual(0, Integer(Length(Target.Modules)));
+
+  TFile.WriteAllText(Project, StringReplace(Plain, '<DCC_Optimize>',
+    '<Debugger_HostApplication>.\Gone.exe</Debugger_HostApplication>'#13#10'<DCC_Optimize>', []), TEncoding.UTF8);
+  Assert.IsFalse(FetchProjectTarget('', RequestFor(Project), '', Target, Err));
+  Assert.Contains(Err, 'Gone.exe');
+  Assert.Contains(Err, 'hostApplication: ' + Own);
+end;
+
+procedure TDelphiProjectTests.DescribedByDdk_WhenInstalledAndNothingIsForced;
+
+  function Asked(const Reference: string): TProjectRequest;
+  begin
+    Result := Default(TProjectRequest);
+    Result.ProjectFile := Reference;
+  end;
+
+begin
+  var Project := WriteSample;
+  // Any file that exists stands for ddk.exe: nothing is started here.
+  var Ddk := ParamStr(0);
+  Assert.IsTrue(IsDescribedByDdk(Ddk, Asked(Project), ''), 'a path');
+  Assert.IsTrue(IsDescribedByDdk(Ddk, Asked('SomeName'), ''), 'a name');
+  Assert.IsTrue(IsDescribedByDdk(Ddk, Asked('7'), 'C:\Host.exe'), 'an id with a host');
+  Assert.IsFalse(IsDescribedByDdk(Ddk, Asked(TPath.Combine(FScratch, 'Absent.dproj')), ''), 'a path that is not there');
+
+  var Forced := Asked(Project);
+  Forced.Platform := 'Win32';
+  Assert.IsFalse(IsDescribedByDdk(Ddk, Forced, ''), 'a platform');
+  Forced := Asked(Project);
+  Forced.Config := 'Release';
+  Assert.IsFalse(IsDescribedByDdk(Ddk, Forced, ''), 'a configuration');
+  Assert.IsFalse(IsDescribedByDdk(Ddk, Asked(Project), 'C:\Host.exe'), 'a host application');
+
+  // An older DDK does not have the command: the .dproj is read, if there is one.
+  const UNKNOWN_COMMAND = 'error: unrecognized subcommand ''debug-target''';
+  Assert.IsTrue(CanReadInstead(Asked(Project), UNKNOWN_COMMAND));
+  Assert.IsFalse(CanReadInstead(Asked(Project), 'Error: it has no executable'), 'an answer of DDK stands');
+  TFile.Delete(Project);
+  var Bare := TPath.Combine(FScratch, 'Sample.dpr');
+  Assert.IsTrue(IsDescribedByDdk(Ddk, Asked(Bare), ''), 'a .dpr alone');
+  Assert.IsFalse(CanReadInstead(Asked(Bare), UNKNOWN_COMMAND));
 end;
 
 // A package project made of the sample; Directives go into the .dpk.

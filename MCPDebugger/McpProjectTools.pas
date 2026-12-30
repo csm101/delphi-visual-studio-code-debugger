@@ -16,8 +16,9 @@ function ProjectRequestFrom(Args: TJSONObject): TProjectRequest;
 /// <summary>describe_project.</summary>
 /// <param name="Args">project: a project file, a directory, or nothing for the
 /// current directory.</param>
+/// <param name="DdkExe">Where ddk.exe is, as for DdkTarget.LocateDdkExe.</param>
 /// <returns>False, with <c>Err</c>, when the project cannot be read.</returns>
-function TryDescribeProject(Args: TJSONObject; out Reply: TJSONObject; out Err: string): Boolean;
+function TryDescribeProject(Args: TJSONObject; const DdkExe: string; out Reply: TJSONObject; out Err: string): Boolean;
 
 /// <summary>configure_debug_build.</summary>
 function TryConfigureDebugBuild(Args: TJSONObject; out Reply: TJSONObject; out Err: string): Boolean;
@@ -141,6 +142,8 @@ begin
     Item.AddPair('name', Found.Name);
     Item.AddPair('request', Found.Request);
     Item.AddPair('configFile', Found.ConfigFile);
+    if Found.ProjectFile <> '' then
+      Item.AddPair('projectFile', Found.ProjectFile);
     Result.Add(Item);
   end;
 end;
@@ -217,7 +220,7 @@ begin
     Err := '"project" must be the path of a .dproj (describe_project with a directory lists the projects in it).';
 end;
 
-function TryDescribeProject(Args: TJSONObject; out Reply: TJSONObject; out Err: string): Boolean;
+function TryDescribeProject(Args: TJSONObject; const DdkExe: string; out Reply: TJSONObject; out Err: string): Boolean;
 begin
   Reply := nil;
   var Request := ProjectRequestFrom(Args);
@@ -231,6 +234,14 @@ begin
   if not TryRequireProjectFile(Request, Err) or not TryReadProject(Request, Info, Err) then
     Exit(False);
   Reply := ProjectToJson(Info);
+  // This answer is the .dproj's own; a launch may see the project otherwise.
+  Request.Platform := '';
+  Request.Config   := '';
+  Request.Delphi   := '';
+  if IsDescribedByDdk(DdkExe, Request, '') then
+    Reply.AddPair('ddk', 'delphi-devkit is installed: launch_project with the path alone may use the platform, ' +
+      'configuration and host application active there (describedBy: ddk in its answer). Pass platform and config ' +
+      'to launch what is described here.');
   Result := True;
 end;
 
@@ -431,7 +442,10 @@ end;
 function TargetFactsToJson(const Target: TDdkDebugTarget): TJSONObject;
 begin
   Result := TJSONObject.Create;
+  Result.AddPair('describedBy', IfThen(Target.FromProjectFile, 'dproj', 'ddk'));
   if not Target.FromProjectFile then begin
+    Result.AddPair('platform', Target.Platform);
+    Result.AddPair('config', Target.Config);
     Result.AddPair('ddkProject', Target.Project);
     Result.AddPair('ddkProjectFile', Target.ProjectFile);
     Result.AddPair('ddkKind', Target.Kind);

@@ -86,6 +86,19 @@ type
 /// <remarks>Anything else (a number, a bare name) is a delphi-devkit reference.</remarks>
 function IsProjectFilePath(const Reference: string): Boolean;
 
+/// <summary>Whether DDK describes the project of a launch, an attach or a
+/// coverage reference, or the .dproj is read here.</summary>
+/// <param name="HostApplication">The one the call names, or empty.</param>
+/// <remarks>DDK, when it is installed, so that a path means what it means in
+/// VS Code: the platform, configuration and host application set there. A call
+/// that names one of these or the Delphi version is answered from the .dproj.
+/// An id, a name, and a .dpr or .dpk without a .dproj are known to DDK only.</remarks>
+function IsDescribedByDdk(const DdkExe: string; const Request: TProjectRequest; const HostApplication: string): Boolean;
+
+/// <summary>True when DDK's answer was that it has no such command, and there
+/// is a .dproj to read instead.</summary>
+function CanReadInstead(const Request: TProjectRequest; const DdkError: string): Boolean;
+
 /// <summary>Reads a project.</summary>
 /// <returns>False, with <c>Err</c>, when it cannot be read, or does not have
 /// the platform or configuration asked for.</returns>
@@ -156,8 +169,33 @@ function TryProjectFileOf(const Reference: string; out ProjectFile, Err: string)
 begin
   ProjectFile := ExpandFileName(ChangeFileExt(Reference, '.dproj'));
   Result := TFile.Exists(ProjectFile);
-  if not Result then
-    Err := Format('Project file not found: %s', [ProjectFile]);
+  if Result then
+    Exit;
+  Err := Format('Project file not found: %s.', [ProjectFile]);
+  if TFile.Exists(Reference) and not SameText(ExtractFileExt(Reference), '.dproj') then
+    Err := Err + Format(' %s alone does not say where its program is built: open it once in the IDE, which writes ' +
+      'the .dproj, or start the program by path with launch_debuggee.', [ExtractFileName(Reference)]);
+end;
+
+function HasProjectFile(const Request: TProjectRequest): Boolean;
+begin
+  var ProjectFile, Err: string;
+  Result := IsProjectFilePath(Request.ProjectFile) and TryProjectFileOf(Request.ProjectFile, ProjectFile, Err);
+end;
+
+function IsDescribedByDdk(const DdkExe: string; const Request: TProjectRequest; const HostApplication: string): Boolean;
+begin
+  if not IsProjectFilePath(Request.ProjectFile) then
+    Exit(True);
+  if HasProjectFile(Request) and (Request.Platform + Request.Config + Request.Delphi + HostApplication <> '') then
+    Exit(False);
+  // A misspelt path is not a question for DDK.
+  Result := TFile.Exists(Request.ProjectFile) and (LocateDdkExe(DdkExe) <> '');
+end;
+
+function CanReadInstead(const Request: TProjectRequest; const DdkError: string): Boolean;
+begin
+  Result := DdkLacksDebugTarget(DdkError) and HasProjectFile(Request);
 end;
 
 // ------------------------------------------------------ the project's text --
@@ -567,10 +605,12 @@ begin
         'project (Run > Parameters). A $(NAME) in that path is empty when no such environment variable is set, in ' +
         'Windows or in the IDE''s options.',
         [Info.Name, Executable]);
+    if not IsOwnOutput and (Info.Kind = 'program') then
+      Err := Err + Format(' To run %s itself pass hostApplication: %s', [Info.Name, Info.Output]);
     Exit;
   end;
   var Actual := BitnessOfImage(Executable);
-  if Actual = Info.Bitness then
+  if (Actual = Info.Bitness) or (not IsOwnOutput and (Info.Kind = 'program')) then
     Exit(True);
   if IsOwnOutput then
     Err := Format('%s is a %d-bit program, not the %s one: the project does not keep the output of its platforms ' +
@@ -602,7 +642,7 @@ begin
   end;
 end;
 
-// The package or library itself, which the host application loads.
+// The project's own module, which is not the program that is started.
 procedure AddOwnModule(const Info: TProjectInfo; var Target: TDdkDebugTarget);
 begin
   if not TFile.Exists(Info.Output) then begin
@@ -645,9 +685,9 @@ begin
   if HostApplication <> '' then
     Target.HostApplication := FullPathIn(Info.SourceRoot, HostApplication);
 
-  // A program runs itself, unless the call names another one.
+  // As the IDE's Run: the host application, also when the project is a program.
   Target.Executable := Target.HostApplication;
-  if (Info.Kind = 'program') and (HostApplication = '') then
+  if (Info.Kind = 'program') and (Target.Executable = '') then
     Target.Executable := Info.Output;
   if Target.Executable = '' then begin
     Err := Format('%s is a %s and the project names no host application: pass hostApplication, the program that ' +
@@ -657,27 +697,43 @@ begin
 
   if not SameText(Target.Executable, Info.Output) then
     AddOwnModule(Info, Target);
+  if (Info.Kind = 'program') and not SameText(Target.Executable, Info.Output) then
+    Target.Warnings := Target.Warnings + [Format('%s is started through its host application, %s, and only that ' +
+      'process is debugged. To debug %s itself pass hostApplication: %s', [Info.Name, Target.Executable, Info.Name,
+      Info.Output])];
   Result := TryCheckProgram(Info, Target.Executable, Err);
+end;
+
+// Another program instead of the one DDK names, whose symbols are not its own.
+procedure ReplaceExecutable(var Target: TDdkDebugTarget; const Executable: string);
+begin
+  if SameText(Target.Executable, Executable) then
+    Exit;
+  Target.Executable := Executable;
+  Target.MapPath    := '';
+  Target.RsmPath    := '';
 end;
 
 function FetchProjectTarget(const DdkExe: string; const Request: TProjectRequest; const HostApplication: string;
   out Target: TDdkDebugTarget; out Err: string): Boolean;
 begin
   Target := Default(TDdkDebugTarget);
-  if IsProjectFilePath(Request.ProjectFile) then begin
-    var Info: TProjectInfo;
-    if not TryReadProject(Request, Info, Err) then
+  if IsDescribedByDdk(DdkExe, Request, HostApplication) then begin
+    if (Request.Platform <> '') or (Request.Config <> '') then begin
+      Err := 'platform and config apply to a project file (.dproj); delphi-devkit launches a project in its active ' +
+        'configuration. Pass the path of the .dproj instead of "' + Request.ProjectFile + '".';
       Exit(False);
-    Exit(TryDebugTargetOf(Info, HostApplication, Target, Err));
+    end;
+    Result := DdkTarget.FetchDebugTarget(DdkExe, Request.ProjectFile, Request.Delphi, Target, Err);
+    if Result and (HostApplication <> '') then
+      ReplaceExecutable(Target, ExpandFileName(HostApplication));
+    if Result or not CanReadInstead(Request, Err) then
+      Exit;
   end;
-  if (Request.Platform <> '') or (Request.Config <> '') then begin
-    Err := 'platform and config apply to a project file (.dproj); delphi-devkit launches a project in its active ' +
-      'configuration. Pass the path of the .dproj instead of "' + Request.ProjectFile + '".';
+  var Info: TProjectInfo;
+  if not TryReadProject(Request, Info, Err) then
     Exit(False);
-  end;
-  Result := DdkTarget.FetchDebugTarget(DdkExe, Request.ProjectFile, Request.Delphi, Target, Err);
-  if Result and (HostApplication <> '') then
-    Target.Executable := ExpandFileName(HostApplication);
+  Result := TryDebugTargetOf(Info, HostApplication, Target, Err);
 end;
 
 end.

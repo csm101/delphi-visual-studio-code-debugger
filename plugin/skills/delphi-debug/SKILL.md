@@ -26,7 +26,9 @@ IDE running, no VS Code, no launch configuration. A project is the path of its
    `build_wait`. On `failed`, fix the errors listed and build again.
 3. **`launch_project`**. It stops at the entry point, before any unit of the
    program has run. `platform`, `config`, `args`, `cwd` and `hostApplication`
-   win over what the project says.
+   win over what the project says. After a build, pass the `platform` and
+   `config` it built: with delphi-devkit installed, a path alone launches the
+   configuration active there (`describedBy: "ddk"` in the answer).
 4. **`set_breakpoint`** (`sourceFile`, `line`), then **`continue_and_wait`**.
 5. At the stop: `get_locals`, `get_call_stack`, `evaluate_expression`,
    `expand_variable`. Then `step_over`, `step_into`, `step_out`, or

@@ -101,6 +101,10 @@ function RunDdkDebugTarget(const DdkExe, ProjectRef, Compiler: string;
 function FetchDebugTarget(const DdkExeOverride, ProjectRef, Compiler: string;
   out Target: TDdkDebugTarget; out ErrMsg: string): Boolean;
 
+/// <summary>True when an error of FetchDebugTarget means that the DDK found is
+/// a version without the `debug-target` command.</summary>
+function DdkLacksDebugTarget(const ErrMsg: string): Boolean;
+
 const
   DDK_NOT_FOUND_MESSAGE =
     'ddk.exe (delphi-devkit) was not found: install the "Delphi DevKit" VS Code extension ' +
@@ -457,6 +461,11 @@ begin
   if not RunDdkDebugTarget(Exe, ProjectRef, Compiler, Json, ErrMsg) then
     Exit;
   Result := ParseDebugTarget(Json, Target, ErrMsg);
+end;
+
+function DdkLacksDebugTarget(const ErrMsg: string): Boolean;
+begin
+  Result := ErrMsg.Contains('unrecognized subcommand');
 end;
 
 end.

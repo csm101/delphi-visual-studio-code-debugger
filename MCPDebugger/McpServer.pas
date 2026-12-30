@@ -468,9 +468,9 @@ end;
 
 // ---- a project as the source of the launch / attach request ----
 //
-// `project` is the path of a project file, read here with MSBuild
-// (DelphiProject.pas), or what delphi-devkit (DDK) resolves: a project id or a
-// name. Everything ddk.exe reports as an error (ambiguous name, unknown
+// `project` is a project id or a name that delphi-devkit (DDK) resolves, or the
+// path of a project file, which DDK describes when it is installed and the call
+// forces nothing, and MSBuild otherwise (DelphiProject.IsDescribedByDdk). Everything ddk.exe reports as an error (ambiguous name, unknown
 // project, not installed) comes back verbatim as the tool error. What is worth
 // knowing about the project rides along in the reply, next to the entry-stop
 // snapshot (McpProjectTools.TargetFactsToJson).
@@ -1322,7 +1322,7 @@ begin
       var Err: string;
       var Answered: Boolean;
       if Name = 'describe_project' then
-        Answered := McpProjectTools.TryDescribeProject(Args, Reply, Err)
+        Answered := McpProjectTools.TryDescribeProject(Args, FDdkExe, Reply, Err)
       else
         Answered := McpProjectTools.TryConfigureDebugBuild(Args, Reply, Err);
       if Answered then

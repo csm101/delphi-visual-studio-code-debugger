@@ -982,8 +982,9 @@ versions are installed and nothing says which one is right, the build is
 refused and the agent asks; `.delphi-debugger.json` in the repository keeps the
 answer (`docs/MCP_SERVER.md`, "Delphi projects"). `launch_from_config` and
 `attach_from_config` read a VS Code `launch.json` or `.code-workspace` when one
-of its configurations is wanted, and a delphi-devkit project can be named by id
-or name when DDK is installed.
+of its configurations is wanted. With delphi-devkit (DDK) installed its projects
+can be named by id or name, and a path alone is launched as DDK has it set;
+naming a platform or a configuration reads the `.dproj` instead.
 `get_compact_debug_snapshot` returns location, stack and locals in one call,
 which is usually what an agent wants after a stop and costs far fewer tokens
 than three round trips.

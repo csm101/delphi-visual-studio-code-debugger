@@ -652,14 +652,17 @@ end;
 
 // The binaries of a project, and where its sources are: the program, or the
 // modules of the project that are built.
+// DescribedBy tells which of the two answered, as in the reply of a launch.
 function TryReferenceOfProject(const DdkExe: string; const Asked: TProjectRequest; var Request: TReferenceRequest;
-  out Error: string): Boolean;
+  out DescribedBy, Error: string): Boolean;
 begin
-  if IsProjectFilePath(Asked.ProjectFile) then
+  DescribedBy := 'dproj';
+  if not IsDescribedByDdk(DdkExe, Asked, '') then
     Exit(TryReferenceOfProjectFile(Asked, Request, Error));
   var Target: TDdkDebugTarget;
   if not DdkTarget.FetchDebugTarget(DdkExe, Asked.ProjectFile, Asked.Delphi, Target, Error) then
-    Exit(False);
+    Exit(CanReadInstead(Asked, Error) and TryReferenceOfProjectFile(Asked, Request, Error));
+  DescribedBy := 'ddk';
   for var Module in Target.Modules do
     if Module.Binary <> '' then
       Request.Binaries := Request.Binaries + [Module.Binary];
@@ -861,13 +864,17 @@ function CallProfilerTool(Session: TDebugSession; const Name: string; Args: TJSO
     if (ProjectRef.Trim = '') and (Length(Request.Binaries) = 0) then
       Exit(ErrorReply('Pass binaries (the built executables, DLLs or packages of the project under test, by ' +
         'path) or project (the path of a .dproj, or a DDK project id or name).'));
+    var DescribedBy := '';
     if (ProjectRef.Trim <> '') and
-       not TryReferenceOfProject(DdkExe, McpProjectTools.ProjectRequestFrom(Args), Request, Error) then
+       not TryReferenceOfProject(DdkExe, McpProjectTools.ProjectRequestFrom(Args), Request, DescribedBy, Error) then
       Exit(ErrorReply(Error));
     var Outcome: TReferenceOutcome;
     if not Session.Profiler.AddReference(Request, Outcome, Error) then
       Exit(ErrorReply(Error));
-    Result := JsonReply(ReferenceOutcomeToJson(Outcome));
+    var Reply := ReferenceOutcomeToJson(Outcome);
+    if DescribedBy <> '' then
+      Reply.AddPair('describedBy', DescribedBy);
+    Result := JsonReply(Reply);
   end;
 
 begin

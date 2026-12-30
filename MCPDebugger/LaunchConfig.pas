@@ -48,11 +48,13 @@ type
     Name:       string;
     Request:    string;   // 'launch' | 'attach'
     ConfigFile: string;
+    ProjectFile: string;  // the project it was written for; may be empty
   end;
 
 /// <summary>The configurations of a launch.json or .code-workspace, beside the
 /// project or a few directories above it, that name the project
-/// (<c>delphiProjectFile</c>) or start its program.</summary>
+/// (<c>delphiProjectFile</c>) or start its program, and that
+/// <c>LoadLaunchConfig</c> / <c>LoadAttachConfig</c> accept.</summary>
 /// <param name="ProjectFile">Full path of the .dproj.</param>
 /// <param name="ProgramPath">What the project builds; may be empty.</param>
 /// <remarks>A file that cannot be read is passed over: the caller asked about
@@ -374,6 +376,31 @@ begin
   Result := SameText(ExpandFileName(StringReplace(A, '/', '\', [rfReplaceAll])), ExpandFileName(B));
 end;
 
+// A project named by its .dpr or .dpk is the .dproj beside it.
+function ProjectFileNamed(const Path: string): string;
+begin
+  if Path = '' then
+    Exit('');
+  Result := ExpandFileName(ChangeFileExt(StringReplace(Path, '/', '\', [rfReplaceAll]), '.dproj'));
+end;
+
+// One without a program is for the VS Code extension, which asks DDK for it; one
+// that opens a process picker needs somebody in front of it.
+function IsUsable(const Found: TFoundConfiguration): Boolean;
+begin
+  if Found.Name = '' then
+    Exit(False);
+  var Err: string;
+  if SameText(Found.Request, 'attach') then begin
+    var AttachOptions: TAttachOptions;
+    var ProcessId: Cardinal;
+    var ProcessName: string;
+    Exit(LoadAttachConfig(Found.ConfigFile, Found.Name, '', AttachOptions, ProcessId, ProcessName, Err));
+  end;
+  var LaunchOptions: TLaunchOptions;
+  Result := LoadLaunchConfig(Found.ConfigFile, Found.Name, '', LaunchOptions, Err);
+end;
+
 function ConfigurationsIn(const ConfigFile, ProjectFile, ProgramPath: string): TArray<TFoundConfiguration>;
 begin
   Result := nil;
@@ -391,7 +418,7 @@ begin
       var Configuration := TJSONObject(Item);
       if not IsDelphiConfigType(Configuration.GetValue<string>('type', '')) then
         Continue;
-      var OfProject := ResolveVars(Configuration.GetValue<string>('delphiProjectFile', ''), Folder);
+      var OfProject := ProjectFileNamed(ResolveVars(Configuration.GetValue<string>('delphiProjectFile', ''), Folder));
       var Starts    := ResolveVars(Configuration.GetValue<string>('program', ''), Folder);
       if not SamePath(OfProject, ProjectFile) and not SamePath(Starts, ProgramPath) then
         Continue;
@@ -399,7 +426,9 @@ begin
       Found.Name       := Configuration.GetValue<string>('name', '');
       Found.Request    := Configuration.GetValue<string>('request', 'launch');
       Found.ConfigFile := ConfigFile;
-      Result := Result + [Found];
+      Found.ProjectFile := OfProject;
+      if IsUsable(Found) then
+        Result := Result + [Found];
     end;
   finally
     Root.Free;

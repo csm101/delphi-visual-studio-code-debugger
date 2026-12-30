@@ -8798,6 +8798,18 @@ is the text "Embarcadero Delphi for Win64 compiler version 36.0" in the first
 choice is made without it and the evaluation repeated when it says otherwise.
 `ProjectVersion` names a set (20.3: Delphi 12.3 and 13.0).
 
+**Who describes a path.** With DDK installed a path alone goes to DDK, so that
+it means the same as `ddkProject` in VS Code; the `.dproj` is read when the call
+names a platform, configuration, Delphi or host application, when there is no
+DDK, and when `ddk.exe` answers `unrecognized subcommand` (versions before
+`debug-target`). Any other error of DDK is the answer. The price: a path alone
+can launch another configuration on a machine with DDK than on one without;
+`describedBy` in the reply says which it was.
+
+**Host application of a program.** It is what starts, as in the IDE and in DDK.
+Its bitness is not compared with the project's: it may start the program as a
+process of its own, which the debugger does not follow, and the reply warns.
+
 **Building.** `DCC_UseMSBuildExternally=true` always, no other property. The
 messages come from an errors-only and a warnings-only log in UTF-8, parsed by
 code, since the word before it is translated with Windows. The wait is the
@@ -8830,7 +8842,7 @@ Three ways to obtain it, and both frontends consume it:
 | Consumer | Where the target comes from | Where the mapping lives |
 |---|---|---|
 | VS Code extension, a configuration with `ddkProject` (or `delphiProjectFile` and no `program`) | the DDK extension's `ddk.debug.getDebugTarget` command when installed (activated on demand); else `ddk.exe debug-target <ref> --json`, located through `DDK_EXE`, PATH, then `%USERPROFILE%\.vscode\extensions\snowcaloid.delphi-devkit-*\server\ddk.exe`; else an error naming what to install | `ddkTarget.js`, pure `configurationFromDebugTarget(config, target)` |
-| MCP `launch_project` / `attach_to_project` with a DDK id or name (a project FILE is read by the server itself: "Delphi projects without the IDE" below) | `ddk.exe`, located as above with `--ddk-exe <path>` first | `DdkTarget.pas`, `LaunchOptionsFromTarget` / `AttachOptionsFromTarget` onto the same `TLaunchOptions` / `TAttachOptions` the launch.json reader produces |
+| MCP `launch_project` / `attach_to_project` / `coverage_reference` with a DDK id or name, or a path and nothing forced (`IsDescribedByDdk`; otherwise the `.dproj` is read: "Delphi projects without the IDE" above) | `ddk.exe`, located as above with `--ddk-exe <path>` first | `DdkTarget.pas`, `LaunchOptionsFromTarget` / `AttachOptionsFromTarget` onto the same `TLaunchOptions` / `TAttachOptions` the launch.json reader produces |
 
 DDK itself starts sessions with the two-line configuration
 `{ "type": "delphi", "request": "launch" | "attach", "ddkProject": "<name or id>" }`

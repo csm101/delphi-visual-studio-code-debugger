@@ -5278,6 +5278,10 @@ is a real MSBuild run with the Delphi that compiled the suite.
   Found while writing it: the options were looked up on the default platform
   only, and Win32 stayed without `.rsm`.
 - `Build_InTheBackground_WaitAndCancel`, `ProjectArgument_Refusals`.
+- `ProjectPath_WithDdkInstalled_WhoAnswers`: with a stand-in `ddk.cmd`, a path
+  alone and a `.dpr` without `.dproj` are described by DDK, a path with a
+  platform by the `.dproj`; a DDK without the command is passed over, its other
+  errors are returned. The real `ddk.exe` is not run by any test.
 
 Not covered: Delphi versions before 11, a Community Edition (its message is
 matched from public reports), and a build that fails with F2039.
