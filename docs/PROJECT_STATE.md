@@ -926,7 +926,7 @@ coverage), then the roadmap's command-line tools and VS Code views.
 Distribution, a third channel beside the VS Code extension and the GitHub
 release with `Setup.exe` (owner, 2026-11-29). Started 2026-12-30: `plugin\` holds
 the manifest and three skills in English (`delphi-debug`, `delphi-performance`,
-`delphi-coverage`), `scripts\build_plugin.bat` assembles them with the server
+`delphi-coverage`), `scripts\build_claude_plugin.bat` assembles them with the server
 into `dist\claude-plugin`, a marketplace of one plugin that `claude plugin
 validate` accepts. Not published; open: where the published copy lives, the
 double registration with the extension and `Setup.exe`, the release script, a
