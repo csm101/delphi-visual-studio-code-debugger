@@ -70,6 +70,8 @@ type
     RunParams: string;
     /// <summary>Working directory of the project's run parameters.</summary>
     WorkingDir: string;
+    /// <summary>Why the name in <c>Output</c> may be wrong; usually empty.</summary>
+    OutputDoubt: string;
     SourceRoot: string;
     SourceSearchPaths: TArray<string>;
     DebugOptions: TArray<TDebugOption>;
@@ -112,7 +114,8 @@ uses
   System.Generics.Collections, Winapi.Windows, ChildProcess;
 
 const
-  EVALUATED_PROPERTIES: array[0..22] of string = (
+  EVALUATED_PROPERTIES: array[0..23] of string = (
+    'DllSuffix',
     'Config', 'Platform', 'AppType', 'GenPackage', 'GenDll', 'FinalOutput', 'DCC_DcpOutput',
     'Debugger_HostApplication', 'Debugger_RunParams', 'Debugger_CWD', 'DCC_UnitSearchPath', 'DelphiLibraryPath',
     'DelphiBrowsingPath', 'DCC_Optimize', 'DCC_DebugInformation', 'DCC_LocalDebugSymbols', 'DCC_MapFile',
@@ -220,7 +223,9 @@ end;
 
 // WriteLinesToFile writes UTF-8; the MSBuild of .NET Framework 4 has no parameter
 // to say so.
-function EvaluationProject(const ProjectFile, ReportFile: string): string;
+// $(Auto) is how a .dproj writes {$LIBSUFFIX AUTO}. Delphi's targets do not
+// define it (in a build the compiler names the file), so it is defined here.
+function EvaluationProject(const ProjectFile, ReportFile, PackageVersion: string): string;
 begin
   var Lines := '';
   for var Name in EVALUATED_PROPERTIES do
@@ -228,6 +233,7 @@ begin
   Lines := Lines + '[DCCReference];@(DCCReference)';
   Result :=
     '<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">' + sLineBreak +
+    '  <PropertyGroup><Auto>' + PackageVersion + '</Auto></PropertyGroup>' + sLineBreak +
     '  <Import Project="' + EscapedForMsBuild(ProjectFile) + '"/>' + sLineBreak +
     '  <Target Name="ReportForDebugger">' + sLineBreak +
     '    <WriteLinesToFile File="' + EscapedForMsBuild(ReportFile) + '" Overwrite="true" Lines="' +
@@ -273,7 +279,8 @@ begin
   try
     var Importer := TPath.Combine(WorkDir, ExtractFileName(ProjectFile));
     var ReportFile := TPath.Combine(WorkDir, 'report.txt');
-    TFile.WriteAllText(Importer, EvaluationProject(ProjectFile, ReportFile), TEncoding.UTF8);
+    TFile.WriteAllText(Importer, EvaluationProject(ProjectFile, ReportFile,
+      Installation.Release.PackageVersion), TEncoding.UTF8);
     var Command := Format('msbuild.exe %s /nologo /nr:false /v:q /t:ReportForDebugger', [QuotedArgument(Importer)]);
     if Platform <> '' then
       Command := Command + ' ' + QuotedArgument('/p:Platform=' + Platform);
@@ -397,6 +404,52 @@ begin
   Result := 'program';
 end;
 
+// The suffixes a main source declares with {$LIBSUFFIX ...}, each once.
+function DeclaredSuffixes(const MainSource, PackageVersion: string): TArray<string>;
+begin
+  Result := nil;
+  if not TFile.Exists(MainSource) then
+    Exit;
+  for var Declared in MatchesOf(TFile.ReadAllText(MainSource),
+    '(?:\{|\(\*)\$LIBSUFFIX\s+(''[^'']*''|AUTO)\s*(?:\}|\*\))') do begin
+    var Suffix := Declared.DeQuotedString;
+    if SameText(Declared, 'AUTO') then
+      Suffix := PackageVersion;
+    if not MatchText(Suffix, Result) then
+      Result := Result + [Suffix];
+  end;
+end;
+
+// A suffix that is only in the source: the compiler appends it, MSBuild does
+// not know it. Several of them stand under conditions, one per Delphi version:
+// the module already built says which one holds.
+procedure ApplyDeclaredSuffix(const MainSource: string; var Info: TProjectInfo);
+
+  function WithSuffix(const Suffix: string): string;
+  begin
+    Result := ChangeFileExt(Info.Output, '') + Suffix + ExtractFileExt(Info.Output);
+  end;
+
+begin
+  var Suffixes := DeclaredSuffixes(MainSource, Info.Delphi.Installation.Release.PackageVersion);
+  if Length(Suffixes) = 0 then
+    Exit;
+  if Length(Suffixes) = 1 then begin
+    Info.Output := WithSuffix(Suffixes[0]);
+    Exit;
+  end;
+  var Built: TArray<string> := nil;
+  for var Suffix in Suffixes do
+    if TFile.Exists(WithSuffix(Suffix)) then
+      Built := Built + [WithSuffix(Suffix)];
+  if Length(Built) = 1 then
+    Info.Output := Built[0]
+  else
+    Info.OutputDoubt := Format('%s declares several {$LIBSUFFIX} values (%s) and it is not known which one applies: ' +
+      'the module may have another name than %s.', [ExtractFileName(MainSource), string.Join(', ', Suffixes),
+      ExtractFileName(Info.Output)]);
+end;
+
 procedure FillFrom(Evaluation: TEvaluation; var Info: TProjectInfo);
 begin
   var ProjectDir := ExtractFileDir(Info.ProjectFile);
@@ -404,6 +457,9 @@ begin
   Info.Config            := ValueOf(Evaluation, 'Config');
   Info.Kind              := KindOf(Evaluation);
   Info.Output            := FullPathIn(ProjectDir, ValueOf(Evaluation, 'FinalOutput'));
+  Info.OutputDoubt       := '';
+  if (Info.Kind <> 'program') and (ValueOf(Evaluation, 'DllSuffix') = '') then
+    ApplyDeclaredSuffix(FullPathIn(ProjectDir, ValueOf(Evaluation, 'MainSource')), Info);
   Info.HostApplication   := FullPathIn(ProjectDir, ValueOf(Evaluation, 'Debugger_HostApplication'));
   Info.RunParams         := ValueOf(Evaluation, 'Debugger_RunParams');
   Info.WorkingDir        := FullPathIn(ProjectDir, ValueOf(Evaluation, 'Debugger_CWD'));
@@ -528,6 +584,8 @@ end;
 function WarningsOf(const Info: TProjectInfo): TArray<string>;
 begin
   Result := nil;
+  if Info.OutputDoubt <> '' then
+    Result := [Info.OutputDoubt];
   var Missing := '';
   for var Option in Info.MissingDebugOptions do begin
     if Missing <> '' then

@@ -122,6 +122,8 @@ begin
   Result.AddPair('path', Info.Output);
   var IsBuilt := TFile.Exists(Info.Output);
   Result.AddPair('exists', TJSONBool.Create(IsBuilt));
+  if Info.OutputDoubt <> '' then
+    Result.AddPair('doubt', Info.OutputDoubt);
   if not IsBuilt then
     Exit;
   Result.AddPair('bitness', TJSONNumber.Create(BitnessOfImage(Info.Output)));

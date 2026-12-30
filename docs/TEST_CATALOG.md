@@ -5269,7 +5269,9 @@ is a real MSBuild run with the Delphi that compiled the suite.
   options are written; the IDE's variables (passes without checking on a machine
   whose IDE has none); a build with the options is debuggable; both platforms
   built into one directory are refused at launch; a compile error with file, line
-  and code.
+  and code; `{$LIBSUFFIX}` (AUTO and a literal, in the `.dproj` or only in the
+  source) against the name of the package really built, and several values under
+  conditions.
 - `FromAProjectAlone_ToAStopWithValues`: through the server with a `ddk.exe` that
   does not exist: describe, launch refused, configure (preview, apply), build and
   launch to a breakpoint on Win64 and Win32, `profile_run`, `coverage_reference`.

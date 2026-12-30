@@ -8777,6 +8777,13 @@ importing project has the NAME of the real one: the targets derive the output
 name from `$(MSBuildProjectName)`. Relative results are resolved against the real
 project's directory. Platforms and configurations are taken from the text.
 
+**The package suffix.** `{$LIBSUFFIX AUTO}` is `<DllSuffix>$(Auto)</DllSuffix>`
+in a `.dproj`, and the targets define no `$(Auto)`: `FinalOutput` comes out
+without the suffix although the compiler writes `Pkg290.bpl`. The importing
+project defines `Auto` (`TDelphiRelease.PackageVersion`). A project without
+`DllSuffix` is looked up in its main source; several values under conditions are
+settled by the module that is on disk, or reported as a doubt.
+
 **The IDE's environment variables** (Tools > Options > IDE > Environment
 Variables) are in `HKCU\Software\Embarcadero\BDS\<ver>\Environment Variables`
 and nowhere MSBuild looks (`environment.proj` is written by the IDE and imported

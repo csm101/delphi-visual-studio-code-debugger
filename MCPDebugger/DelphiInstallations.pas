@@ -30,6 +30,8 @@ type
     Compiler: Integer;
     /// <summary>The values of <c>ProjectVersion</c> it writes, `;`-separated.</summary>
     ProjectVersions: string;
+    /// <summary>What <c>{$LIBSUFFIX AUTO}</c> stands for: "290" for Delphi 12.</summary>
+    function PackageVersion: string;
     /// <summary>"Delphi 12 (BDS 23.0)".</summary>
     function DisplayName: string;
   end;
@@ -148,6 +150,20 @@ const
 function TDelphiRelease.DisplayName: string;
 begin
   Result := Format('Delphi %s (BDS %s)', [Product, Bds]);
+end;
+
+function TDelphiRelease.PackageVersion: string;
+begin
+  // The compiler version less 7, times ten: 36 is 290. Delphi 13 took the
+  // number of its compiler, 370; before XE the two did not run in step.
+  case Compiler of
+    18: Result := '100';
+    20: Result := '120';
+    21: Result := '140';
+    37..MaxInt: Result := IntToStr(Compiler * 10);
+  else
+    Result := IntToStr((Compiler - 7) * 10);
+  end;
 end;
 
 { TDelphiInstallation }

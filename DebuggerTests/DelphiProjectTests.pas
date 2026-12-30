@@ -65,6 +65,10 @@ type
     [Test] procedure Read_RunParametersAndHostApplication;
     [Test] procedure Target_NotBuilt_PointsAtBuildProject;
     [Test] procedure Target_PackageWithoutHost_AsksForOne;
+    // {$LIBSUFFIX}: AUTO and a literal, in the .dproj and only in the source.
+    // The package is really built: the compiler says what the name is.
+    [Test] procedure Package_WithALibSuffix_IsFoundUnderItsRealName;
+    [Test] procedure Package_WithSeveralSuffixes_TheBuiltOneOrADoubt;
     [Test] procedure Configurations_OfTheProject_AreFound;
     [Test] procedure Configure_KeepsEncodingAndLineEnds_AndRefusesAReadOnlyFile;
     // A variable set in the IDE's options and used by a project: only where
@@ -608,6 +612,52 @@ begin
     Result.Free;
     raise;
   end;
+end;
+
+// A package project made of the sample; Directives go into the .dpk.
+function WritePackage(const Directory, Properties, Directives: string): string;
+begin
+  Result := WriteSampleProject(Directory, '.\out', '');
+  TFile.WriteAllText(TPath.Combine(Directory, 'Sample.dpk'),
+    'package Sample;'#13#10 + Directives + #13#10'{$RUNONLY}'#13#10'requires rtl;'#13#10'end.'#13#10, TEncoding.UTF8);
+  var Text := TFile.ReadAllText(Result);
+  Text := StringReplace(Text, '>Console<', '>Package<', []);
+  Text := StringReplace(Text, 'Sample.dpr', 'Sample.dpk', []);
+  Text := StringReplace(Text, '<DCC_Namespace>', '<GenPackage>true</GenPackage>'#13#10'<GenDll>true</GenDll>'#13#10 +
+    '<DCC_BplOutput>.\out</DCC_BplOutput>'#13#10'<DCC_DcpOutput>.\out</DCC_DcpOutput>'#13#10 + Properties +
+    '<DCC_Namespace>', []);
+  TFile.WriteAllText(Result, Text, TEncoding.UTF8);
+end;
+
+procedure TDelphiProjectTests.Package_WithALibSuffix_IsFoundUnderItsRealName;
+const
+  CASES: array[0..3, 0..1] of string = (
+    ('', '{$LIBSUFFIX AUTO}'),
+    ('<DllSuffix>$(Auto)</DllSuffix>', '{$LIBSUFFIX AUTO}'),
+    ('', '{$LIBSUFFIX ''_x''}'),
+    ('', ''));
+begin
+  for var I := Low(CASES) to High(CASES) do begin
+    var Directory := TPath.Combine(FScratch, 'case' + I.ToString);
+    var Info := ReadOf(RequestFor(WritePackage(Directory, CASES[I, 0], CASES[I, 1])));
+    Assert.AreEqual('package', Info.Kind);
+    BuildOf(Info, False, bsSucceeded).Free;
+    var Built := TDirectory.GetFiles(TPath.Combine(Directory, 'out'), '*.bpl');
+    Assert.AreEqual(1, Integer(Length(Built)), 'packages built, case ' + I.ToString);
+    Assert.AreEqual(Built[0], Info.Output, 'case ' + I.ToString);
+  end;
+end;
+
+procedure TDelphiProjectTests.Package_WithSeveralSuffixes_TheBuiltOneOrADoubt;
+begin
+  var Request := RequestFor(WritePackage(FScratch, '',
+    '{$IFDEF VER360}{$LIBSUFFIX ''A''}{$ELSE}{$LIBSUFFIX ''B''}{$ENDIF}'));
+  Assert.Contains(ReadOf(Request).OutputDoubt, 'A, B');
+  TDirectory.CreateDirectory(TPath.Combine(FScratch, 'out'));
+  TFile.WriteAllText(TPath.Combine(FScratch, 'out\SampleB.bpl'), '');
+  var Info := ReadOf(Request);
+  Assert.AreEqual('SampleB.bpl', ExtractFileName(Info.Output));
+  Assert.AreEqual('', Info.OutputDoubt);
 end;
 
 procedure TDelphiProjectTests.Build_WithTheOptionsAdded_ThenRebuilt_IsDebuggable;
