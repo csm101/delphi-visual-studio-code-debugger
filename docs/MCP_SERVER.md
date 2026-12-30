@@ -30,7 +30,7 @@ the test runner, so the two front ends raise in the same places
 (`DAP_DEBUGGER_ARCHITECTURE.md`, "Build switches, and where an exception
 goes"), and `-GD` for a detailed `.map`.
 
-## Distribution: one release, three channels
+## Distribution: one release, its channels
 
 The server is registered under the name **`delphi-debugger`** everywhere (the
 earlier name `delphi-win64-debugger` is removed wherever a registration step

@@ -364,7 +364,7 @@ Installation lifecycle (the MCP server and Claude Code):
   `scripts\smoke_test_setup.bat` (install, `--uninstall`, Marketplace copy, with
   stand-in `claude`/`code` CLIs in `scripts\setup-smoke\`; fails on the released
   0.7.2 `Setup.exe`). Mechanism and rules in `DAP_DEBUGGER_ARCHITECTURE.md` "The
-  MCP server's three channels"; what these tests do not prove, in
+  MCP server's channels"; what these tests do not prove, in
   `TEST_CATALOG.md` "What the suite does NOT prove".
 
 Target architecture:
@@ -897,9 +897,17 @@ Version 0.10.3 (released 2026-12-24) reads the types of globals and locals from 
 items, Delphi 2007 objects) and adds the comparison between versions,
 `DevTools\ExprDiffProbe`, to the release procedure. Suite: 1942 found / 1938
 pass / 0 fail / 4 ignored.
-Since then, for the next release: the MCP server works from a `.dproj` alone
-(`describe_project`, `configure_debug_build`, `build_project`, `build_wait`,
-81 tools), the ground the Claude Code plugin and its skills stand on.
+Version 0.11.0 (prepared 2026-12-30, not released: the owner publishes it
+together with the plugin's repositories and the site) makes the MCP server work
+from a `.dproj` alone (`describe_project`, `configure_debug_build`,
+`build_project`, `build_wait`, 81 tools) and gives it to Claude Code as a plugin
+with three skills, the only channel towards Claude Code: the extension and
+`Setup.exe` install and update it. Suite: 1979 found / 1975 pass / 0 fail / 4
+ignored (one load-sensitive at 8 workers,
+`Prefetcher_ReportsStagesAndMovesAQueuedRequestToTheHead`, green alone). The
+"What's new" text is `dist\whatsnew-v0.11.0.md`; the site
+(`mca-software.github.io`) holds the plugin's page and the manual at 81 tools
+in a local commit, not pushed.
 Next: the Claude Code plugin (with skills for debugging, performance and
 coverage), then the roadmap's command-line tools and VS Code views.
 
