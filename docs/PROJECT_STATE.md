@@ -924,35 +924,24 @@ coverage), then the roadmap's command-line tools and VS Code views.
    every change. Not planned yet.
 
 Distribution, a third channel beside the VS Code extension and the GitHub
-release with `Setup.exe` (owner, 2026-11-29). Started 2026-12-30: `plugin\` holds
-the manifest and three skills in English (`delphi-debug`, `delphi-performance`,
-`delphi-coverage`), `scripts\build_claude_plugin.bat` assembles them with the server
-into `dist\claude-plugin`, a marketplace of one plugin that `claude plugin
-validate` accepts. Not published; open: where the published copy lives, the
-double registration with the extension and `Setup.exe`, the release script, a
-trial of the skills in real sessions.
+release with `Setup.exe` (owner, 2026-11-29): **a Claude Code plugin**, built and
+tried 2026-12-30, in private repositories until the owner makes them public.
 
-- **A Claude Code plugin** that installs the MCP server without VS Code and
-  keeps it updated through the plugin marketplace's own updates. Feasible: the
-  maintainer's .NET-for-Android debugger already ships this way
-  (`net-android-debugger-profiler\plugin\.claude-plugin\plugin.json`: a
-  `mcpServers` entry pointing at `${CLAUDE_PLUGIN_ROOT}/bin/<server>.exe`, a
-  `marketplace.json` beside it). What it needs here:
-  - a marketplace that Claude Code can update from (a git repository, or a
-    branch of this one, holding the plugin folder per release), and the
-    plugin's version derived from the one source of truth,
-    `install\mca-software.delphi-debugger\package.json`, by
-    `scripts\make_release.bat`;
-  - the binaries in the plugin: `DelphiDebuggerMcp.exe` and `Zydis.dll` (a
-    few MB per release in git), or a small launcher that fetches the release
-    asset on first run; to be decided;
-  - one server name, `delphi-debugger`, whichever channel installed it:
-    `Setup.exe` registers the server with Claude Code too, so the plugin and
-    `Setup.exe` must detect each other and not register it twice;
-  - a skill with the operating guide (when to launch, attach, stop, collect
-    coverage; the waits), as the .NET-for-Android plugin has;
-  - Windows only: on another OS the server is not started and the plugin says
-    why.
+- `plugin\` holds the manifest and three skills in English (`delphi-debug`,
+  `delphi-performance`, `delphi-coverage`). `scripts\build_claude_plugin.bat`
+  assembles them with the server into `dist\claude-plugin`;
+  `scripts\publish_claude_plugin.ps1 -Push` commits that to the plugin's
+  repository, `csm101/delphi-debugger-profiler-for-claude`. The version is the
+  extension's.
+- The catalog (marketplace `mca-software`) is a repository of its own,
+  `csm101/claude-plugins`, so that other plugins can be listed and only what is
+  installed is downloaded. It does not change with a release.
+- Tried: installation from GitHub into a separate configuration, and one headless
+  session (Sonnet) per skill on a small project; all three found the answer
+  through the tools.
+- Open: the double registration (the extension and `Setup.exe` register the
+  server too; the README says how to remove one), the call from
+  `make_release.bat`, a trial with a real `ddk.exe`.
 
 A shared results viewer (owner, 2026-12-01; not scheduled yet):
 

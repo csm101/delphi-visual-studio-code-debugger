@@ -1,10 +1,10 @@
 {
-  "name": "delphi-debugger",
+  "name": "delphi-debugger-profiler",
   "displayName": "Delphi debugger, coverage and profiler",
   "description": "Debugger, line coverage and profiler for Delphi programs on Windows (32- and 64-bit, runtime packages included), as one MCP server plus the skills that say how to use it: from a .dproj to a build, a breakpoint, a value, a hot routine or an untested line. No IDE and no VS Code needed.",
   "author": { "name": "MCA Software s.a.s. di Sirna Carlo & C." },
   "homepage": "https://github.com/csm101/delphi-visual-studio-code-debugger",
-  "repository": "https://github.com/csm101/delphi-visual-studio-code-debugger",
+  "repository": "https://github.com/csm101/delphi-debugger-profiler-for-claude",
   "license": "MIT",
   "keywords": ["delphi", "pascal", "debugger", "profiler", "coverage", "mcp", "windows"],
   "mcpServers": {
