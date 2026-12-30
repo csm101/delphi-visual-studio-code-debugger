@@ -66,20 +66,22 @@ already compiled and bundled inside the zip.
 The zip also bundles `DelphiDebuggerMcp.exe` (a Model Context Protocol stdio
 server that lets an AI agent drive the debugger) and `register-mcp.ps1`, both
 next to `Setup.exe`. When you answer "yes" to the MCP prompt, `Setup.exe` copies
-the server to `%LOCALAPPDATA%\DelphiWin64Debugger\` and registers it with
-**Claude Code** (`claude mcp add … -s user`). VS Code needs nothing more: the
-extension registers the server with VS Code itself, so `register-mcp.ps1` no
-longer writes VS Code's user `mcp.json` (it removes the entries an earlier
-`Setup.exe` wrote there). Restart Claude Code to pick it up. To (un)register
-later, from the folder you extracted the zip into:
+the server to `%LOCALAPPDATA%\DelphiWin64Debugger\` and installs the **Claude
+Code plugin** `delphi-debugger-profiler` (the server and the skills that tell
+Claude how to use it; it needs the `claude` CLI, `git` and a network
+connection). The registration an earlier `Setup.exe` made with `claude mcp add`
+is removed once the plugin is in place. VS Code needs nothing more: the
+extension registers the server with VS Code itself. Restart Claude Code to pick
+it up. To do it later, in Claude Code:
 
 ```
-powershell -ExecutionPolicy Bypass -File register-mcp.ps1 "%LOCALAPPDATA%\DelphiWin64Debugger\DelphiDebuggerMcp.exe"
-powershell -ExecutionPolicy Bypass -File register-mcp.ps1 -Unregister "%LOCALAPPDATA%\DelphiWin64Debugger\DelphiDebuggerMcp.exe"
+/plugin marketplace add csm101/claude-plugins
+/plugin install delphi-debugger-profiler@mca-software
 ```
 
-`-Unregister` with the path removes only the registrations that point at that
-exe; without the path it removes the names whatever they point at.
+`Setup.exe --uninstall` removes the plugin with the rest. The copy in
+`%LOCALAPPDATA%\DelphiWin64Debugger\` is for agents you configure by hand
+(Claude Desktop, for instance).
 
 Once the extension is installed it also keeps the server in step by itself: the
 stable copy is refreshed at the next VS Code start after an update, and Claude

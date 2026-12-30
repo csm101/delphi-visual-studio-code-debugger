@@ -11,6 +11,20 @@ timing per routine or per line), so an agent can run your program and read what
 it actually does instead of inferring it from the source. Neither is an
 afterthought of the other; they are two clients of the same `DebuggerCore`.
 
+> **Only want it in Claude Code, without VS Code?** Install the plugin: the MCP
+> server with the skills that tell Claude how to debug, profile and measure the
+> coverage of a Delphi project. In Claude Code:
+>
+> ```
+> /plugin marketplace add csm101/claude-plugins
+> /plugin install delphi-debugger-profiler@mca-software
+> ```
+>
+> Its page is
+> [delphi-debugger-profiler-for-claude](https://github.com/csm101/delphi-debugger-profiler-for-claude);
+> the source is this repository. With the VS Code extension installed there is
+> nothing to do: the extension installs that plugin and keeps it up to date.
+
 ### 📖 [Documentation, tutorial and feature tour → mcasoftware.dev](https://mcasoftware.dev/products/delphi-debugger/index.html)
 
 **Start there.** It walks through installation and a first debug session, then a
@@ -416,7 +430,7 @@ It builds the adapter, builds the portable installer, and bundles everything int
 Setup.exe                                   ← portable installer / updater
 mca-software.delphi-debugger\               ← the extension (manifest + adapter + MCP server)
 mca-software.delphi-debugger-<version>.vsix ← the same, packaged by vsce (what Setup.exe installs)
-DelphiDebuggerMcp.exe, register-mcp.ps1     ← the MCP server, and the script that (un)registers it with Claude Code
+DelphiDebuggerMcp.exe, register-mcp.ps1     ← the MCP server, and the script that gives Claude Code its plugin
 INSTALL_INSTRUCTIONS.md
 ```
 
@@ -904,7 +918,16 @@ The same engine is exposed over the **Model Context Protocol**, so an agent can
 debug a Delphi program the way a developer does — run it, stop it, and read the
 real state — instead of inferring behaviour from the source.
 
-One server, three ways to get it:
+One server, four ways to get it:
+
+- **As a Claude Code plugin**, without VS Code: `/plugin marketplace add
+  csm101/claude-plugins`, then `/plugin install
+  delphi-debugger-profiler@mca-software`. The plugin is the server plus three
+  skills (debugging, performance, coverage); how it updates is in
+  [its README](https://github.com/csm101/delphi-debugger-profiler-for-claude).
+  The two routes below install this same plugin for Claude Code, so there is
+  one channel: its tools are named
+  `mcp__plugin_delphi-debugger-profiler_delphi-debugger__…`.
 
 - **From the Marketplace extension.** The extension bundles
   `DelphiDebuggerMcp.exe`. Inside VS Code it is registered with the editor's
@@ -915,25 +938,34 @@ One server, three ways to get it:
   silently whenever the bundled exe is newer, at the editor's start (so an
   update reaches that copy at the next VS Code start, not at the first debug
   session). **Claude Code follows the extension without being asked**: the
-  first time the extension starts after being installed or reinstalled, when
-  the `claude` CLI is on PATH and `delphi-debugger` is not registered, it runs
-  `claude mcp add delphi-debugger -s user` on the stable copy and shows one
-  notice. A registration on another executable (a development build) is left
-  alone, and one you delete by hand stays deleted until the next install. An
-  update needs nothing, since the path does not change. When the extension is
-  uninstalled, VS Code runs its uninstall hook at a later restart, when it
-  deletes the extension from disk (after a command-line uninstall, the second
-  start): unless another VS Code-family editor still has the extension, the
-  hook removes the Claude Code registration, the matching `mcp.json` entries
-  and the stable folder (the log is `%TEMP%\delphi-debugger-uninstall.log`).
-  The command **Delphi: Register MCP Server with Claude Code** registers that
-  copy by hand; when the CLI is not on PATH it registers nothing and shows the
-  command to run instead.
-- **From the setup zip** (`Setup.exe`): the same stable folder, registered
-  with Claude Code by `register-mcp.ps1`. VS Code's user `mcp.json` is no
-  longer written: the extension registers itself with VS Code, and an `mcp.json`
-  entry beside it listed the server twice. The route for a machine without VS
-  Code, for Claude Desktop, and for offline installs.
+  first time the extension starts after being installed, updated or
+  reinstalled, when the `claude` CLI is on PATH, it installs the plugin
+  (`claude plugin marketplace add`, `claude plugin install`) or, when the
+  plugin is there, updates it (`claude plugin update`), and shows one notice
+  when something changed. Then it removes the `claude mcp add` registration
+  that versions up to 0.10 made on the stable copy, which would list every tool
+  twice; never before the plugin is in place, so a machine without a network
+  keeps what it had and is asked again at the next start. A registration on
+  another executable (a development build) is left alone and reported, and a
+  plugin you remove by hand stays removed until the next install. When the
+  extension is uninstalled, VS Code runs its uninstall hook at a later restart,
+  when it deletes the extension from disk (after a command-line uninstall, the
+  second start): unless another VS Code-family editor still has the extension,
+  the hook removes a leftover registration on the stable copy, the matching
+  `mcp.json` entries and the stable folder (the log is
+  `%TEMP%\delphi-debugger-uninstall.log`). The plugin stays: it works without
+  the extension (`claude plugin uninstall
+  delphi-debugger-profiler@mca-software` removes it). The command **Delphi:
+  Install or Update the Claude Code Plugin** does the same on request; when
+  the CLI is not on PATH it shows the commands to run instead.
+- **From the setup zip** (`Setup.exe`): the same stable folder, and for Claude
+  Code the same plugin, installed by `register-mcp.ps1 -Plugin`, which also
+  removes the registration an earlier `Setup.exe` made. VS Code's user
+  `mcp.json` is no longer written: the extension registers itself with VS
+  Code, and an `mcp.json` entry beside it listed the server twice. The route
+  for a machine without VS Code where the plugin is not wanted alone, for
+  Claude Desktop (configured by hand on the stable copy), and for offline
+  installs of the extension.
 - **From source:**
 
 ```powershell
@@ -949,8 +981,10 @@ it points VS Code at the build output); without it the script only removes the
 `mcp.json` entries pointing at the given exe, the duplicates earlier Setup.exe
 versions wrote. It is idempotent. `-Unregister <exe>` removes only the
 registrations that point at that exe; `-Unregister` alone removes the names
-whatever they point at. `install\Install.exe` offers the Claude Code
-registration at the end of an install.
+whatever they point at. This is the registration of a development build, the
+only one still made with `claude mcp add`; with `-Plugin` (what
+`install\Install.exe` passes at the end of an install) the script installs the
+plugin instead.
 
 The 81 tools cover the debugging cycle, line coverage, sampling and routine timing:
 

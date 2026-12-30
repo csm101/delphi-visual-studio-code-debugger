@@ -52,17 +52,19 @@ finds it).
   running file is renamed to the first free `.oldN` name, the new one copied
   under the original name, and every `*.old*` deleted where possible (a locked
   one goes at a later activation). All of it silent: at most a line in the
-  "Delphi Debugger" output channel. The command **Delphi: Register MCP Server
-  with Claude Code** runs `claude mcp add delphi-debugger -s user -- "<stable
-  path>"` (replacing whatever the name pointed at) and skips with a message when
-  the `claude` CLI is not on PATH. Claude Code is also registered WITHOUT being
-  asked, once per install of the extension, and unregistered when the extension
-  is uninstalled; the rules are in `DAP_DEBUGGER_ARCHITECTURE.md` "The MCP
-  server's three channels".
+  "Delphi Debugger" output channel. **Claude Code gets the plugin**
+  (`delphi-debugger-profiler@mca-software`, see "The Claude Code plugin"
+  below) WITHOUT being asked, once per install or update of the extension:
+  installed when missing, updated when present, and then the `claude mcp add`
+  registration of versions up to 0.10 is removed when it points at the stable
+  copy. The command **Delphi: Install or Update the Claude Code Plugin** does
+  the same on request and skips with a message when the `claude` CLI is not on
+  PATH. The rules are in `DAP_DEBUGGER_ARCHITECTURE.md` "The MCP server's
+  channels".
 - **The setup zip** (`Setup.exe`, `scripts/build_setup_zip.bat`): run it and
-  accept "Also install and register the MCP debug server?". It copies
-  `DelphiDebuggerMcp.exe` to the same stable folder and `register-mcp.ps1`
-  registers it with **Claude Code** (`claude mcp add … -s user`). It does not
+  accept "Also install the MCP debug server and its Claude Code plugin?". It
+  copies `DelphiDebuggerMcp.exe` to the same stable folder and
+  `register-mcp.ps1 -Plugin` gives **Claude Code** the plugin. It does not
   write VS Code's user `mcp.json`: the extension registers itself with VS Code
   (since 0.7.0), and an entry there listed the server twice. The route for
   machines without VS Code, Claude Desktop, and offline installs. `Setup.exe

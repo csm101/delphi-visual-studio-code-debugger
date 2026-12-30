@@ -9,6 +9,9 @@ It is **line** coverage: a covered line ran at least once. It does not say that
 both branches of a condition ran, nor that a test checked the result. Say so when
 the number is reported.
 
+When the repository has its own instructions about building or running its
+tests, follow them first: this skill is the general mechanics.
+
 Prepare the projects as the `delphi-debug` skill says (`describe_project`,
 `configure_debug_build` when options are missing, `build_project`). No special
 build is needed: the lines are found through the debug information.

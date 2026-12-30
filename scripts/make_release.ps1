@@ -8,6 +8,15 @@
 #   make_release.bat -DryRun             render the notes and stop, change nothing
 #   make_release.bat -SkipBuild          reuse the zip already in dist\
 #   make_release.bat -Highlights x.md    file whose contents become "What's new"
+#   make_release.bat -Verify             after publishing the draft: tag check
+#   make_release.bat -PublishPlugin      after that: push the Claude Code plugin,
+#                                        then open the Marketplace page
+#
+# The Claude Code plugin is the same server with its skills, in a repository of
+# its own (build_claude_plugin.ps1, publish_claude_plugin.ps1). The draft run
+# assembles it and prepares its commit; -PublishPlugin pushes it. That comes
+# BEFORE the Marketplace upload, because the extension updates the plugin as
+# soon as it is updated itself, and must find the new version there.
 #
 # The version is never typed by hand: it comes from the extension manifest,
 # which is the same value the installer registers with VS Code. A release whose
@@ -18,6 +27,7 @@ param(
     [switch]$DryRun,
     [switch]$SkipBuild,
     [switch]$Verify,
+    [switch]$PublishPlugin,
     # Marks the draft as a pre-release: it is listed as such on GitHub and never
     # becomes "Latest", so the update check in the extension does not announce
     # it either. For a release that changes something structural (an extension
@@ -80,6 +90,34 @@ if ($Verify) {
 
     Write-Host ''
     Write-Host "OK: $tag points at the commit it was built from." -ForegroundColor Green
+    exit 0
+}
+
+# ----------------------------------------------------- publish the plugin --
+# Run AFTER the draft is published and verified, BEFORE the Marketplace upload.
+if ($PublishPlugin) {
+    $manifestPath = Join-Path $repo 'install\mca-software.delphi-debugger\package.json'
+    $version = (Get-Content $manifestPath -Raw | ConvertFrom-Json).version
+    $pluginManifest = Join-Path $repo 'dist\claude-plugin\.claude-plugin\plugin.json'
+    if (-not (Test-Path $pluginManifest)) { Fail "no plugin in dist\claude-plugin: the draft run assembles it." }
+    $pluginVersion = (Get-Content $pluginManifest -Raw | ConvertFrom-Json).version
+    if ($pluginVersion -ne $version) {
+        Fail "dist\claude-plugin holds version $pluginVersion, the extension is $version. Run make_release.bat again."
+    }
+    $rel = gh release view "v$version" --json isDraft 2>&1 | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $rel.isDraft) {
+        Fail "release v$version is not published yet. Publish and verify it first: the plugin is public the moment it is pushed."
+    }
+    & (Join-Path $PSScriptRoot 'publish_claude_plugin.ps1') -Push
+    if (-not $?) { Fail "the plugin was not published." }
+
+    $vsix = Join-Path $repo "dist\mca-software.delphi-debugger-$version.vsix"
+    Write-Host ''
+    Write-Host "The plugin is published. Now the Marketplace, a MANUAL step: upload the VSIX on the" -ForegroundColor Yellow
+    Write-Host "management page (opening now, with the folder that holds it):"
+    Write-Host "  $vsix"
+    Start-Process 'https://marketplace.visualstudio.com/manage'
+    if (Test-Path $vsix) { Start-Process 'explorer.exe' -ArgumentList "/select,`"$vsix`"" }
     exit 0
 }
 
@@ -228,6 +266,16 @@ if ($DryRun) {
     exit 0
 }
 
+# ------------------------------------------------------------------ plugin --
+# Assembled from the server just built, and committed in a clone of its
+# repository WITHOUT pushing: -PublishPlugin does that, once the release is out.
+Write-Host ''
+Write-Host "=== Assembling the Claude Code plugin $version ==="
+& (Join-Path $PSScriptRoot 'build_claude_plugin.ps1') -SkipBuild
+if (-not $?) { Fail "build_claude_plugin.ps1 failed." }
+& (Join-Path $PSScriptRoot 'publish_claude_plugin.ps1')
+if (-not $?) { Fail "publish_claude_plugin.ps1 could not prepare the plugin's commit." }
+
 # ----------------------------------------------------------------- release --
 
 Write-Host ''
@@ -265,8 +313,7 @@ Write-Host "and then CHECK WHERE THE TAG LANDED -- the tag is created at publish
 Write-Host "so this is the first moment it can be verified:"
 Write-Host "  make_release.bat -Verify"
 Write-Host ''
-Write-Host "The Marketplace is a separate, MANUAL step: upload the VSIX on the management page" -ForegroundColor Yellow
-Write-Host "(opening now, with the folder that holds it):"
+Write-Host "Then the Claude Code plugin, and only after it the Marketplace (a MANUAL upload):" -ForegroundColor Yellow
+Write-Host "  make_release.bat -PublishPlugin"
+Write-Host "pushes the plugin and opens the Marketplace page with the folder holding"
 Write-Host "  $vsix"
-Start-Process 'https://marketplace.visualstudio.com/manage'
-Start-Process 'explorer.exe' -ArgumentList "/select,`"$vsix`""

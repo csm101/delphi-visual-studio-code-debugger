@@ -4,7 +4,7 @@
  * Tests for mcpServer.js: the stable copy of DelphiDebuggerMcp.exe the
  * extension maintains for agents outside VS Code (rename-then-copy, because a
  * running exe cannot be overwritten but can be renamed), the guarded VS Code
- * MCP registration, and the "Register MCP Server with Claude Code" command.
+ * MCP registration, and the "Install or Update the Claude Code Plugin" command.
  *
  * The refresh runs against a REAL temporary directory: the whole point is the
  * filesystem sequence, and a locked file is simulated by a rename/unlink that
@@ -197,56 +197,58 @@ test('an editor without vscode.lm (pre-1.101, or another editor of the family) -
     'the definition class is needed too');
 });
 
-test('-- mcpServer: registering with Claude Code', () => {});
+test('-- mcpServer: the Claude Code plugin command', () => {});
 
-test('the command lines mirror register-mcp.ps1: remove the legacy name, remove, add under delphi-debugger', () => {
-  assert.deepStrictEqual(mcp.claudeCommandLines('C:\\Users\\me\\AppData\\Local\\DelphiWin64Debugger\\DelphiDebuggerMcp.exe'), [
-    'claude mcp remove delphi-win64-debugger -s user',
-    'claude mcp remove delphi-debugger -s user',
-    'claude mcp add delphi-debugger -s user -- "C:\\Users\\me\\AppData\\Local\\DelphiWin64Debugger\\DelphiDebuggerMcp.exe"'
+// What the command needs of the CLI; the lifecycle is in test-claude-lifecycle.js.
+function cli(options) {
+  const o = options || {};
+  const ran = [];
+  const shown = { info: [], warn: [] };
+  return {
+    ran: ran,
+    shown: shown,
+    hasClaude: async () => o.absent !== true,
+    run: async (line) => {
+      ran.push(line);
+      if (line === 'claude plugin list --json') return { error: null, stdout: '[]', stderr: '' };
+      if (/^claude mcp get /.test(line)) return { error: new Error('exit 1'), stdout: '', stderr: 'No MCP server named' };
+      if (o.refuse && line.indexOf(o.refuse) >= 0)
+        return { error: new Error('exit 1'), stdout: '{"outcome":"error","message":"git is not installed."}', stderr: '' };
+      return { error: null, stdout: '{"outcome":"ok"}', stderr: '' };
+    },
+    showInformation: (t) => shown.info.push(t),
+    showWarning: (t) => shown.warn.push(t)
+  };
+}
+
+test('the two commands of the plugin\'s README', () => {
+  assert.deepStrictEqual(mcp.claudePluginCommandLines(), [
+    'claude plugin marketplace add csm101/claude-plugins',
+    'claude plugin install delphi-debugger-profiler@mca-software'
   ]);
 });
 
-test('with claude on PATH: the three commands run in order and success is reported', async () => {
-  const ran = [];
-  const shown = { info: [], warn: [] };
-  const ok = await mcp.registerWithClaudeCode('C:\\s\\DelphiDebuggerMcp.exe', {
-    hasClaude: async () => true,
-    exec: (line, cb) => { ran.push(line); setImmediate(() => cb(/remove/.test(line) ? new Error('No MCP server found') : null, '', '')); },
-    showInformation: (t) => shown.info.push(t),
-    showWarning: (t) => shown.warn.push(t)
-  });
-  assert.strictEqual(ok, true);
-  assert.deepStrictEqual(ran, mcp.claudeCommandLines('C:\\s\\DelphiDebuggerMcp.exe'));
-  assert.strictEqual(shown.warn.length, 0, 'a failing remove is not an error');
-  assert.match(shown.info[0], /Registered .* "delphi-debugger"/);
+test('with claude on PATH: catalog, then plugin, and success is reported', async () => {
+  const claude = cli();
+  assert.strictEqual(await mcp.installClaudePlugin('C:\\s\\DelphiDebuggerMcp.exe', claude), true);
+  assert.deepStrictEqual(claude.ran.filter((line) => /--json$/.test(line) && !/list/.test(line)),
+    mcp.claudePluginCommandLines().map((line) => line + ' --json'));
+  assert.strictEqual(claude.shown.warn.length, 0);
+  assert.match(claude.shown.info[0], /delphi-debugger-profiler is installed.*Restart Claude Code/);
 });
 
-test('without claude on PATH: skipped with a message that shows the manual command', async () => {
-  const shown = { info: [], warn: [] };
-  let execCalled = false;
-  const ok = await mcp.registerWithClaudeCode('C:\\s\\DelphiDebuggerMcp.exe', {
-    hasClaude: async () => false,
-    exec: () => { execCalled = true; },
-    showInformation: (t) => shown.info.push(t),
-    showWarning: (t) => shown.warn.push(t)
-  });
-  assert.strictEqual(ok, false);
-  assert.strictEqual(execCalled, false);
-  assert.match(shown.info[0], /claude CLI is not on PATH/);
-  assert.match(shown.info[0], /claude mcp add delphi-debugger -s user -- "C:\\s\\DelphiDebuggerMcp\.exe"/);
+test('without claude on PATH: skipped with a message that shows the commands', async () => {
+  const claude = cli({ absent: true });
+  assert.strictEqual(await mcp.installClaudePlugin('C:\\s\\DelphiDebuggerMcp.exe', claude), false);
+  assert.strictEqual(claude.ran.length, 0);
+  assert.match(claude.shown.info[0], /claude CLI is not on PATH/);
+  assert.match(claude.shown.info[0], /claude plugin install delphi-debugger-profiler@mca-software/);
 });
 
-test('a failing add is reported with claude\'s own text', async () => {
-  const shown = { info: [], warn: [] };
-  const ok = await mcp.registerWithClaudeCode('C:\\s\\DelphiDebuggerMcp.exe', {
-    hasClaude: async () => true,
-    exec: (line, cb) => setImmediate(() => cb(/ add /.test(line) ? new Error('exit 1') : null, '', /add/.test(line) ? 'Invalid scope' : '')),
-    showInformation: (t) => shown.info.push(t),
-    showWarning: (t) => shown.warn.push(t)
-  });
-  assert.strictEqual(ok, false);
-  assert.match(shown.warn[0], /claude mcp add failed: Invalid scope/);
+test('a refused install is reported with claude\'s own text', async () => {
+  const claude = cli({ refuse: 'plugin install' });
+  assert.strictEqual(await mcp.installClaudePlugin('C:\\s\\DelphiDebuggerMcp.exe', claude), false);
+  assert.match(claude.shown.warn[0], /could not be installed: git is not installed\./);
 });
 
 runQueue().then(() => {

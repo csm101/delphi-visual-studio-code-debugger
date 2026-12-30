@@ -256,9 +256,11 @@ begin
 end;
 
 // ------------------------------- MCP server ---------------------------------
-// The MCP server is a standalone stdio exe registered with Claude Code / VS Code
-// by ABSOLUTE path, so it is copied to a stable per-user location (surviving
-// deletion of the installer/zip) and register-mcp.ps1 does the registration.
+// The MCP server is a standalone stdio exe. Claude Code gets it as a plugin
+// (register-mcp.ps1 -Plugin: the same one the extension installs, with its
+// skills), which also replaces the registration earlier installers made. The
+// exe is still copied to a stable per-user location, surviving deletion of the
+// installer/zip, for agents that are configured on it by hand.
 
 // Portable (zip): bundled next to the installer. Repository: the build output.
 function McpSourceExe: string;
@@ -333,11 +335,12 @@ begin
 
   var Script := RegisterScriptPath;
   if not TFile.Exists(Script) then begin
-    Writeln('register-mcp.ps1 not found (' + Script + '); skipping automatic registration.');
-    Writeln('Register manually:  claude mcp add ' + MCP_SERVER_NAME + ' -s user -- "' + Dest + '"');
+    Writeln('register-mcp.ps1 not found (' + Script + '); the Claude Code plugin is not installed.');
+    Writeln('In Claude Code:  /plugin marketplace add csm101/claude-plugins');
+    Writeln('                 /plugin install delphi-debugger-profiler@mca-software');
     Exit;
   end;
-  RunAndWait(Format('cmd.exe /c powershell -NoProfile -ExecutionPolicy Bypass -File "%s" "%s"',
+  RunAndWait(Format('cmd.exe /c powershell -NoProfile -ExecutionPolicy Bypass -File "%s" "%s" -Plugin',
     [Script, Dest]));
 end;
 
@@ -741,7 +744,7 @@ begin
   // Its own failure domain: the extension is installed by this point, and
   // reporting the whole install as failed - skipping the "reload the editor"
   // instruction with it - is worse than reporting the part that did fail.
-  if not AskYesNo('Also install and register the MCP debug server?', True) then
+  if not AskYesNo('Also install the MCP debug server and its Claude Code plugin?', True) then
     Exit;
   try
     RegisterMcp;
@@ -798,7 +801,7 @@ begin
   else begin
     Writeln('');
     Writeln('MCP debug server: left to the extension already installed in ' + KeptBy +
-      ', which keeps it and its Claude Code registration up to date.');
+      ', which keeps it and the Claude Code plugin up to date.');
   end;
 
   Writeln('');
@@ -881,7 +884,7 @@ begin
   var Script := RegisterScriptPath;
   var StableExe := TPath.Combine(McpInstallDir, 'DelphiDebuggerMcp.exe');
   if TFile.Exists(Script) then
-    RunAndWait(Format('cmd.exe /c powershell -NoProfile -ExecutionPolicy Bypass -File "%s" -Unregister "%s"',
+    RunAndWait(Format('cmd.exe /c powershell -NoProfile -ExecutionPolicy Bypass -File "%s" -Unregister "%s" -Plugin',
       [Script, StableExe]))
   else
     Writeln('register-mcp.ps1 not found (' + Script + '); run by hand:  claude mcp remove ' + MCP_SERVER_NAME + ' -s user');

@@ -5,10 +5,23 @@ rem registered command, answers `mcp get` the way Claude Code prints it, and
 rem logs every call to %SMOKE_FAKES%\claude.log.
 setlocal
 echo %*>>"%SMOKE_FAKES%\claude.log"
+if /i "%~1"=="plugin" goto plugin
 if /i not "%~1"=="mcp" exit /b 0
 if /i "%~2"=="get" goto get
 if /i "%~2"=="remove" goto remove
 if /i "%~2"=="add" goto add
+exit /b 0
+
+rem The plugin store is one file, plugin.installed. `list --json` names the
+rem plugin when it is there; install, update and uninstall answer as the CLI does.
+:plugin
+if /i "%~2"=="list" (
+  if exist "%SMOKE_FAKES%\plugin.installed" (echo [{"id": "delphi-debugger-profiler@mca-software"}]) else (echo [])
+  exit /b 0
+)
+if /i "%~2"=="install" >"%SMOKE_FAKES%\plugin.installed" echo %~3
+if /i "%~2"=="uninstall" if exist "%SMOKE_FAKES%\plugin.installed" del "%SMOKE_FAKES%\plugin.installed"
+echo {"outcome":"ok"}
 exit /b 0
 
 :get

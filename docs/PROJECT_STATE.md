@@ -923,9 +923,9 @@ coverage), then the roadmap's command-line tools and VS Code views.
 4. **Much later: continuous testing** — rebuild and re-run the affected tests on
    every change. Not planned yet.
 
-Distribution, a third channel beside the VS Code extension and the GitHub
-release with `Setup.exe` (owner, 2026-11-29): **a Claude Code plugin**, built and
-tried 2026-12-30, in private repositories until the owner makes them public.
+Distribution (owner, 2026-11-29 and 2026-12-30): **a Claude Code plugin**, the
+ONLY channel towards Claude Code since 0.11.0. Built and tried 2026-12-30, in
+private repositories until the owner makes them public with 0.11.0.
 
 - `plugin\` holds the manifest and three skills in English (`delphi-debug`,
   `delphi-performance`, `delphi-coverage`). `scripts\build_claude_plugin.bat`
@@ -939,9 +939,17 @@ tried 2026-12-30, in private repositories until the owner makes them public.
 - Tried: installation from GitHub into a separate configuration, and one headless
   session (Sonnet) per skill on a small project; all three found the answer
   through the tools.
-- Open: the double registration (the extension and `Setup.exe` register the
-  server too; the README says how to remove one), the call from
-  `make_release.bat`, a trial with a real `ddk.exe`.
+- The extension and `Setup.exe` install and update that plugin instead of
+  registering the server (`mcpServer.syncClaudePlugin`, `register-mcp.ps1
+  -Plugin`), and remove the registration earlier versions made once the plugin
+  is in place; `DAP_DEBUGGER_ARCHITECTURE.md` "The MCP server's channels".
+  Tried for real in the separate configuration: a registration on the stable
+  copy replaced by the plugin in 15 s, a second run "up to date" in 12 s.
+- `make_release.bat` assembles the plugin and prepares its commit;
+  `make_release.bat -PublishPlugin` pushes it after the release is published
+  and before the Marketplace upload (`HOW_TO_CREATE_A_NEW_RELEASE.md` step 8).
+- Open: a trial with a real `ddk.exe`; the update path from one published
+  version of the plugin to the next has run only against the stand-in CLI.
 
 A shared results viewer (owner, 2026-12-01; not scheduled yet):
 
@@ -1982,17 +1990,18 @@ by `DAP_LOG=1` in the environment. One previous generation is kept beside it as
   `local.delphi-win64-debug` must never be installed beside it** (two
   contributors of one debug type make VS Code ask at every session start).
   The extension warns and offers the removal; `Install.exe` uninstalls it.
-- **The MCP server's registered name is `delphi-debugger`** in every channel
-  (the extension's command and automatic Claude Code sync, `register-mcp.ps1`,
-  VS Code's MCP registry); the old `delphi-win64-debugger` registration is
-  removed by each of them (the automatic sync only when it points at the stable
-  copy).
+- **The MCP server's name is `delphi-debugger`** everywhere: in VS Code's MCP
+  registry, inside the Claude Code plugin (whose tools are therefore
+  `mcp__plugin_delphi-debugger-profiler_delphi-debugger__…`), and in the
+  registration of a development build made by `register-mcp.ps1 <exe>`. The
+  `claude mcp add` registrations of versions up to 0.10 (that name and the older
+  `delphi-win64-debugger`) are removed once the plugin is installed, when they
+  point at the stable copy.
 - **Registrations that point at another executable are never touched** by the
-  extension's sync, its uninstall hook, `Setup.exe --uninstall` or
+  extension's sync, its command, its uninstall hook, `Setup.exe` or
   `register-mcp.ps1 -Unregister <exe>`: a development build registered under the
-  same name is someone's decision. Only the command **Delphi: Register MCP Server
-  with Claude Code** and a plain `register-mcp.ps1 <exe>` replace it, because
-  the user asked for exactly that.
+  same name is someone's decision. Only a plain `register-mcp.ps1 <exe>`
+  replaces it, because the user asked for exactly that.
 - **One source per editor: Marketplace or `Setup.exe`, not both.** A `.vsix`
   installed over a Marketplace copy is recorded as pinned and never updates.
   `Setup.exe` leaves such an editor alone.

@@ -138,7 +138,7 @@
       },
       {
         "command": "delphi-win64.registerMcpWithClaude",
-        "title": "Register MCP Server with Claude Code",
+        "title": "Install or Update the Claude Code Plugin",
         "category": "Delphi",
         "icon": "$(plug)"
       }

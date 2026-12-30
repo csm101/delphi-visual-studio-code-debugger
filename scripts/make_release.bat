@@ -8,6 +8,8 @@ REM   make_release.bat -Highlights whatsnew.md  file whose text becomes "What's 
 REM   make_release.bat -PreRelease              mark the draft as a pre-release
 REM   make_release.bat -Verify                  AFTER publishing: check that the
 REM                                             tag landed on the built commit
+REM   make_release.bat -PublishPlugin           after that: push the Claude Code
+REM                                             plugin, then open the Marketplace page
 REM
 REM The version comes from install\mca-software.delphi-debugger\package.json.
 REM Nothing is ever published automatically: the release is left as a draft.

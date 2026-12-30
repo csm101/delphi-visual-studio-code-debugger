@@ -1,11 +1,12 @@
 'use strict';
 
 /*
- * Claude Code follows the extension's lifecycle: the stable copy of the MCP
- * server is registered with it when the extension is installed or reinstalled
- * (without asking), keeps the same registration across an update, and is
- * unregistered and deleted by the uninstall hook - but only when no editor
- * still has the extension, and never a registration that points elsewhere.
+ * Claude Code follows the extension's lifecycle through its plugin: installed
+ * when the extension is installed (without asking), updated when the extension
+ * is updated, and replacing the `claude mcp add` registration earlier versions
+ * made on the stable copy - never one that points elsewhere, and never before
+ * the plugin is in place. The uninstall hook still removes that old
+ * registration and the stable copy, when no editor has the extension any more.
  *
  * The claude CLI is a fake that keeps a registry and answers `mcp get` in the
  * format Claude Code 2.x prints. The uninstall hook runs against a REAL
@@ -53,15 +54,22 @@ async function runQueue() {
 const STABLE = 'C:\\Users\\u\\AppData\\Local\\DelphiWin64Debugger\\DelphiDebuggerMcp.exe';
 const DEV_BUILD = 'C:\\src\\Win64Debugger\\MCPDebugger\\Win64\\Debug\\DelphiDebuggerMcp.exe';
 
-// A claude CLI with a registry: name -> command.
+// A claude CLI with a registry (name -> command) and a plugin store: the version
+// installed, and the one the catalog offers (options.offered).
 function fakeClaude(initial, options) {
   const o = options || {};
   const registry = Object.assign({}, initial);
   const calls = [];
+  const plugin = { installed: o.plugin, offered: o.offered || '0.11.0', marketplace: false };
+  const answer = (fields) => ({ error: null, stderr: '',
+    stdout: 'Some progress text\n' + JSON.stringify(Object.assign({ outcome: 'ok' }, fields)) + '\n' });
+  const refused = (message) => ({ error: new Error('exit 1'), stderr: '',
+    stdout: JSON.stringify({ outcome: 'error', message: message }) + '\n' });
   const ok = (stdout) => ({ error: null, stdout: stdout || '', stderr: '' });
   return {
     registry: registry,
     calls: calls,
+    plugin: plugin,
     hasClaude: async () => o.absent !== true,
     run: async (line) => {
       calls.push(line);
@@ -79,6 +87,27 @@ function fakeClaude(initial, options) {
         if (o.addFails) return { error: new Error('exit 1'), stdout: '', stderr: o.addFails };
         registry[m[1]] = m[2];
         return ok();
+      }
+      if (line === 'claude plugin list --json')
+        return ok(JSON.stringify([{ id: 'cc-plugin-verbs@builtin' }].concat(
+          plugin.installed ? [{ id: 'delphi-debugger-profiler@mca-software', version: plugin.installed }] : [])));
+      if (line === 'claude plugin marketplace add csm101/claude-plugins --json') {
+        if (o.offline) return refused('Failed to clone: could not resolve host github.com');
+        plugin.marketplace = true;
+        return answer({ command: 'marketplace-add' });
+      }
+      if (line === 'claude plugin install delphi-debugger-profiler@mca-software --json') {
+        if (!plugin.marketplace) return refused('Marketplace "mca-software" not found');
+        plugin.installed = plugin.offered;
+        return answer({ command: 'install', installedVersion: plugin.installed });
+      }
+      if (line === 'claude plugin marketplace update mca-software')
+        return o.offline ? { error: new Error('exit 1'), stdout: '', stderr: 'offline' } : ok();
+      if (line === 'claude plugin update delphi-debugger-profiler@mca-software --json') {
+        const old = plugin.installed;
+        if (!o.offline) plugin.installed = plugin.offered;
+        return answer({ command: 'update', oldVersion: old, newVersion: plugin.installed,
+          updateOutcome: old === plugin.installed ? 'up_to_date' : 'updated' });
       }
       return { error: new Error('unexpected command: ' + line), stdout: '', stderr: '' };
     }
@@ -105,53 +134,82 @@ test('paths compare as Windows does: case, slashes and quotes do not matter, emp
 });
 
 // ------------------------------------------------------------------ sync --
-test('-- registering without asking', () => {});
+test('-- the plugin, without asking', () => {});
 
-test('not registered -> added on the stable copy', async () => {
+test('nothing there -> the catalog is added and the plugin installed', async () => {
   const claude = fakeClaude({});
-  const result = await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.strictEqual(result.outcome, 'added');
-  assert.strictEqual(claude.registry['delphi-debugger'], STABLE);
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'installed');
+  assert.strictEqual(claude.plugin.installed, '0.11.0');
+  assert.deepStrictEqual(result.removed, []);
+  assert.strictEqual(result.foreign, undefined);
 });
 
-test('already registered on the stable copy (any spelling) -> nothing changes', async () => {
-  const claude = fakeClaude({ 'delphi-debugger': STABLE.toUpperCase() });
-  const result = await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.strictEqual(result.outcome, 'registered');
-  assert.ok(!claude.calls.some((c) => / add | remove /.test(c)), claude.calls.join(' | '));
+test('the registration of an earlier version is replaced: both names, when on the stable copy', async () => {
+  const claude = fakeClaude({ 'delphi-debugger': STABLE.toUpperCase(), 'delphi-win64-debugger': STABLE });
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'installed');
+  assert.deepStrictEqual(result.removed, ['delphi-debugger', 'delphi-win64-debugger']);
+  assert.deepStrictEqual(claude.registry, {});
+  const installAt = claude.calls.findIndex((c) => /plugin install/.test(c));
+  const removeAt = claude.calls.findIndex((c) => /mcp remove/.test(c));
+  assert.ok(installAt >= 0 && removeAt > installAt, 'removed only after the install: ' + claude.calls.join(' | '));
 });
 
-test('registered on a development build -> left alone, reported as foreign', async () => {
-  const claude = fakeClaude({ 'delphi-debugger': DEV_BUILD });
-  const result = await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.strictEqual(result.outcome, 'foreign');
-  assert.strictEqual(result.detail, DEV_BUILD);
+test('a registration on a development build is kept and reported as foreign', async () => {
+  const claude = fakeClaude({ 'delphi-debugger': DEV_BUILD, 'delphi-win64-debugger': DEV_BUILD });
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'installed');
+  assert.strictEqual(result.foreign, DEV_BUILD);
+  assert.deepStrictEqual(result.removed, []);
   assert.strictEqual(claude.registry['delphi-debugger'], DEV_BUILD);
+  assert.strictEqual(claude.registry['delphi-win64-debugger'], DEV_BUILD);
+  assert.match(mcp.describePluginSync(result), /is kept/);
 });
 
-test('the legacy name on the stable copy is dropped; on anything else it is kept', async () => {
-  let claude = fakeClaude({ 'delphi-win64-debugger': STABLE });
-  await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.ok(!('delphi-win64-debugger' in claude.registry));
+test('the install fails (no network) -> failed with the CLI\'s text, and the old registration stays', async () => {
+  const claude = fakeClaude({ 'delphi-debugger': STABLE }, { offline: true });
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'failed');
+  assert.match(result.detail, /could not resolve host/);
   assert.strictEqual(claude.registry['delphi-debugger'], STABLE);
+  assert.ok(!claude.calls.some((c) => /mcp remove/.test(c)), claude.calls.join(' | '));
+});
 
-  claude = fakeClaude({ 'delphi-win64-debugger': DEV_BUILD });
-  await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.strictEqual(claude.registry['delphi-win64-debugger'], DEV_BUILD);
+test('already installed -> the catalog is refreshed and the plugin updated to what it offers', async () => {
+  const claude = fakeClaude({}, { plugin: '0.11.0', offered: '0.12.0' });
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'updated');
+  assert.strictEqual(result.version, '0.12.0');
+  assert.ok(!claude.calls.some((c) => /plugin install|marketplace add/.test(c)), claude.calls.join(' | '));
+  assert.match(mcp.describePluginSync(result), /updated to 0\.12\.0/);
+});
+
+test('already installed and current, or offline -> current; a leftover registration still goes', async () => {
+  let claude = fakeClaude({ 'delphi-debugger': STABLE }, { plugin: '0.11.0' });
+  let result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'current');
+  assert.deepStrictEqual(result.removed, ['delphi-debugger']);
+
+  claude = fakeClaude({}, { plugin: '0.11.0', offered: '0.12.0', offline: true });
+  result = await mcp.syncClaudePlugin(STABLE, claude);
+  assert.strictEqual(result.outcome, 'current');
+  assert.strictEqual(claude.plugin.installed, '0.11.0');
 });
 
 test('no claude CLI -> no-claude, and not a single command is run', async () => {
   const claude = fakeClaude({}, { absent: true });
-  const result = await mcp.syncClaudeRegistration(STABLE, claude);
+  const result = await mcp.syncClaudePlugin(STABLE, claude);
   assert.strictEqual(result.outcome, 'no-claude');
   assert.strictEqual(claude.calls.length, 0);
 });
 
-test('a refused add -> failed, with the CLI\'s own text', async () => {
-  const claude = fakeClaude({}, { addFails: 'Invalid scope' });
-  const result = await mcp.syncClaudeRegistration(STABLE, claude);
-  assert.strictEqual(result.outcome, 'failed');
-  assert.strictEqual(result.detail, 'Invalid scope');
+test('the answers of the CLI: the last JSON line, the plugin among those listed', () => {
+  assert.deepStrictEqual(mcp.lastJsonLine('Cloning...\r\n{"outcome":"ok","a":1}\r\n'), { outcome: 'ok', a: 1 });
+  assert.strictEqual(mcp.lastJsonLine('no json here'), undefined);
+  assert.ok(mcp.pluginIsListed('[{"id":"delphi-debugger-profiler@mca-software"}]'));
+  assert.ok(!mcp.pluginIsListed('[{"id":"delphi-debugger-profiler@elsewhere"}]'));
+  assert.ok(!mcp.pluginIsListed('error: unknown command'));
 });
 
 test('removing touches only the registrations on the stable copy', async () => {
@@ -186,75 +244,81 @@ function syncOnce(ctx, claude, installedAt, extra) {
     vscode: makeVscode(shown),
     installEntry: { metadata: { installedTimestamp: installedAt } },
     serverPath: STABLE,
-    serverExists: () => true,
     claude: claude
   }, extra || {});
   return ext.syncClaudeOncePerInstall(ctx, (t) => log.push(t), deps).then(() => ({ shown: shown, log: log }));
 }
 
-test('an install registers once and says so; the next start does not even ask claude', async () => {
-  const ctx = makeContext('0.7.3');
+test('an install brings the plugin once and says so; the next start does not even ask claude', async () => {
+  const ctx = makeContext('0.11.0');
   const claude = fakeClaude({});
   const first = await syncOnce(ctx, claude, 111);
-  assert.strictEqual(claude.registry['delphi-debugger'], STABLE);
+  assert.strictEqual(claude.plugin.installed, '0.11.0');
   assert.strictEqual(first.shown.length, 1);
-  assert.match(first.shown[0], /registered with Claude Code/);
-  assert.strictEqual(ctx._store[ext.CLAUDE_SYNC_KEY], '0.7.3|111');
+  assert.match(first.shown[0], /plugin delphi-debugger-profiler is installed.*Restart Claude Code/);
+  assert.strictEqual(ctx._store[ext.CLAUDE_SYNC_KEY], '0.11.0|111');
 
   const before = claude.calls.length;
   await syncOnce(ctx, claude, 111);
   assert.strictEqual(claude.calls.length, before, 'no claude call on a later start of the same install');
 });
 
-test('a reinstall registers again what the uninstall hook removed', async () => {
-  const ctx = makeContext('0.7.3');
-  const claude = fakeClaude({});
-  await syncOnce(ctx, claude, 111);
-  delete claude.registry['delphi-debugger'];           // the uninstall hook
-  await syncOnce(ctx, claude, 222);                    // reinstalled: new timestamp
-  assert.strictEqual(claude.registry['delphi-debugger'], STABLE);
+test('the update from a version that registered the server: plugin in, registration out, one message', async () => {
+  const ctx = makeContext('0.11.0');
+  const claude = fakeClaude({ 'delphi-debugger': STABLE });
+  const outcome = await syncOnce(ctx, claude, 111);
+  assert.deepStrictEqual(claude.registry, {});
+  assert.strictEqual(outcome.shown.length, 1);
+  assert.match(outcome.shown[0], /replaces the MCP registration/);
 });
 
-test('a registration removed by hand stays removed until the next install', async () => {
-  const ctx = makeContext('0.7.3');
+test('a plugin removed by hand stays removed until the next install', async () => {
+  const ctx = makeContext('0.11.0');
   const claude = fakeClaude({});
   await syncOnce(ctx, claude, 111);
-  delete claude.registry['delphi-debugger'];           // the user
+  claude.plugin.installed = undefined;                 // the user
   await syncOnce(ctx, claude, 111);                    // same install, VS Code restarted
-  assert.ok(!('delphi-debugger' in claude.registry));
+  assert.strictEqual(claude.plugin.installed, undefined);
+  await syncOnce(ctx, claude, 222);                    // reinstalled: new timestamp
+  assert.strictEqual(claude.plugin.installed, '0.11.0');
 });
 
-test('an update needs no new registration: same name, same path, newer file', async () => {
-  const ctx = makeContext('0.7.3');
+test('an update of the extension updates the plugin and says so; one already current is not announced', async () => {
+  const ctx = makeContext('0.11.0');
   const claude = fakeClaude({});
   await syncOnce(ctx, claude, 111);
-  const ctx2 = makeContext('0.7.4');
+  claude.plugin.offered = '0.12.0';
+  const ctx2 = makeContext('0.12.0');
   Object.assign(ctx2._store, ctx._store);
   const update = await syncOnce(ctx2, claude, 333);
-  assert.strictEqual(claude.registry['delphi-debugger'], STABLE);
-  assert.strictEqual(update.shown.length, 0, 'nothing to announce');
-  assert.strictEqual(ctx2._store[ext.CLAUDE_SYNC_KEY], '0.7.4|333');
+  assert.strictEqual(claude.plugin.installed, '0.12.0');
+  assert.strictEqual(update.shown.length, 1);
+  assert.match(update.shown[0], /updated to 0\.12\.0/);
+  assert.strictEqual(ctx2._store[ext.CLAUDE_SYNC_KEY], '0.12.0|333');
+
+  const again = await syncOnce(ctx2, claude, 444);     // reinstalled, nothing newer
+  assert.strictEqual(again.shown.length, 0);
+  assert.match(again.log.join('\n'), /up to date/);
 });
 
-test('without claude, or before the stable copy exists, nothing is stored: the next start tries again', async () => {
-  let ctx = makeContext('0.7.3');
+test('without claude, or when the install fails, nothing is stored: the next start tries again', async () => {
+  let ctx = makeContext('0.11.0');
   await syncOnce(ctx, fakeClaude({}, { absent: true }), 111);
   assert.ok(!(ext.CLAUDE_SYNC_KEY in ctx._store));
 
-  ctx = makeContext('0.7.3');
-  const claude = fakeClaude({});
-  await syncOnce(ctx, claude, 111, { serverExists: () => false });
-  assert.strictEqual(claude.calls.length, 0);
+  ctx = makeContext('0.11.0');
+  const outcome = await syncOnce(ctx, fakeClaude({}, { offline: true }), 111);
   assert.ok(!(ext.CLAUDE_SYNC_KEY in ctx._store));
+  assert.strictEqual(outcome.shown.length, 0);
+  assert.match(outcome.log.join('\n'), /not installed or updated.*could not resolve host/);
 });
 
-test('a development build\'s registration is kept, logged, and not announced', async () => {
-  const ctx = makeContext('0.7.3');
+test('a development build\'s registration is kept and said, in the log and in the message', async () => {
+  const ctx = makeContext('0.11.0');
   const claude = fakeClaude({ 'delphi-debugger': DEV_BUILD });
   const outcome = await syncOnce(ctx, claude, 111);
   assert.strictEqual(claude.registry['delphi-debugger'], DEV_BUILD);
-  assert.strictEqual(outcome.shown.length, 0);
-  assert.match(outcome.log.join('\n'), /points at .*Debug\\DelphiDebuggerMcp\.exe, not at this installation/);
+  assert.match(outcome.log.join('\n'), /points at .*Debug\\DelphiDebuggerMcp\.exe and is kept/);
 });
 
 // ------------------------------------------------------- uninstall hook --

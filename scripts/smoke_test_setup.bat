@@ -2,9 +2,9 @@
 REM Runs Setup.exe from a setup-zip layout the way a user would, in a sandbox,
 REM and fails unless it does what it is for:
 REM
-REM   1. install: portable mode, the MCP server installed and registered with
-REM      Claude Code on the stable copy;
-REM   2. Setup.exe --uninstall: the registration and the stable copy gone;
+REM   1. install: portable mode, the MCP server installed, Claude Code given
+REM      the plugin, and the registration an earlier Setup.exe made removed;
+REM   2. Setup.exe --uninstall: the plugin and the stable copy gone;
 REM   3. an editor holding the Marketplace copy: left alone (no install over
 REM      it, which would pin it), and the MCP server left to that copy.
 REM
@@ -47,16 +47,22 @@ set "STABLE=%SANDBOX%\home\local\DelphiWin64Debugger"
 
 REM ---------------------------------------------------------- 1. install --
 call :fresh_home
+REM What an earlier Setup.exe left: the server registered on the stable copy,
+REM and under the old name a development build, which is not ours.
+>"%SMOKE_FAKES%\delphi-debugger.reg" echo %STABLE%\DelphiDebuggerMcp.exe
+>"%SMOKE_FAKES%\delphi-win64-debugger.reg" echo C:\src\DelphiDebuggerMcp.exe
 call :run_setup install "%SANDBOX%\bin-claude"
 call :expect_in_log install "Mode: portable" "Setup.exe did not run in portable mode from the zip layout."
-call :expect_in_log install "Registering MCP server" "Setup.exe did not run register-mcp.ps1."
+call :expect_in_log install "Installing the Claude Code plugin" "Setup.exe did not run register-mcp.ps1."
 if not exist "%STABLE%\DelphiDebuggerMcp.exe" call :fail "the MCP server was not installed into the stable folder."
-findstr /I /C:"DelphiWin64Debugger\DelphiDebuggerMcp.exe" "%SMOKE_FAKES%\delphi-debugger.reg" >nul 2>nul || call :fail "Claude Code was not given the stable copy as delphi-debugger."
+findstr /C:"delphi-debugger-profiler@mca-software" "%SMOKE_FAKES%\plugin.installed" >nul 2>nul || call :fail "Claude Code was not given the plugin."
+if exist "%SMOKE_FAKES%\delphi-debugger.reg" call :fail "the registration of an earlier Setup.exe was left beside the plugin."
+if not exist "%SMOKE_FAKES%\delphi-win64-debugger.reg" call :fail "a registration on another executable was removed."
 
 REM -------------------------------------------------------- 2. uninstall --
 call :run_setup uninstall "%SANDBOX%\bin-claude" --uninstall
 call :expect_in_log uninstall "Mode: uninstall" "Setup.exe --uninstall did not run."
-if exist "%SMOKE_FAKES%\delphi-debugger.reg" call :fail "--uninstall left delphi-debugger registered with Claude Code."
+if exist "%SMOKE_FAKES%\plugin.installed" call :fail "--uninstall left the plugin installed in Claude Code."
 if exist "%STABLE%" call :fail "--uninstall left the stable folder %STABLE%."
 
 REM ------------------------------------- 3. a Marketplace copy in VS Code --
@@ -77,7 +83,7 @@ if %FAILED%==1 (
   echo ----------------------------------
   exit /b 1
 )
-echo Setup.exe smoke test passed: install registers the MCP server, --uninstall removes it, a Marketplace copy is left alone.
+echo Setup.exe smoke test passed: install brings the Claude Code plugin, --uninstall removes it, a Marketplace copy is left alone.
 rmdir /s /q "%SANDBOX%"
 exit /b 0
 

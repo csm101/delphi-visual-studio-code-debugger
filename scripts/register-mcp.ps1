@@ -5,6 +5,12 @@
 # output) and the installer / setup zip (points at the installed copy).
 # Idempotent -- safe to re-run.
 #
+# With -Plugin (Setup.exe) Claude Code gets the PLUGIN instead, the one channel
+# for everybody (delphi-debugger-profiler@mca-software: the server and its
+# skills); once it is in place, the registrations earlier versions made on the
+# given exe are removed, since they would list every tool twice. With
+# -Unregister -Plugin the plugin is uninstalled too.
+#
 #   powershell -ExecutionPolicy Bypass -File register-mcp.ps1 <path-to-DelphiDebuggerMcp.exe> [-VsCode]
 #   powershell -ExecutionPolicy Bypass -File register-mcp.ps1 -Unregister [<path-to-DelphiDebuggerMcp.exe>]
 #
@@ -23,12 +29,16 @@
 param(
     [Parameter(Position = 0)][string]$McpExe = '',
     [switch]$Unregister,
-    [switch]$VsCode
+    [switch]$VsCode,
+    [switch]$Plugin
 )
 
 $ErrorActionPreference = 'Continue'
 $ServerName = 'delphi-debugger'
 $LegacyServerName = 'delphi-win64-debugger'
+$MarketplaceRepo = 'csm101/claude-plugins'
+$MarketplaceName = 'mca-software'
+$PluginId = "delphi-debugger-profiler@$MarketplaceName"
 
 if (-not $Unregister) {
     if ($McpExe -eq '' -or -not (Test-Path $McpExe)) {
@@ -67,15 +77,81 @@ function Test-OursToRemove([string]$RegisteredCommand) {
     return (Test-SamePath $RegisteredCommand $McpExe)
 }
 
+# Removes the registrations that are ours to remove; says what it kept.
+function Remove-ClaudeRegistrations {
+    foreach ($name in @($LegacyServerName, $ServerName)) {
+        $command = Get-ClaudeCommand $name
+        if ($null -eq $command) { continue }
+        if (Test-OursToRemove $command) {
+            & claude mcp remove $name -s user 2>$null | Out-Null
+            Write-Host "  Claude Code: removed the MCP registration $name."
+        } else {
+            Write-Host "  Claude Code: $name points at $command, not at this installation -- kept."
+        }
+    }
+}
+
+function Test-PluginInstalled {
+    $listed = (& claude plugin list --json 2>$null) -join "`n"
+    return $listed -match ('"id":\s*"' + [regex]::Escape($PluginId) + '"')
+}
+
+# True when a `claude plugin ... --json` call succeeded: its last JSON line says
+# so, or, from a CLI that prints none, the exit code.
+function Invoke-ClaudePlugin([string[]]$Arguments) {
+    $out = @(& claude plugin @Arguments --json 2>$null)
+    $exit = $LASTEXITCODE
+    $last = $out | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
+    if ($last) {
+        try { $answer = $last | ConvertFrom-Json -ErrorAction Stop } catch { $answer = $null }
+        if ($answer) {
+            if ($answer.outcome -ne 'ok') { Write-Host "    $($answer.message)" }
+            return ($answer.outcome -eq 'ok')
+        }
+    }
+    return ($exit -eq 0)
+}
+
+# Installs the plugin, or updates it; then the registrations of earlier versions
+# go. Nothing is removed unless the plugin is in place.
+function Install-ClaudePlugin {
+    if (Test-PluginInstalled) {
+        & claude plugin marketplace update $MarketplaceName 2>$null | Out-Null
+        $ok = Invoke-ClaudePlugin @('update', $PluginId)
+    } else {
+        $ok = (Invoke-ClaudePlugin @('marketplace', 'add', $MarketplaceRepo)) -and
+              (Invoke-ClaudePlugin @('install', $PluginId))
+    }
+    if (-not $ok) {
+        Write-Host "  Claude Code: the plugin could not be installed (network? git?). In Claude Code:"
+        Write-Host "    /plugin marketplace add $MarketplaceRepo"
+        Write-Host "    /plugin install $PluginId"
+        return
+    }
+    Write-Host "  Claude Code: plugin $PluginId installed (MCP server and skills)."
+    Remove-ClaudeRegistrations
+}
+
 # ---------------------------------------------------------------- Claude Code
 function Register-ClaudeCode {
     $cli = Get-Command claude -ErrorAction SilentlyContinue
     if (-not $cli) {
         Write-Host "  Claude Code: 'claude' CLI not on PATH -- skipped."
-        if (-not $Unregister) {
+        if ($Plugin -and -not $Unregister) {
+            Write-Host "    Once it is installed, in Claude Code:  /plugin marketplace add $MarketplaceRepo"
+            Write-Host "                                           /plugin install $PluginId"
+        } elseif (-not $Unregister) {
             Write-Host "    To register manually:  claude mcp add $ServerName -s user -- `"$McpExe`""
         }
         return
+    }
+    if ($Plugin -and -not $Unregister) {
+        Install-ClaudePlugin
+        return
+    }
+    if ($Unregister -and $Plugin -and (Test-PluginInstalled)) {
+        & claude plugin uninstall $PluginId 2>$null | Out-Null
+        Write-Host "  Claude Code: plugin $PluginId uninstalled."
     }
     if ($Unregister) {
         foreach ($name in @($LegacyServerName, $ServerName)) {
@@ -157,6 +233,7 @@ function Update-VsCodeMcp([string]$Display, [string]$UserDataDir) {
 
 Write-Host ""
 if ($Unregister) { Write-Host "Unregistering MCP server '$ServerName'$(if ($McpExe) { " ($McpExe)" })..." }
+elseif ($Plugin) { Write-Host "Installing the Claude Code plugin $PluginId" }
 else             { Write-Host "Registering MCP server '$ServerName' -> $McpExe" }
 
 Register-ClaudeCode

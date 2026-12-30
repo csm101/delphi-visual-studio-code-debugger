@@ -156,18 +156,21 @@ What happens, in order:
    sandbox (`scripts/smoke_test_setup.bat`: per-user folders under `%TEMP%`,
    stand-in `claude` and `code` CLIs from `scripts\setup-smoke\` that log their
    calls and keep a registry in the sandbox) and builds no zip unless all three
-   runs pass: the install runs in portable mode and registers the stable copy of
-   the MCP server with Claude Code; `Setup.exe --uninstall` removes that
-   registration and the stable folder; and an editor holding the Marketplace
+   runs pass: the install runs in portable mode, gives Claude Code
+   the plugin and removes the registration an earlier `Setup.exe`
+   made; `Setup.exe --uninstall` removes the plugin and the stable folder; and
+   an editor holding the Marketplace
    copy is left alone, with no `.vsix` installed over it and the MCP step
    skipped;
 6. computes the zip's SHA-256;
 7. renders the template, substituting the version, the hash, the MCP tool count
    (the `MakeTool('…')` entries of `MCPDebugger\*ToolSchemas.pas`) and your "What's new";
 8. refuses to continue if any `{{PLACEHOLDER}}` survived;
-9. creates the **draft** release and uploads the zip and the VSIX;
-10. opens the Marketplace management page and the folder holding the VSIX, for
-    step 8.
+9. assembles the Claude Code plugin from the server just built
+   (`build_claude_plugin.ps1`: `dist\claude-plugin\`, same version as the
+   extension) and commits it in a clone of the plugin's repository,
+   `dist\claude-plugin-repo\`, **without pushing**;
+10. creates the **draft** release and uploads the zip and the VSIX.
 
 Options:
 
@@ -178,6 +181,7 @@ Options:
 | `-Highlights <file>` | The "What's new" text. Omitting it produces a release with no such section, and the script says so |
 | `-PreRelease` | Mark the draft as a pre-release: listed as such on GitHub, never "Latest", not announced by the extension's update check. For a release that changes something structural and deserves a prudence flag |
 | `-Verify` | Run AFTER publishing. Checks the tag landed on the commit the release was built from. Does nothing else |
+| `-PublishPlugin` | Run after `-Verify`. Pushes the Claude Code plugin, then opens the Marketplace page and the folder holding the VSIX (step 8) |
 
 ---
 
@@ -228,15 +232,33 @@ wrong, because it does not compare those two things. Nothing did.
 
 ---
 
-## 8. Upload the VSIX to the Marketplace
+## 8. Publish the Claude Code plugin, then upload the VSIX to the Marketplace
+
+**The plugin first.** Claude Code gets the MCP server as a plugin
+(`delphi-debugger-profiler`, repository
+`csm101/delphi-debugger-profiler-for-claude`, listed by the catalog
+`csm101/claude-plugins`), and the extension installs and updates that plugin by
+itself: the first start after an update runs `claude plugin update`. An
+extension that reaches the Marketplace before the plugin's new version exists
+finds nothing to update, and does not ask again until its next update. So:
+
+```powershell
+cmd /c "C:\Athens\GitHub\Win64Debugger\scripts\make_release.bat -PublishPlugin"
+```
+
+It refuses while the release is a draft or when `dist\claude-plugin` holds
+another version, pushes the commit prepared at step 5 (one commit, "Version
+x.y.z", on the plugin repository's `main`), and opens the Marketplace page. A
+plugin installation sees the new version because `version` in its
+`plugin.json` changed; the catalog repository does not change with a release.
 
 The Marketplace is a separate publication and it is **manual**: no publisher
 token is stored anywhere, and the script does not talk to the Marketplace. On
 <https://marketplace.visualstudio.com/manage> (publisher `mca-software`), open
 the **Delphi Debugger** extension's menu, choose **Update**, and upload
 `dist\mca-software.delphi-debugger-<version>.vsix` — the very file attached to
-the GitHub release. The script opens both the page and the folder at the end so
-this is not forgotten. Verification takes a few minutes; the version then shows
+the GitHub release. `-PublishPlugin` opens both the page and the folder at the
+end so this is not forgotten. Verification takes a few minutes; the version then shows
 on <https://marketplace.visualstudio.com/items?itemName=mca-software.delphi-debugger>.
 
 **The first time there is no extension to update.** Until a version has been

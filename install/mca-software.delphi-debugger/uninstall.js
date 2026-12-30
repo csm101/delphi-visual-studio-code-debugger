@@ -139,6 +139,8 @@ async function cleanUpAfterUninstall(options) {
     log.push(removed.length > 0
       ? 'Claude Code: removed ' + removed.join(', ') + '.'
       : 'Claude Code: no registration pointing at ' + serverPath + ' (or no claude CLI).');
+    log.push('Claude Code: the plugin ' + mcpServer.PLUGIN_ID + ' is left installed: it works without the ' +
+      'extension. To remove it: claude plugin uninstall ' + mcpServer.PLUGIN_ID);
   } catch (error) {
     log.push('Claude Code: not cleaned up: ' + (error && error.message ? error.message : String(error)));
   }

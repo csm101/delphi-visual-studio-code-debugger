@@ -8884,7 +8884,13 @@ either. Command ids (`delphi-win64.*`) and setting keys are unchanged on
 purpose: `${command:delphi-win64.pickProcess}` is referenced from generated
 launch.json files.
 
-**The MCP server's three channels.** It ships inside the VSIX (registered with
+**The MCP server's channels.** For Claude Code there is one: the plugin
+`delphi-debugger-profiler@mca-software` (built by
+`scripts\build_claude_plugin.ps1` into a repository of its own, listed by the
+catalog `csm101/claude-plugins`), which carries the server and the skills. The
+extension and `Setup.exe` install that plugin instead of registering the server
+themselves, because two channels meant two sets of tool names, one of them
+without skills. For everything else it ships inside the VSIX (registered with
 VS Code's MCP registry through `vscode.lm.registerMcpServerDefinitionProvider`
 under the id `delphi-debugger`, and mirrored to
 `%LOCALAPPDATA%\DelphiWin64Debugger\DelphiDebuggerMcp.exe` by a rename-then-copy
@@ -8896,33 +8902,45 @@ The tests: `install/extension-tests/test-ddk-target.js`, `test-ddk-provider.js`,
 `ddk.cmd` through `--ddk-exe`); `scripts\smoke_test_setup.bat` for `Setup.exe`.
 
 **Claude Code follows the extension's lifecycle.** Decided by the maintainer: an
-installed debugger is a registered one, so nothing is asked.
+installed debugger is one Claude Code can use, so nothing is asked; and (since
+0.11.0) it gets there through the plugin only.
 
 - *Refresh at editor start.* The extension activates on `onStartupFinished` as
   well as on the debug and view events, so after an update the stable copy is
   refreshed at the next editor start. Before, only the first Delphi debug
   session or the opening of the Modules view activated it.
-- *Register, once per install of a copy.* `syncClaudeOncePerInstall`
+- *Install or update the plugin, once per install of a copy.* `syncClaudeOncePerInstall`
   (`extension.js`) keys the work on `<version>|<installedTimestamp>`, read from
   this copy's entry in the editor's `extensions.json`
   (`updateCheck.readInstallEntry`) and kept in the globalState key
   `delphiWin64.mcp.claudeSyncedFor`. The timestamp is new at every install,
-  update and reinstall. So a reinstall registers again (the uninstall hook had
-  removed it); an update finds the name already registered on the same path and
-  changes nothing; a registration the user deleted by hand stays deleted until
-  the next install; and a start does not spawn the `claude` CLI every time. The
-  key is NOT stored when the CLI is absent or the add failed, so those are asked
-  again at the next start, and nothing is tried while the stable copy does not
-  exist yet.
-- *What it does to the registration.* `mcpServer.syncClaudeRegistration` reads
-  the registered executable from the `Command:` line of `claude mcp get`
-  (run from the home folder, because the command also sees project-scoped
-  servers of the directory it runs in) and answers `no-claude`, `registered`,
-  `added` (one information toast), `foreign` or `failed`. `foreign` means the
-  name points at another executable, such as a development build: it is left
-  as it is and logged to the output channel. The legacy name
-  `delphi-win64-debugger` is dropped only when it points at the stable copy.
-- *Unregister at uninstall.* `package.json` declares
+  update and reinstall. So an update of the extension updates the plugin; a
+  plugin the user removed by hand stays removed until the next install; and a
+  start does not spawn the `claude` CLI every time. The key is NOT stored when
+  the CLI is absent or refused (no network, no `git`), so those are asked again
+  at the next start.
+- *What it does.* `mcpServer.syncClaudePlugin` asks `claude plugin list --json`
+  whether the plugin is there. If not: `claude plugin marketplace add
+  csm101/claude-plugins --json`, then `claude plugin install <id> --json`. If
+  so: `claude plugin marketplace update mca-software`, then `claude plugin
+  update <id> --json`. It answers `no-claude`, `installed`, `updated`,
+  `current` or `failed`. The verdict of a command is the `outcome` field of the
+  last JSON line it prints, not its exit code: `claude plugin update` of a
+  plugin that does not exist prints a failure and exits 0 (CLI 2.1.358). The
+  CLI runs from the home folder, because `claude mcp get` also sees
+  project-scoped servers of the directory it runs in.
+- *The registration of earlier versions.* Versions up to 0.10 ran `claude mcp
+  add delphi-debugger -s user` on the stable copy. Beside the plugin that lists
+  all 81 tools twice, so after the plugin is in place — and only then: a
+  failed install leaves the machine as it was — `removeClaudeRegistrations`
+  drops the names `delphi-debugger` and `delphi-win64-debugger` when the
+  `Command:` line of `claude mcp get` is the stable copy. A registration on
+  another executable, such as a development build, is someone's decision: it
+  is kept and reported (`foreign`), in the log and in the notice. The notice is
+  shown when the plugin was installed or updated, or a registration removed.
+  The stable copy itself stays and is still refreshed: agents configured by
+  hand point at it.
+- *At uninstall.* `package.json` declares
   `"scripts": { "vscode:uninstall": "node ./uninstall.js" }`. VS Code runs it
   with plain Node, no `vscode` API, at a restart after a COMPLETE uninstall
   when VS Code deletes the extension from disk, and never for an update. The
@@ -8945,13 +8963,20 @@ installed debugger is a registered one, so nothing is asked.
   %USERPROFILE%\.vscode\extensions` (spelled out in the log) and touched
   nothing, correctly: the machine's regular VS Code still had the extension.
   Otherwise it removes the Claude Code registrations (both names) that
-  point at the stable copy; removes the same entries from VS Code's and
+  still point at the stable copy (left by a version before 0.11.0 that never
+  reached the plugin); leaves the plugin, which works without the extension
+  and may have been installed for its own sake, saying in the log how to
+  remove it; removes the same entries from VS Code's and
   Insiders' user `mcp.json` (plain-JSON files only; one with comments is left);
   and deletes the stable folder's server, `Zydis.dll`, `Zydis-LICENSE.txt` and
   `*.oldN` files, then the folder if it is empty (a file someone else put
   there survives). A file locked by a running server is reported, not retried.
   It logs to `%TEMP%\delphi-debugger-uninstall.log`.
-- *`register-mcp.ps1`.* Registers with Claude Code. VS Code's user `mcp.json` is
+- *`register-mcp.ps1`.* With `-Plugin` (what `Setup.exe` passes) it does for
+  Claude Code what the extension does: plugin installed or updated, then the
+  registrations on the given exe removed; `-Unregister -Plugin` uninstalls the
+  plugin as well. Without `-Plugin` it registers the given exe with `claude mcp
+  add`, which is now only for a development build (`install-dev.bat`). VS Code's user `mcp.json` is
   written only with `-VsCode` (`install-dev.bat` passes it): the extension
   registers itself with VS Code through the provider API since 0.7.0, so an
   entry there listed the server twice. Without `-VsCode` the script only
@@ -8969,8 +8994,9 @@ installed debugger is a registered one, so nothing is asked.
   registration. `Setup.exe --uninstall` runs `<cli> --uninstall-extension` in
   each detected editor (a Marketplace copy, or a missing CLI, is reported and
   kept), then, only if no editor still has the extension, runs
-  `register-mcp.ps1 -Unregister <stable exe>` and deletes the stable folder's
-  files.
+  `register-mcp.ps1 -Unregister <stable exe> -Plugin` and deletes the stable
+  folder's files. Unlike the extension's uninstall hook it removes the plugin
+  too: it is the explicit way back for what the installer put on the machine.
 
 ## DAP capabilities advertised
 

@@ -45,16 +45,21 @@ server** whose tools let an agent set breakpoints, step, read locals and
 evaluate expressions in a live Delphi process — the debugger's own
 capabilities, driven by something other than a human. Agents hosted by VS Code
 (1.101 or later) see it as `delphi-debugger` with nothing to configure.
-**Claude Code** gets it too, without being asked: when the `claude` CLI is
-installed, the extension registers (user scope) a copy it keeps at
-`%LOCALAPPDATA%\DelphiWin64Debugger\`, the first time it starts after being
-installed. An update refreshes that copy, so the registration keeps working;
-uninstalling the extension removes both when VS Code deletes the extension
-from disk, at a restart after the uninstall — unless another editor of yours
-still has the extension. A registration you made on
-another executable — a development build — is never touched, and
-**Delphi: Register MCP Server with Claude Code** registers the copy again by
-hand. Claude Desktop, and machines without VS Code, take the setup zip from the
+**Claude Code** gets it too, without being asked, as its
+[plugin](https://github.com/csm101/delphi-debugger-profiler-for-claude): the
+same server plus the skills that tell Claude how to debug, profile and measure
+the coverage of a Delphi project. When the `claude` CLI is installed, the
+extension installs the plugin the first time it starts, and updates it each
+time the extension itself is updated — so with this extension there is nothing
+else to install or to keep up to date. A version up to 0.10 registered the
+server with `claude mcp add` instead: that registration is removed once the
+plugin is in place (the tools are now named
+`mcp__plugin_delphi-debugger-profiler_delphi-debugger__…`, which matters for
+permission rules). A registration you made on another executable — a
+development build — is never touched, and **Delphi: Install or Update the
+Claude Code Plugin** does it again by hand. Without VS Code, install the plugin
+alone; Claude Desktop is configured by hand on the copy the extension keeps at
+`%LOCALAPPDATA%\DelphiWin64Debugger\`, or takes the setup zip from the
 [GitHub releases](https://github.com/csm101/delphi-visual-studio-code-debugger/releases).
 The extension and the agent are independent clients of one debugger.
 

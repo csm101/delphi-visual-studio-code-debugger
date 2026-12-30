@@ -5362,8 +5362,14 @@ never gave. Recovered from `TASK_RESUME.md` when that file was cut back.
   `RunTests.exe`: `install\extension-tests\run.bat` (Node) and
   `scripts\smoke_test_setup.bat` (run by `build_setup_zip.bat`). In
   `test-claude-lifecycle.js` the `claude` CLI is a fake whose `mcp get` prints
-  the format of Claude Code 2.x, so a change in that output would pass here and
-  break `registeredCommandFrom` for real; the uninstall hook runs against a real
+  the format of Claude Code 2.x and whose `plugin ... --json` commands answer
+  as CLI 2.1.358 was measured to (a last JSON line with `outcome`), so a change
+  in that output would pass here and break `registeredCommandFrom` or
+  `syncClaudePlugin` for real. It covers the move to the plugin: nothing there,
+  an earlier registration on the stable copy (removed only after the install),
+  one on a development build (kept, reported), a failed install (nothing
+  removed, asked again), an update, and once per install. The real CLI ran it
+  once by hand in a separate `CLAUDE_CONFIG_DIR` (2026-12-30); the uninstall hook runs against a real
   temporary profile but is called directly, so no test proves that VS Code
   invokes `vscode:uninstall`: that was observed once by hand (VS Code 1.142, a
   CLI uninstall in an isolated profile, hook run at the second start; the UI

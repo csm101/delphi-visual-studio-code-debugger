@@ -37,7 +37,7 @@ source search paths, the packages. Two things can supply that:
 1. Download `delphi-win64-debugger-setup-v{{VERSION}}.zip` below and extract it anywhere.
 2. Run `Setup.exe`. It installs the bundled `.vsix` through the VS Code CLI
    (`code --install-extension`), updating any previous version in place, then
-   offers to install and register the MCP debug server with Claude Code (VS Code
+   offers to install the MCP debug server and its Claude Code plugin (VS Code
    gets the server from the extension itself).
 3. Reload VS Code.
 
@@ -92,8 +92,8 @@ symbols. To step into the RTL and VCL, also enable *Use debug .dcus*.
 | `Setup.exe` | Installer and updater |
 | `mca-software.delphi-debugger-{{VERSION}}.vsix` | The VS Code extension, packaged: the DAP adapter, the MCP server and the extension code. What `Setup.exe` installs; also attached to this release on its own |
 | `mca-software.delphi-debugger/` | The same, as a folder (`Setup.exe` packages it itself when no `.vsix` is next to it) |
-| `DelphiDebuggerMcp.exe` | MCP server — {{MCP_TOOL_COUNT}} tools that let an agent set breakpoints, step, read locals, and measure code coverage and performance; installed to `%LOCALAPPDATA%\DelphiWin64Debugger` and registered as `delphi-debugger` |
-| `register-mcp.ps1` | Registers or unregisters the MCP server |
+| `DelphiDebuggerMcp.exe` | MCP server — {{MCP_TOOL_COUNT}} tools that let an agent set breakpoints, step, read locals, and measure code coverage and performance; installed to `%LOCALAPPDATA%\DelphiWin64Debugger`; Claude Code gets it as the plugin `delphi-debugger-profiler` |
+| `register-mcp.ps1` | Installs the Claude Code plugin (what `Setup.exe` runs) |
 
 SHA-256 of the zip:
 `{{SHA256}}`

@@ -8,6 +8,9 @@ description: Find out where a Delphi program on Windows spends its time, with th
 Measure first. A guess about a slow program is usually wrong, and an
 optimization without a measurement before and after proves nothing.
 
+When the repository has its own skill or instructions about slowness or about
+running its programs, follow them first: this skill is the general mechanics.
+
 Prepare the project as the `delphi-debug` skill says (`describe_project`,
 `configure_debug_build` when options are missing, `build_project`): without line
 numbers a profile cannot name lines.

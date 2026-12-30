@@ -23,15 +23,19 @@
  *      later activation. Silent by design: at most a line in the output
  *      channel.
  *
- * Claude Code follows the installation without being asked: the stable copy
- * is registered with it when the extension is installed or reinstalled
- * (syncClaudeRegistration, once per install of a copy), keeps serving the same
- * registration after an update because only the file behind the path changes,
- * and is unregistered and deleted by the uninstall hook (uninstall.js).
+ * Claude Code gets the server as a PLUGIN, the same one anybody installs
+ * without VS Code (delphi-debugger-profiler@mca-software: the server and the
+ * skills that say how to use it), so there is one channel and not two.
+ * Without being asked, once per install or update of the extension
+ * (syncClaudePlugin): the plugin is installed, or updated when it is there;
+ * then the `claude mcp add` registration earlier versions made on the stable
+ * copy is removed, since it would list every tool twice. Nothing is removed
+ * before the plugin is in place, and a registration on another executable (a
+ * development build) is someone's decision and stays. The stable copy itself
+ * is kept: other agents may be configured on it by hand.
  *
- * Plus the command "Delphi: Register MCP Server with Claude Code", which runs
- * the same `claude mcp add` the setup zip's register-mcp.ps1 performs, against
- * the stable copy - replacing whatever the name pointed at.
+ * Plus the command "Delphi: Install or Update the Claude Code Plugin", which
+ * does the same on request and says what happened.
  */
 
 const path = require('path');
@@ -49,6 +53,11 @@ const SERVER_NAME = 'delphi-debugger';
 // registrations do not point at two copies of the same server.
 const LEGACY_SERVER_NAME = 'delphi-win64-debugger';
 const PROVIDER_ID = 'delphi-debugger';
+// The Claude Code plugin and the catalog that lists it (csm101/claude-plugins).
+const PLUGIN_NAME = 'delphi-debugger-profiler';
+const MARKETPLACE_NAME = 'mca-software';
+const MARKETPLACE_REPO = 'csm101/claude-plugins';
+const PLUGIN_ID = PLUGIN_NAME + '@' + MARKETPLACE_NAME;
 
 function stableInstallDir(env) {
   const base = (env || process.env).LOCALAPPDATA;
@@ -171,48 +180,121 @@ function registerDefinitionProvider(vscode, serverPath, version) {
   });
 }
 
-/**
- * The `claude mcp add` register-mcp.ps1 performs, as command lines: the legacy
- * name and any previous registration are removed first so a re-run updates in
- * place. Quoting is for cmd.exe, which is what `exec` uses on Windows.
- */
-function claudeCommandLines(serverPath) {
+/** What installs the plugin by hand: the two commands of its README. */
+function claudePluginCommandLines() {
   return [
-    'claude mcp remove ' + LEGACY_SERVER_NAME + ' -s user',
-    'claude mcp remove ' + SERVER_NAME + ' -s user',
-    'claude mcp add ' + SERVER_NAME + ' -s user -- "' + serverPath + '"'
+    'claude plugin marketplace add ' + MARKETPLACE_REPO,
+    'claude plugin install ' + PLUGIN_ID
   ];
 }
 
 /**
- * Runs the registration. `deps.exec(commandLine, callback)` is child_process
- * exec in production; `deps.hasClaude()` says whether the CLI is on PATH.
- * Reports through `deps.showInformation` / `deps.showWarning`.
+ * The result object a `claude plugin ... --json` prints as its last line, or
+ * undefined when the output has none (an older CLI, a crash).
  */
-async function registerWithClaudeCode(serverPath, deps) {
-  const d = deps || {};
-  if (!serverPath) {
-    d.showWarning('The MCP server has no stable install location (LOCALAPPDATA is not set).');
-    return false;
+function lastJsonLine(output) {
+  const lines = String(output || '').split(/\r?\n/).filter((line) => line.trim().startsWith('{'));
+  if (lines.length === 0) return undefined;
+  try { return JSON.parse(lines[lines.length - 1]); } catch (e) { return undefined; }
+}
+
+/** Whether `claude plugin list --json` lists the plugin. */
+function pluginIsListed(output) {
+  const text = String(output || '');
+  const start = text.indexOf('[');
+  if (start < 0) return false;
+  let entries;
+  try { entries = JSON.parse(text.slice(start)); } catch (e) { return false; }
+  return Array.isArray(entries) && entries.some((entry) => entry && entry.id === PLUGIN_ID);
+}
+
+/**
+ * Makes Claude Code's plugin follow this installation, WITHOUT asking - the
+ * maintainer's decision: an installed debugger is one Claude Code can use, and
+ * through one channel only. Resolves with { outcome, detail, version, removed,
+ * foreign }:
+ *   'no-claude' - the CLI is not on PATH: nothing to do, ask again next time;
+ *   'installed' - the plugin was not there; now it is;
+ *   'updated'   - it was there and a newer version was fetched (`version`);
+ *   'current'   - it was there and is the latest the catalog knows;
+ *   'failed'    - the CLI refused (no network, no git), `detail` says why;
+ *                 nothing was removed.
+ * `removed` names the `claude mcp add` registrations of earlier versions that
+ * were dropped (those on `serverPath`, the stable copy, and only after the
+ * plugin is in place); `foreign` is the executable of a registration on
+ * anything else, which is kept and lists the tools a second time.
+ * `deps.hasClaude()` resolves true/false; `deps.run(commandLine)` resolves with
+ * { error, stdout, stderr } and never rejects.
+ */
+async function syncClaudePlugin(serverPath, deps) {
+  if (!(await deps.hasClaude())) return { outcome: 'no-claude' };
+
+  const refusal = (result) => {
+    const answer = lastJsonLine(result.stdout);
+    if (answer ? answer.outcome === 'ok' : !result.error) return undefined;
+    return ((answer && answer.message) || result.stderr || result.stdout ||
+      (result.error && result.error.message) || 'the claude CLI failed').trim();
+  };
+
+  const state = { outcome: 'installed', removed: [] };
+  const listed = await deps.run('claude plugin list --json');
+  if (!pluginIsListed(listed.stdout)) {
+    for (const line of claudePluginCommandLines()) {
+      const why = refusal(await deps.run(line + ' --json'));
+      if (why !== undefined) return { outcome: 'failed', detail: why };
+    }
+  } else {
+    // A catalog that cannot be refreshed (offline) leaves the plugin as it is.
+    await deps.run('claude plugin marketplace update ' + MARKETPLACE_NAME);
+    const updated = await deps.run('claude plugin update ' + PLUGIN_ID + ' --json');
+    const why = refusal(updated);
+    if (why !== undefined) return { outcome: 'failed', detail: why };
+    const answer = lastJsonLine(updated.stdout) || {};
+    state.outcome = answer.updateOutcome === 'up_to_date' ? 'current' : 'updated';
+    state.version = answer.newVersion;
   }
-  if (!(await d.hasClaude())) {
-    d.showInformation('The claude CLI is not on PATH, so the MCP server was not registered. ' +
-      'Install Claude Code, then run this command again - or register by hand: ' +
-      claudeCommandLines(serverPath)[2]);
-    return false;
+
+  if (serverPath) state.removed = await removeClaudeRegistrations(serverPath, deps);
+  const remaining = await deps.run('claude mcp get ' + SERVER_NAME);
+  if (!remaining.error) state.foreign = registeredCommandFrom(remaining.stdout);
+  return state;
+}
+
+/**
+ * The command: the same as syncClaudePlugin, with the outcome said in a
+ * message. Reports through `deps.showInformation` / `deps.showWarning`.
+ */
+async function installClaudePlugin(serverPath, deps) {
+  const result = await syncClaudePlugin(serverPath, deps);
+  const byHand = claudePluginCommandLines().join('  then  ');
+  switch (result.outcome) {
+    case 'no-claude':
+      deps.showInformation('The claude CLI is not on PATH, so the plugin was not installed. Install Claude Code, ' +
+        'then run this command again - or in Claude Code: ' + byHand);
+      return false;
+    case 'failed':
+      deps.showWarning('The Claude Code plugin could not be installed: ' + result.detail + ' By hand: ' + byHand);
+      return false;
+    default:
+      deps.showInformation(describePluginSync(result) + ' Restart Claude Code to use it.');
+      return true;
   }
-  const lines = claudeCommandLines(serverPath);
-  // The two removals may legitimately fail (nothing to remove).
-  await runIgnoringFailure(d.exec, lines[0]);
-  await runIgnoringFailure(d.exec, lines[1]);
-  const result = await runCollecting(d.exec, lines[2]);
-  if (result.error) {
-    d.showWarning('claude mcp add failed: ' + (result.stderr || result.stdout || result.error.message).trim());
-    return false;
-  }
-  d.showInformation('Registered the Delphi MCP server with Claude Code as "' + SERVER_NAME + '" (' +
-    serverPath + '). Restart Claude Code to pick it up.');
-  return true;
+}
+
+/** One sentence about a sync that worked. */
+function describePluginSync(result) {
+  const what = {
+    installed: 'The Claude Code plugin ' + PLUGIN_NAME + ' is installed: the Delphi MCP server and its skills.',
+    updated: 'The Claude Code plugin ' + PLUGIN_NAME + ' is updated' + (result.version ? ' to ' + result.version : '') + '.',
+    current: 'The Claude Code plugin ' + PLUGIN_NAME + ' is up to date.'
+  }[result.outcome];
+  const parts = [what];
+  if (result.removed && result.removed.length > 0)
+    parts.push('It replaces the MCP registration earlier versions made (' + result.removed.join(', ') + ').');
+  if (result.foreign)
+    parts.push('Claude Code\'s own "' + SERVER_NAME + '" registration points at ' + result.foreign +
+      ' and is kept: its tools are listed beside the plugin\'s.');
+  return parts.join(' ');
 }
 
 /**
@@ -234,43 +316,11 @@ function samePath(a, b) {
 }
 
 /**
- * Keeps Claude Code's user-scope registration in step with this installation,
- * WITHOUT asking -- the maintainer's decision: an installed debugger is a
- * registered one. Resolves with { outcome, detail }:
- *   'no-claude'  - the CLI is not on PATH: nothing to do, ask again next time;
- *   'registered' - already registered on `serverPath`;
- *   'added'      - it was not registered at all; now it is;
- *   'foreign'    - registered on ANOTHER executable (a development build, a
- *                  hand-made entry): that is someone's decision and is kept;
- *   'failed'     - the CLI refused, `detail` says why.
- * The legacy name is dropped when it points at this same copy.
- * `deps.hasClaude()` resolves true/false; `deps.run(commandLine)` resolves with
- * { error, stdout, stderr } and never rejects.
- */
-async function syncClaudeRegistration(serverPath, deps) {
-  if (!serverPath) return { outcome: 'failed', detail: 'no stable install location (LOCALAPPDATA is not set)' };
-  if (!(await deps.hasClaude())) return { outcome: 'no-claude' };
-
-  const legacy = await deps.run('claude mcp get ' + LEGACY_SERVER_NAME);
-  if (!legacy.error && samePath(registeredCommandFrom(legacy.stdout), serverPath))
-    await deps.run('claude mcp remove ' + LEGACY_SERVER_NAME + ' -s user');
-
-  const current = await deps.run('claude mcp get ' + SERVER_NAME);
-  if (!current.error) {
-    const command = registeredCommandFrom(current.stdout);
-    return { outcome: samePath(command, serverPath) ? 'registered' : 'foreign', detail: command };
-  }
-  const added = await deps.run(claudeCommandLines(serverPath)[2]);
-  if (added.error)
-    return { outcome: 'failed', detail: (added.stderr || added.stdout || added.error.message || '').trim() };
-  return { outcome: 'added' };
-}
-
-/**
  * Removes the Claude Code registrations (current and legacy name) that point
  * at `serverPath`, and only those: a registration on any other executable is
- * someone's decision. Resolves with the names removed. Used by the uninstall
- * hook, where nothing may be asked and nothing may throw.
+ * someone's decision. Resolves with the names removed. Used once the plugin is
+ * in place, and by the uninstall hook, where nothing may be asked and nothing
+ * may throw.
  */
 async function removeClaudeRegistrations(serverPath, deps) {
   const removed = [];
@@ -285,14 +335,15 @@ async function removeClaudeRegistrations(serverPath, deps) {
 }
 
 /**
- * The real CLI, for syncClaudeRegistration / removeClaudeRegistrations. Run
- * from the home folder: `claude mcp get` also sees project-scoped servers of
- * the directory it runs in, and the extension host's directory is arbitrary.
+ * The real CLI, for syncClaudePlugin / removeClaudeRegistrations. Run from the
+ * home folder: `claude mcp get` also sees project-scoped servers of the
+ * directory it runs in, and the extension host's directory is arbitrary. The
+ * time limit is for an install, which clones two small repositories.
  */
 function claudeCliDeps() {
   const childProcess = require('child_process');
   const os = require('os');
-  const options = { windowsHide: true, cwd: os.homedir() };
+  const options = { windowsHide: true, cwd: os.homedir(), timeout: 300000 };
   return {
     hasClaude: () => new Promise((resolve) =>
       childProcess.exec('where claude', { windowsHide: true }, (error) => resolve(!error))),
@@ -302,16 +353,6 @@ function claudeCliDeps() {
   };
 }
 
-function runCollecting(exec, commandLine) {
-  return new Promise((resolve) => {
-    exec(commandLine, (error, stdout, stderr) =>
-      resolve({ error: error, stdout: String(stdout || ''), stderr: String(stderr || '') }));
-  });
-}
-
-function runIgnoringFailure(exec, commandLine) {
-  return runCollecting(exec, commandLine).then(() => undefined);
-}
 
 module.exports = {
   SERVER_EXE: SERVER_EXE,
@@ -326,11 +367,19 @@ module.exports = {
   refreshStableCopy: refreshStableCopy,
   describeOutcome: describeOutcome,
   registerDefinitionProvider: registerDefinitionProvider,
-  claudeCommandLines: claudeCommandLines,
-  registerWithClaudeCode: registerWithClaudeCode,
+  PLUGIN_NAME: PLUGIN_NAME,
+  PLUGIN_ID: PLUGIN_ID,
+  MARKETPLACE_NAME: MARKETPLACE_NAME,
+  MARKETPLACE_REPO: MARKETPLACE_REPO,
+  claudePluginCommandLines: claudePluginCommandLines,
+  lastJsonLine: lastJsonLine,
+  pluginIsListed: pluginIsListed,
+  syncClaudePlugin: syncClaudePlugin,
+  installClaudePlugin: installClaudePlugin,
+  describePluginSync: describePluginSync,
   registeredCommandFrom: registeredCommandFrom,
   samePath: samePath,
-  syncClaudeRegistration: syncClaudeRegistration,
+
   removeClaudeRegistrations: removeClaudeRegistrations,
   claudeCliDeps: claudeCliDeps
 };

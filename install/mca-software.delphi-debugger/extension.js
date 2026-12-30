@@ -44,8 +44,8 @@
  *    variable substitution, so a hand-written entry may still use `${...}`.
  *
  * 7. Distribution of the MCP server: a VS Code MCP registration on the bundled
- *    exe, a stable copy for agents outside VS Code, and a command that
- *    registers that copy with Claude Code (see mcpServer.js).
+ *    exe, a stable copy for agents configured by hand, and for Claude Code the
+ *    plugin, installed and kept up to date (see mcpServer.js).
  *
  * 8. A one-time warning when the old sideloaded copy of this extension
  *    (`local.delphi-win64-debug`) is still installed beside the Marketplace
@@ -984,14 +984,14 @@ function activate(context) {
 const CLAUDE_SYNC_KEY = 'delphiWin64.mcp.claudeSyncedFor';
 
 /**
- * Registers the stable copy of the MCP server with Claude Code, without asking,
- * once per install of this copy: the key is the version plus the install
- * timestamp the editor records, which changes at every install, update and
- * reinstall. So VS Code's startup does not spawn the claude CLI every time, a
- * reinstall registers again what the uninstall hook removed, and a
- * registration the user deleted by hand stays deleted until the next install.
- * The key is stored only once the question is settled: without the claude CLI
- * (or with a CLI that refused) it is asked again at the next start.
+ * Installs the Claude Code plugin, or updates it, without asking, once per
+ * install of this copy: the key is the version plus the install timestamp the
+ * editor records, which changes at every install, update and reinstall. So
+ * VS Code's startup does not spawn the claude CLI every time, an update of the
+ * extension brings the plugin along, and a plugin the user removed by hand
+ * stays removed until the next install. The key is stored only once the
+ * question is settled: without the claude CLI (or with a CLI that refused, as
+ * without a network) it is asked again at the next start.
  *
  * deps (tests): installEntry, serverPath, serverExists(path), claude
  * (hasClaude/run), vscode.
@@ -1011,22 +1011,21 @@ async function syncClaudeOncePerInstall(context, appendDiagnostic, deps) {
   if (context.globalState.get(CLAUDE_SYNC_KEY) === key) return;
 
   const serverPath = 'serverPath' in d ? d.serverPath : mcpServer.stableServerPath(process.env);
-  const serverExists = d.serverExists || ((file) => require('fs').existsSync(file));
-  if (!serverPath || !serverExists(serverPath)) return;   // the refresh failed: next start
 
-  const result = await mcpServer.syncClaudeRegistration(serverPath, d.claude || mcpServer.claudeCliDeps());
+  const result = await mcpServer.syncClaudePlugin(serverPath, d.claude || mcpServer.claudeCliDeps());
   switch (result.outcome) {
-    case 'added':
-      appendDiagnostic('MCP server: registered with Claude Code as "' + mcpServer.SERVER_NAME + '" (' + serverPath + ').');
-      vs.window.showInformationMessage('Delphi Debugger: the MCP server is now registered with Claude Code as "' +
-        mcpServer.SERVER_NAME + '". Restart Claude Code to use it.');
-      break;
-    case 'foreign':
-      appendDiagnostic('MCP server: Claude Code\'s "' + mcpServer.SERVER_NAME + '" points at ' + result.detail +
-        ', not at this installation; left as it is.');
+    case 'installed':
+    case 'updated':
+    case 'current':
+      appendDiagnostic('Claude Code: ' + mcpServer.describePluginSync(result));
+      // Worth a message when Claude Code has to be restarted to see a change.
+      if (result.outcome !== 'current' || result.removed.length > 0)
+        vs.window.showInformationMessage('Delphi Debugger: ' + mcpServer.describePluginSync(result) +
+          ' Restart Claude Code to use it.');
       break;
     case 'failed':
-      appendDiagnostic('MCP server: registering with Claude Code failed: ' + result.detail);
+      appendDiagnostic('Claude Code: the plugin was not installed or updated (tried again at the next start): ' +
+        result.detail);
       return;
     case 'no-claude':
       return;
@@ -1068,19 +1067,16 @@ function setUpMcpServerDistribution(context, appendDiagnostic) {
     }
 
     syncClaudeOncePerInstall(context, appendDiagnostic)
-      .catch((error) => appendDiagnostic('MCP server: Claude Code registration not checked: ' + describe(error)));
+      .catch((error) => appendDiagnostic('Claude Code: plugin not checked: ' + describe(error)));
   }
 
   context.subscriptions.push(
     vscode.commands.registerCommand('delphi-win64.registerMcpWithClaude', () => {
-      const childProcess = require('child_process');
-      return mcpServer.registerWithClaudeCode(mcpServer.stableServerPath(process.env), {
-        hasClaude: () => new Promise((resolve) =>
-          childProcess.exec('where claude', (error) => resolve(!error))),
-        exec: (commandLine, callback) => childProcess.exec(commandLine, { windowsHide: true }, callback),
-        showInformation: (text) => vscode.window.showInformationMessage(text),
-        showWarning: (text) => vscode.window.showWarningMessage(text)
-      });
+      return mcpServer.installClaudePlugin(mcpServer.stableServerPath(process.env),
+        Object.assign(mcpServer.claudeCliDeps(), {
+          showInformation: (text) => vscode.window.showInformationMessage(text),
+          showWarning: (text) => vscode.window.showWarningMessage(text)
+        }));
     })
   );
 }

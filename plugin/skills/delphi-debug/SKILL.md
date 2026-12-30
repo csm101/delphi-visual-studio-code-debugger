@@ -9,6 +9,11 @@ The server needs a Windows machine with Delphi installed, and nothing else: no
 IDE running, no VS Code, no launch configuration. A project is the path of its
 `.dproj`.
 
+**A project's own instructions win.** When the repository has a skill or a
+section of `CLAUDE.md` / `AGENTS.md` about debugging, building or running its
+programs, follow it: it knows which executable to start, how the project is
+built, which data it may touch. This skill is the general mechanics they rely on.
+
 ## From the project to a stop
 
 1. **`describe_project`** with the `.dproj`. Not sure which one? Call it with a
